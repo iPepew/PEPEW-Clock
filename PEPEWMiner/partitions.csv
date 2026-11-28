@@ -1,5 +1,4 @@
-<PARSED TEXT FOR SHEET: 1 / 1 TABS
-TAB NAME: PEPEWMiner___partitions.csv>index,,,,# PEPEW Clock N16R8 - 16MB, two 3MB OTA slots. DO NOT use on a 4MB board.
+# PEPEW Clock N16R8 - 16MB, two 3MB OTA slots. DO NOT use on a 4MB board.
 # Name, Type, SubType, Offset, Size, Flags
 nvs,      data, nvs,     0x9000,   0x5000,
 otadata,  data, ota,     0xe000,   0x2000,
