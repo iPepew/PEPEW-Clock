@@ -1,4 +1,4 @@
-// PEPEW Clock 1.4.7-RC1 — ESP32-S3 N16R8 + 2.8" ILI9341 320x240
+// PEPEW Clock 1.4.9-OTA-RC1 — ESP32-S3 N16R8 + 2.8" ILI9341 320x240
 // Based on the PEPEW Miner v1.2 working Stratum/HooHash experimental source.
 // GPL-3.0-or-later. This is a TEST BUILD; do not mass distribute before validation.
 #include <Arduino.h>
@@ -26,7 +26,7 @@
 #include "pepew_icons.h"
 #include "clock_ota.h"
 
-#define FW_VERSION "1.4.8"
+#define FW_VERSION "1.4.9"
 // The WORKING wiring verified with v1.4.x. DO NOT use the old v1.2 ZIP pin order.
 #define TFT_CS   10
 #define TFT_RST  11
@@ -53,7 +53,13 @@ uint32_t retryAt=0, lastRx=0;
 // Multiple share requests may be in flight. Never stop hashing while waiting
 // for a Stratum mining.submit reply. 8 slots is intentionally RAM-bounded.
 struct OutstandingShare { uint32_t id; uint32_t sentAt; double wireDiff; };
-static const uint8_t MAX_OUTSTANDING_SHARES = 8;
+static const uint8_t MAX_OUTSTANDING_SHARES = 3;
+static const uint32_t SHARE_ACK_TIMEOUT_MS=20000U;
+static const uint32_t SHARE_MIN_GAP_FLOOR_MS=1800U;
+static const uint32_t SHARE_MIN_GAP_CEIL_MS=10000U;
+uint32_t submitMinGapMs=SHARE_MIN_GAP_FLOOR_MS;
+uint32_t shareTxFailures=0, shareAckCount=0, totalAckLagMs=0;
+uint8_t replySuccessStreak=0;
 OutstandingShare outstanding[MAX_OUTSTANDING_SHARES] = {};
 uint8_t pendingCount = 0;
 uint32_t lastSubmitAt=0, lastReplyAt=0, lastJobAt=0;
@@ -434,13 +440,32 @@ void drop(const char *reason) {
   nextDiff=jobDiff=0;line="";extra1="";extra2="";
   retryAt=millis()+5000;note(reason);
 }
-void request(uint32_t id,const char *method,std::initializer_list<String> args) {
+bool request(uint32_t id,const char *method,std::initializer_list<String> args) {
   cJSON *root=cJSON_CreateObject();
+  if(!root)return false;
   cJSON_AddNumberToObject(root,"id",id);cJSON_AddStringToObject(root,"method",method);
   cJSON *params=cJSON_AddArrayToObject(root,"params");
-  for(const String &s:args)cJSON_AddItemToArray(params,cJSON_CreateString(s.c_str()));
-  char *msg=cJSON_PrintUnformatted(root);
-  if(msg) {pool.print(msg);pool.print('\n');cJSON_free(msg);}cJSON_Delete(root);
+  if(!params){cJSON_Delete(root);return false;}
+  for(const String &v:args)cJSON_AddItemToArray(params,cJSON_CreateString(v.c_str()));
+  char *msg=cJSON_PrintUnformatted(root);cJSON_Delete(root);
+  if(!msg)return false;
+  const size_t bytes=strlen(msg);
+  String packet;
+  bool ready=packet.reserve(bytes+2);
+  if(ready){packet=msg;packet+='\n';}
+  cJSON_free(msg);
+  if(!ready || packet.length()!=bytes+1)return false;
+  const size_t written=pool.write((const uint8_t*)packet.c_str(),packet.length());
+  if(written!=packet.length()){
+    ++shareTxFailures;
+    Serial.printf("[TX] incomplete %s id=%lu sent=%u/%u; reconnect required\n",
+       method,(unsigned long)id,(unsigned)written,(unsigned)packet.length());
+    return false;
+  }
+  if(!strcmp(method,"mining.submit"))
+    Serial.printf("[TX] submit id=%lu bytes=%u pending=%u gap=%lums\n",
+       (unsigned long)id,(unsigned)written,(unsigned)pendingCount,(unsigned long)submitMinGapMs);
+  return true;
 }
 // Match asynchronous share responses to the correct mining.submit ID.
 int findOutstanding(uint32_t id) {
@@ -486,7 +511,7 @@ void message(cJSON *root) {
        !(n>=1&&n<=16&&n==floor(n))) {drop("Subscribe failed");return;}
     extra2="";for(int i=0;i<(int)n;i++)extra2+="00";
     subscribed=true;
-    request(2,"mining.authorize",{wallet+"."+worker,"x"});
+    if(!request(2,"mining.authorize",{wallet+"."+worker,"x"}))drop("Stratum authorize TX failed");
   } else if(id==2) {
     authorized=ok&&cJSON_IsTrue(res);
     if(!authorized) drop("Wallet rejected");
@@ -500,7 +525,16 @@ void message(cJSON *root) {
       Serial.printf("[SHARE] rejected id=%lu reason=%s wireDiff=%.9g\n",
         (unsigned long)id,cJSON_IsArray(err)?item(err,1).c_str():"unknown",outstanding[index].wireDiff);
     }
+    uint32_t elapsed=millis()-outstanding[index].sentAt;
+    totalAckLagMs+=elapsed;shareAckCount++;
+    Serial.printf("[RX] submit id=%lu ok=%d latency=%lums pending=%u\n",
+      (unsigned long)id,(int)(ok&&cJSON_IsTrue(res)),(unsigned long)elapsed,(unsigned)pendingCount);
     clearOutstanding(index);consecutiveReplyTimeouts=0;
+    if(++replySuccessStreak>=12) {
+      replySuccessStreak=0;
+      if(submitMinGapMs>SHARE_MIN_GAP_FLOOR_MS)
+        submitMinGapMs=std::max(SHARE_MIN_GAP_FLOOR_MS,submitMinGapMs-500U);
+    }
   }
 }
 void runPool() {
@@ -513,19 +547,23 @@ void runPool() {
     if(!pool.connect(poolHost.c_str(),poolPort,2500)) {drop("Pool unreachable");return;}
     online=true;lastRx=millis();note("Subscribing");
     Serial.printf("[POOL] connected to %s:%u worker=%s\n",poolHost.c_str(),(unsigned)poolPort,worker.c_str());
-    request(1,"mining.subscribe",{"PEPEW-Clock/1.4.8"});return;
+    if(!request(1,"mining.subscribe",{"PEPEW-Clock/1.4.9"}))drop("Stratum subscribe TX failed");return;
   }
   if(!pool.connected()||millis()-lastRx>180000) {drop("Pool reconnect");return;}
   // A single late reply must NOT disconnect the entire pool session.
   for(int i=0;i<MAX_OUTSTANDING_SHARES;i++) {
-    if(outstanding[i].id!=0 && millis()-outstanding[i].sentAt>45000UL) {
+    if(outstanding[i].id!=0 && millis()-outstanding[i].sentAt>SHARE_ACK_TIMEOUT_MS) {
       Serial.printf("[SHARE] timeout id=%lu age=%lums\n",
         (unsigned long)outstanding[i].id,(unsigned long)(millis()-outstanding[i].sentAt));
-      shareReplyTimeouts++;consecutiveReplyTimeouts++;clearOutstanding(i);
+      shareReplyTimeouts++;consecutiveReplyTimeouts++;replySuccessStreak=0;
+      submitMinGapMs=std::min(SHARE_MIN_GAP_CEIL_MS,submitMinGapMs+2000U);
+      clearOutstanding(i);
     }
   }
-  if(consecutiveReplyTimeouts>=8) {
-    consecutiveReplyTimeouts=0;drop("8 unanswered shares; reconnect");return;
+  if(consecutiveReplyTimeouts>=2) {
+    Serial.printf("[POOL] %lu unanswered shares; reconnect; next gap=%lums\n",
+      (unsigned long)consecutiveReplyTimeouts,(unsigned long)submitMinGapMs);
+    drop("2 unanswered shares; reconnect");return;
   }
   // Avoid starving draw loop due to a burst of network packets.
   int readCount=0;
@@ -542,29 +580,23 @@ void runPool() {
   }
 }
 void flushFoundShares() {
-  if(!shareQueue) return;
-  ShareCandidate candidate;
-  int handled=0;
-  while(handled++<12 && xQueueReceive(shareQueue,&candidate,0)==pdTRUE) {
-    if(candidate.generation!=activeGeneration() || !active || !authorized || !online) {
-      staleCandidates++;continue;
-    }
-    if(pendingCount>=MAX_OUTSTANDING_SHARES) {
-      droppedShares++;
-      if(millis()-lastSubmitWindow>10000UL) {
-        lastSubmitWindow=millis();
-        Serial.printf("[POOL] share slots full: %u pending, total dropped=%lu\n",
-          (unsigned)pendingCount,(unsigned long)droppedShares);
-      }
-      continue;
-    }
+  if(!shareQueue || !active || !authorized || !online)return;
+  const uint32_t now=millis();
+  // Preserve valid queued candidates while pending slots or pacing limit submissions.
+  if(pendingCount>=MAX_OUTSTANDING_SHARES)return;
+  if(lastSubmitAt && now-lastSubmitAt<submitMinGapMs)return;
+  for(const auto &slot:outstanding)if(slot.id && now-slot.sentAt>9000U)return;
+  ShareCandidate candidate;int examined=0;
+  while(examined++<12 && xQueueReceive(shareQueue,&candidate,0)==pdTRUE) {
+    if(candidate.generation!=activeGeneration()) {staleCandidates++;continue;}
     char hex[9];snprintf(hex,sizeof(hex),"%08lx",(unsigned long)candidate.nonce);
     if(sequence>=2000000000)sequence=3;
     uint32_t id=sequence++;
-    if(addOutstanding(id,millis())) {
-      lastSubmitAt=millis();
-      request(id,"mining.submit",{wallet+"."+worker,job,extra2,jobTime,hex});
+    if(!addOutstanding(id,now))return;
+    if(!request(id,"mining.submit",{wallet+"."+worker,job,extra2,jobTime,hex})){
+      drop("Stratum submit TX failed");return;
     }
+    lastSubmitAt=now;return;
   }
 }
 void updateRate() {
@@ -644,8 +676,8 @@ bool stratumHashCheck() {
 
 void setup() {
   Serial.begin(115200);delay(150);
-  Serial.println("PEPEW Clock v" FW_VERSION " — first signed OTA field test");
-  Serial.println("[OTA-TEST] v1.4.8 booted; miner and user configuration retained");
+  Serial.println("PEPEW Clock v" FW_VERSION " — Stratum flow-control and realistic pickaxe OTA test");
+  Serial.println("[OTA-TEST] v1.4.9 booted; paced Stratum and new RGB565 pickaxe active");
   Serial.printf("Reset reason: %d; flash=%u\n",(int)esp_reset_reason(),ESP.getFlashChipSize());
   clockOtaEarlyBoot(FW_VERSION);
   pinMode(0,INPUT_PULLUP);
@@ -667,7 +699,7 @@ void setup() {
   benchmarkRate=count*1000000.0/(esp_timer_get_time()-start);
   Serial.printf("HooHash offline bench: %.2f H/s\n",benchmarkRate);
   line.reserve(4096); // avoid per-character heap churn on repeated Stratum messages
-  shareQueue=xQueueCreate(32,sizeof(ShareCandidate));
+  shareQueue=xQueueCreate(96,sizeof(ShareCandidate));
   if(!shareQueue) {healthy=false;note("Share queue allocation failed");return;}
   // Priority 1 is intentionally modest: Wi-Fi/TFT responsiveness comes first.
   // Worker and Arduino loop time-slice on Core 1; Wi-Fi/price are on Core 0.
@@ -734,13 +766,14 @@ void loop() {
     lastMinerStatus=now;
     Serial.printf("[MINER] %s 30s=%.2f H/s 1s=%.2f H/s hashes=%llu "
       "A=%lu(+%lu) R=%lu(+%lu) found=%lu pending=%u dropped=%lu "
-      "queueDropped=%lu stale=%lu timeouts=%lu wireDiff=%.9g acceptedWork=%.6g "
+       "queueDropped=%lu stale=%lu timeouts=%lu txFail=%lu ack=%lu gapMs=%lu wireDiff=%.9g acceptedWork=%.6g "
       "lastHash=%lums lastJob=%lums active=%d auth=%d wifi=%d pool=%d heap=%u\n",
       status.c_str(),realRate,oneSecondRate,(unsigned long long)ms.hashes,
       (unsigned long)accepted,(unsigned long)(accepted-acceptedAtLastDiag),
       (unsigned long)rejected,(unsigned long)(rejected-rejectedAtLastDiag),
       (unsigned long)ms.found,(unsigned)pendingCount,(unsigned long)droppedShares,
       (unsigned long)ms.queueDropped,(unsigned long)staleCandidates,(unsigned long)shareReplyTimeouts,
+      (unsigned long)shareTxFailures,(unsigned long)shareAckCount,(unsigned long)submitMinGapMs,
       jobDiff,acceptedWireDiffSum,(unsigned long)(now-ms.lastHashAt),
       (unsigned long)(now-lastJobAt),(int)active,(int)authorized,
       (int)(WiFi.status()==WL_CONNECTED),(int)online,ESP.getFreeHeap());
