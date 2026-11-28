@@ -1,0 +1,34 @@
+name: PEPEW Miner v1.4.6 RC1 - ESP32-S3 compile and tests
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+jobs:
+  arduino:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: arduino/setup-arduino-cli@v2
+      - name: Install ESP32 core and graphics libraries
+        run: |
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32@3.3.13
+          arduino-cli lib install "Adafruit GFX Library" "Adafruit ILI9341" "Adafruit BusIO"
+      - name: Compile with ESP32-S3, 16M flash, OPI PSRAM
+        run: |
+          mkdir -p dist
+          arduino-cli compile \
+            --fqbn esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi,PartitionScheme=default \
+            --output-dir dist PEPEWMiner
+      - name: HooHash host self-test
+        run: sh tests/run.sh
+      - name: Layout/static checks
+        run: python3 tests/validate_layout.py
+      - name: Upload firmware binaries for testing
+        uses: actions/upload-artifact@v4
+        with:
+          name: PEPEW-Miner-1.4.6-RC1-ESP32S3
+          path: dist/*
+          if-no-files-found: error

@@ -1,0 +1,745 @@
+// PEPEW Miner 1.4.6-RC1 — ESP32-S3 N16R8 + 2.8" ILI9341 320x240
+// Based on the PEPEW Miner v1.2 working Stratum/HooHash experimental source.
+// GPL-3.0-or-later. This is a TEST BUILD; do not mass distribute before validation.
+#include <Arduino.h>
+#include <SPI.h>
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <WebServer.h>
+#include <Preferences.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_ILI9341.h>
+#include <esp_timer.h>
+#include <esp_system.h>
+#include "sha256_compat.h"
+#include <cJSON.h>
+#include <algorithm>
+#include <vector>
+#include <math.h>
+#include <time.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+#include <freertos/task.h>
+#include <freertos/queue.h>
+#include "check.h"
+#include "pepew_icons.h"
+
+#define FW_VERSION "1.4.6"
+// The WORKING wiring verified with v1.4.x. DO NOT use the old v1.2 ZIP pin order.
+#define TFT_CS   10
+#define TFT_RST  11
+#define TFT_DC   12
+#define TFT_MOSI 13
+#define TFT_SCK  14
+
+static const uint16_t BLACK=ILI9341_BLACK;
+static const uint16_t LIME=0x7FE0, GREEN=0x07E0, PURPLE=0x780F;
+static const uint16_t PURPLE_EDGE=0xF81F, CYAN=0x07FF, RED=0xF800;
+static const uint16_t YELLOW=0xFFE0, WHITE=0xFFFF, GRAY=0xA514;
+static const uint16_t BROWN=0xAA20, METAL=0xC618, DARK_METAL=0x630C;
+
+// Hardware SPI: shares the proven pins of the v1.4.0 display build.
+Adafruit_ILI9341 tft(TFT_CS,TFT_DC,TFT_RST);
+WebServer web(80);
+Preferences prefs;
+WiFiClient pool;
+String ssid, password, wallet, worker, poolHost, line, extra1, extra2, job, jobTime, status, setupKey;
+uint16_t poolPort=39333;
+uint8_t target[32];
+uint32_t accepted=0, rejected=0, sequence=3;
+uint32_t retryAt=0, lastRx=0;
+// Multiple share requests may be in flight. Never stop hashing while waiting
+// for a Stratum mining.submit reply. 8 slots is intentionally RAM-bounded.
+struct OutstandingShare { uint32_t id; uint32_t sentAt; double wireDiff; };
+static const uint8_t MAX_OUTSTANDING_SHARES = 8;
+OutstandingShare outstanding[MAX_OUTSTANDING_SHARES] = {};
+uint8_t pendingCount = 0;
+uint32_t lastSubmitAt=0, lastReplyAt=0, lastJobAt=0;
+uint32_t shareReplyTimeouts=0, consecutiveReplyTimeouts=0, staleCandidates=0;
+uint32_t lastRateDiag=0;
+uint32_t lastTftRecovery=0, lastUiTick=0, lastWifiTick=0;
+bool authorized=false, subscribed=false, active=false, online=false, configure=false, healthy=false;
+// Mining is independent of TFT, Stratum I/O, Wi-Fi reconnect and HTTP(S).
+// pow_prepare()/pow_nonce() exclusively run in miningTask on core 1.
+// The control plane publishes an immutable 76-byte work header + target snapshot.
+struct WorkSnapshot { uint8_t header[76]; uint8_t target[32]; uint32_t generation; bool enabled; };
+struct ShareCandidate { uint32_t generation; uint32_t nonce; };
+static WorkSnapshot sharedWork={};
+static portMUX_TYPE miningMux=portMUX_INITIALIZER_UNLOCKED;
+static QueueHandle_t shareQueue=nullptr;
+static TaskHandle_t miningTaskHandle=nullptr;
+static uint64_t workerHashes=0;
+static uint32_t workerLastHashAt=0, workerFound=0, workerQueueDropped=0;
+struct MinerSnapshot { uint64_t hashes; uint32_t lastHashAt, found, queueDropped; };
+MinerSnapshot readMinerSnapshot() {
+  MinerSnapshot out={};
+  portENTER_CRITICAL(&miningMux);
+  out.hashes=workerHashes;out.lastHashAt=workerLastHashAt;
+  out.found=workerFound;out.queueDropped=workerQueueDropped;
+  portEXIT_CRITICAL(&miningMux);
+  return out;
+}
+uint32_t activeGeneration() {
+  uint32_t out;
+  portENTER_CRITICAL(&miningMux);out=sharedWork.generation;portEXIT_CRITICAL(&miningMux);
+  return out;
+}
+void pauseMining() {
+  portENTER_CRITICAL(&miningMux);
+  sharedWork.enabled=false;sharedWork.generation++;
+  portEXIT_CRITICAL(&miningMux);
+}
+void publishMiningWork(const uint8_t header[76],const uint8_t nextTarget[32]) {
+  portENTER_CRITICAL(&miningMux);
+  memcpy(sharedWork.header,header,76);
+  memcpy(sharedWork.target,nextTarget,32);
+  sharedWork.generation++;
+  sharedWork.enabled=online && authorized;
+  portEXIT_CRITICAL(&miningMux);
+}
+void authorizeMiningWork() {
+  portENTER_CRITICAL(&miningMux);
+  if(active && online && authorized) { sharedWork.enabled=true;sharedWork.generation++; }
+  portEXIT_CRITICAL(&miningMux);
+}
+void miningTask(void*) {
+  uint32_t seenGeneration=UINT32_MAX, nextNonce=0;
+  uint8_t targetLocal[32]={};uint8_t headerLocal[76]={};
+  uint32_t batch=0;
+  for(;;) {
+    WorkSnapshot snapshot;
+    portENTER_CRITICAL(&miningMux);
+    snapshot=sharedWork;
+    portEXIT_CRITICAL(&miningMux);
+    if(!snapshot.enabled) {vTaskDelay(pdMS_TO_TICKS(20));continue;}
+    if(snapshot.generation!=seenGeneration) {
+      memcpy(headerLocal,snapshot.header,76);
+      memcpy(targetLocal,snapshot.target,32);
+      uint32_t start=millis();
+      pow_prepare(headerLocal); // NEVER called by the networking task after startup.
+      seenGeneration=snapshot.generation;nextNonce=esp_random();
+      Serial.printf("[HASH] work generation=%lu matrix=%lums core=%d\n",
+         (unsigned long)seenGeneration,(unsigned long)(millis()-start),xPortGetCoreID());
+    }
+    const uint32_t nonceToHash=nextNonce++;
+    uint8_t digest[32];pow_nonce(nonceToHash,digest);
+    const bool found=(memcmp(digest,targetLocal,32)<=0);
+    const uint32_t now=millis();
+    portENTER_CRITICAL(&miningMux);
+    ++workerHashes;workerLastHashAt=now;if(found)++workerFound;
+    portEXIT_CRITICAL(&miningMux);
+    if(found && shareQueue) {
+      ShareCandidate candidate={seenGeneration,nonceToHash};
+      if(xQueueSend(shareQueue,&candidate,0)!=pdTRUE) {
+        portENTER_CRITICAL(&miningMux);workerQueueDropped++;portEXIT_CRITICAL(&miningMux);
+      }
+    }
+    // Cooperative scheduling: the display/network loop must never be starved.
+    if(++batch>=4) {batch=0;vTaskDelay(1);}
+  }
+}
+// Actual completed hashes sampled in ~1 s buckets over a true 30 s time window.
+// A share acknowledgment no longer controls the speed meter.
+static constexpr uint8_t RATE_BUCKETS=30;
+uint32_t bucketHash[RATE_BUCKETS]={}, bucketMs[RATE_BUCKETS]={};
+uint8_t bucketPos=0, bucketCount=0;
+uint32_t bucketHashTotal=0, bucketMsTotal=0, bucketSince=0;
+uint64_t lastMeterHashCount=0;
+double oneSecondRate=0;
+uint32_t droppedShares=0;
+uint32_t acceptedAtLastDiag=0, rejectedAtLastDiag=0;
+uint32_t lastDiffLog=0;
+uint32_t lastSubmitWindow=0;
+uint32_t lastMinerStatus=0;
+double nextDiff=0, jobDiff=0, realRate=0, benchmarkRate=0;
+double acceptedWireDiffSum=0, rejectedWireDiffSum=0;
+
+bool webStarted=false;
+int prevWifiLevel=-100;
+uint32_t lastDisplayA=UINT32_MAX, lastDisplayR=UINT32_MAX;
+int prevRateHundredths=-1;
+uint32_t lastPickFrame=0;
+uint8_t currentPickFrame=255;
+char lastPriceShown[24]="";
+char lastClockShown[6]="";
+
+// Price is read by a lower priority FreeRTOS task, so SHA256 work is not paused by HTTPS.
+SemaphoreHandle_t priceLock=nullptr;
+double priceUsd=0;
+uint32_t priceFetchedMillis=0;
+bool priceGood=false;
+
+String htmlEscape(String s) {
+  s.replace("&","&amp;"); s.replace("<","&lt;"); s.replace(">","&gt;");
+  s.replace("\"","&quot;"); s.replace("'","&#39;");
+  return s;
+}
+void note(const char *s) {
+  if(status != s) {status=s; Serial.println(status);}
+}
+
+// -------------------------- TFT: fixed layout, NO full-screen repaint per second.
+void showSetupScreen() {
+  tft.fillScreen(BLACK);
+  tft.setTextWrap(false);
+  tft.setTextSize(3); tft.setTextColor(YELLOW);tft.setCursor(7,6);tft.print("PEPEW");
+  tft.drawFastHLine(7,34,306,GREEN);
+  tft.setTextSize(2); tft.setTextColor(WHITE);
+  tft.setCursor(7,49); tft.print("WiFi: PEPEW-Setup");
+  tft.setCursor(7,79); tft.print("Password:");
+  tft.setCursor(7,105); tft.print(setupKey);
+  tft.setCursor(7,141); tft.print("192.168.4.1");
+  tft.setCursor(7,187); tft.printf("Bench %.1f H/s",benchmarkRate);
+}
+void wifiIcon(int x,int y,int level) {
+  if(level<0)level=0;
+  if(level>3)level=3;
+  // Small, anti-aliased RGB565 sprite. Full status region is NOT redrawn.
+  tft.drawRGBBitmap(x-16,y-13,PEPEW_WIFIS[level],PEPEW_WIFI_W,PEPEW_WIFI_H);
+}
+int wifiLevel() {
+  if(WiFi.status()!=WL_CONNECTED) return 0;
+  int dbm=WiFi.RSSI();
+  return dbm>=-58 ? 3 : dbm>=-72 ? 2 : 1;
+}
+// Geometric 7-segment font, guaranteed to stay within screen.
+// Digits 51x89, no glyph overflow or dependence on Adafruit_GFX font scaling.
+void segment(int x,int y,int w,int h,bool horizontal) {
+  tft.fillRoundRect(x,y,w,h,3,PURPLE);
+  tft.drawRoundRect(x,y,w,h,3,PURPLE_EDGE);
+  if(horizontal && w>10) tft.drawFastHLine(x+4,y+1,w-8,0xE03F);
+}
+void digit(int d,int x,int y) {
+  const uint8_t codes[10]={0x3F,0x06,0x5B,0x4F,0x66,0x6D,0x7D,0x07,0x7F,0x6F};
+  const uint8_t bits=(d>=0 && d<=9)?codes[d]:0;
+  const int w=52,h=93,t=8;
+  tft.fillRect(x-1,y-1,w+2,h+2,BLACK);
+  if(bits&0x01) segment(x+8,y,w-16,t,true);             // a
+  if(bits&0x02) segment(x+w-t,y+8,t,33,false);         // b
+  if(bits&0x04) segment(x+w-t,y+51,t,33,false);        // c
+  if(bits&0x08) segment(x+8,y+h-t,w-16,t,true);        // d
+  if(bits&0x10) segment(x,y+51,t,33,false);            // e
+  if(bits&0x20) segment(x,y+8,t,33,false);             // f
+  if(bits&0x40) segment(x+8,y+42,w-16,t,true);         // g
+}
+void drawClock(bool force=false) {
+  time_t now=time(nullptr);
+  struct tm tmv={};
+  char buf[6]="--:--";
+  bool synced=(now>1700000000 && localtime_r(&now,&tmv));
+  if(synced) snprintf(buf,sizeof(buf),"%02d:%02d",tmv.tm_hour,tmv.tm_min);
+  if(!force && strcmp(buf,lastClockShown)==0) return;
+  strncpy(lastClockShown,buf,sizeof(lastClockShown));
+  // x=25,88, 169,232 => visible width exactly 259px, right edge 284.
+  const int xs[4]={25,88,169,232};
+  for(int i=0;i<4;i++) {
+    char ch=buf[i<2?i:i+1];
+    digit(ch>='0' && ch<='9'?ch-'0':-1,xs[i],45);
+  }
+  tft.fillRect(152,74,11,38,BLACK);
+  tft.fillCircle(157,82,4,PURPLE_EDGE);
+  tft.fillCircle(157,105,4,PURPLE_EDGE);
+}
+void drawPick(int frame,bool moving) {
+  if(!moving)frame=1; // Stable natural pose when mining is paused.
+  if(frame<0 || frame>2)frame=1;
+  // Three refined metal/wood pickaxe frames; the rest of the status bar stays intact.
+  tft.drawRGBBitmap(3,153,PEPEW_PICKS[frame],PEPEW_PICK_W,PEPEW_PICK_H);
+}
+void drawRate(bool force=false) {
+  int value=(int)lround(realRate*100);
+  if(!force && value==prevRateHundredths) return;
+  prevRateHundredths=value;
+  tft.fillRect(45,156,113,29,BLACK);
+  tft.setTextSize(2); tft.setTextColor(CYAN); tft.setCursor(45,160);
+  if(realRate>=1000) tft.print(realRate,0);
+  else tft.print(realRate,2);
+  tft.setTextSize(1);tft.print(" H/s");
+}
+void drawShares(bool force=false) {
+  if(force || lastDisplayA!=accepted) {
+    lastDisplayA=accepted;
+    tft.fillRect(166,156,80,27,BLACK);
+    tft.setTextSize(2);tft.setTextColor(GREEN);tft.setCursor(166,160);
+    String s=String(accepted);
+    tft.print("A");
+    if(s.length()>5) {tft.setTextSize(1);tft.setCursor(181,166);}
+    tft.print(s);
+  }
+  if(force || lastDisplayR!=rejected) {
+    lastDisplayR=rejected;
+    tft.fillRect(251,156,68,27,BLACK);
+    tft.setTextSize(2);tft.setTextColor(RED);tft.setCursor(251,160);
+    String s=String(rejected);
+    tft.print("R");
+    if(s.length()>3) {tft.setTextSize(1);tft.setCursor(266,166);}
+    tft.print(s);
+  }
+}
+void drawPrice(bool force=false) {
+  double value=0; uint32_t ageMs=0;bool okay=false;
+  if(priceLock && xSemaphoreTake(priceLock,pdMS_TO_TICKS(5))==pdTRUE) {
+    value=priceUsd;ageMs=millis()-priceFetchedMillis;okay=priceGood;xSemaphoreGive(priceLock);
+  }
+  // Stale after 1 hour, even if NTP was not available during the fetch.
+  if(ageMs>3600000UL) okay=false;
+  char out[24];
+  if(!okay) strcpy(out,"--");
+  else if(value>=0.00000001) snprintf(out,sizeof(out),"$%.8f",value);
+  else snprintf(out,sizeof(out),"$%.10f",value);
+  if(!force && strcmp(out,lastPriceShown)==0) return;
+  strncpy(lastPriceShown,out,sizeof(lastPriceShown)-1);lastPriceShown[sizeof(lastPriceShown)-1]=0;
+  tft.fillRect(130,209,175,24,BLACK);
+  tft.setTextColor(YELLOW);tft.setTextSize(2);tft.setCursor(130,210);
+  size_t n=strlen(out);
+  if(n>14) tft.setTextSize(1);
+  tft.print(out);
+}
+void drawHeader() {
+  tft.fillScreen(BLACK);tft.setTextWrap(false);
+  tft.setTextSize(3);tft.setTextColor(YELLOW);tft.setCursor(7,4);tft.print("PEPEW");
+  // Thin kinked top border like chosen concept.
+  tft.drawFastHLine(7,34,108,LIME); tft.drawLine(115,34,123,30,LIME);
+  tft.drawFastHLine(123,30,190,LIME);
+  tft.setTextSize(1);tft.setTextColor(WHITE);tft.setCursor(267,7);tft.print("v" FW_VERSION);
+  tft.drawFastHLine(7,190,306,LIME);
+  tft.drawRoundRect(6,202,308,33,7,LIME);
+  // Draw a real colored frog-face RGB565 sprite instead of an unsupported Unicode emoji.
+  tft.drawRGBBitmap(13,206,PEPEW_FROG,PEPEW_FROG_W,PEPEW_FROG_H);
+  tft.setTextSize(2);tft.setTextColor(WHITE);tft.setCursor(45,210);tft.print("Price");
+  prevWifiLevel=-100;lastClockShown[0]='\0';lastPriceShown[0]='\0';
+  lastDisplayA=lastDisplayR=UINT32_MAX;prevRateHundredths=-1;currentPickFrame=255;
+}
+void paintDisplay(bool all=false) {
+  if(configure) return;
+  if(all) drawHeader();
+  int level=wifiLevel();
+  if(all || prevWifiLevel!=level) {
+    prevWifiLevel=level;wifiIcon(245,15,level);
+  }
+  drawClock(all);drawRate(all);drawShares(all);drawPrice(all);
+}
+
+// -------------------------- Setup portal (only active in AP mode)
+void startSetup() {
+  if(configure) return;
+  configure=true; online=authorized=subscribed=active=false; pauseMining(); pool.stop();
+  for(auto &slot:outstanding) slot.id=0; pendingCount=0;
+  char key[14];
+  snprintf(key,sizeof(key),"%08lx%04lx",(unsigned long)esp_random(),(unsigned long)(esp_random()&0xFFFF));
+  setupKey=key;
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP("PEPEW-Setup",setupKey.c_str());
+  Serial.printf("Setup AP PEPEW-Setup password=%s, URL http://192.168.4.1\n",setupKey.c_str());
+  if(!webStarted) {
+    web.on("/",HTTP_GET,[](){
+      String h="<!doctype html><html><meta name='viewport' content='width=device-width,initial-scale=1'><meta charset='utf-8'><title>PEPEW Setup</title>";
+      h+="<style>body{font:16px sans-serif;background:#111;color:#eee;max-width:460px;margin:30px auto;padding:15px}input{display:block;width:100%;padding:10px;margin:6px 0 18px;box-sizing:border-box}button{padding:12px;background:#8f3;border:0}</style>";
+      h+="<h2>PEPEW Miner " FW_VERSION "</h2><p>Wi-Fi 2.4 GHz and PEPEW Lab Pool settings</p><form method='POST' action='/save'>";
+      h+="Wi-Fi SSID<input name='s' maxlength='32' required value='"+htmlEscape(ssid)+"'>";
+      h+="Wi-Fi password (empty: keep existing)<input name='p' type='password' maxlength='63'>";
+      h+="PEPEW wallet<input name='w' maxlength='80' required value='"+htmlEscape(wallet)+"'>";
+      h+="Worker<input name='worker' maxlength='24' value='"+htmlEscape(worker)+"'>";
+      h+="Pool host<input name='host' maxlength='80' value='"+htmlEscape(poolHost)+"'>";
+      h+="Pool port<input name='port' type='number' min='1' max='65535' value='"+String(poolPort)+"'>";
+      h+="<button>Save and restart</button></form></html>";
+      web.send(200,"text/html; charset=utf-8",h);
+    });
+    web.on("/save",HTTP_POST,[](){
+      String s=web.arg("s"),p=web.arg("p"),w=web.arg("w");
+      String wr=web.arg("worker"), h=web.arg("host");
+      s.trim();w.trim();wr.trim();h.trim();
+      if(s.length()==0 || s.length()>32 || p.length()>63 || w.length()<20 || w.length()>80 ||
+         strspn(w.c_str(),"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz")!=w.length() ||
+         wr.length()>24 || h.length()>80 || h.indexOf('/')>=0 || h.indexOf(':')>=0 ||
+         web.arg("port").toInt()<1 || web.arg("port").toInt()>65535) {
+        web.send(400,"text/plain","Invalid configuration");return;
+      }
+      if(h.length()==0) h="pool.pepepow.net";
+      if(wr.length()==0) wr="esp32";
+      prefs.putString("ssid",s);
+      if(p.length()) prefs.putString("pass",p);
+      prefs.putString("wallet",w);prefs.putString("worker",wr);
+      prefs.putString("pool",h);prefs.putUShort("port",(uint16_t)web.arg("port").toInt());
+      web.send(200,"text/plain","Saved. Rebooting..."); delay(350);ESP.restart();
+    });
+    web.begin();webStarted=true;
+  }
+  note("Setup mode");showSetupScreen();
+}
+
+// -------------------------- PEPEW Lab Pool: original v1.2 mining engine
+int nibble(char c) {
+  if(c>='0'&&c<='9') return c-'0';if(c>='A'&&c<='F') return c-'A'+10;
+  if(c>='a'&&c<='f') return c-'a'+10;return -1;
+}
+bool decode(const String &s,uint8_t *out,size_t n) {
+  if(s.length()!=2*n) return false;
+  for(size_t i=0;i<n;i++) {
+    int a=nibble(s[2*i]),b=nibble(s[2*i+1]);if(a<0||b<0) return false;
+    out[i]=(a<<4)|b;
+  }return true;
+}
+String item(cJSON *a,int i) {
+  const char *s=cJSON_GetStringValue(cJSON_GetArrayItem(a,i));return s?s:"";
+}
+void setTarget(double wire) {
+  // v1.2 Lab Pool uses wire difficulty scale 65536.
+  double value=ldexp(65535.0,224)/(wire/65536.0);
+  if(value>=ldexp(1.0,256)) {memset(target,255,32);return;}
+  for(int i=0;i<32;i++) {
+    int shift=248-8*i;target[i]=(uint8_t)ldexp(value,-shift);
+    value-=ldexp((double)target[i],shift);
+  }
+}
+// Portable, host-validated double SHA-256 (no mbedTLS dependency).
+void sha256d(const uint8_t *data,size_t size,uint8_t *digest) {
+  pepew_sha256d(data,size,digest);
+}
+
+bool newJob(cJSON *p) {
+  if(!subscribed || !(nextDiff>0) || cJSON_GetArraySize(p)<9) return false;
+  uint8_t h[80]={}, branch[64];
+  String id=item(p,0), tm=item(p,7);
+  cJSON *branches=cJSON_GetArrayItem(p,4);
+  if(!id.length() || !cJSON_IsArray(branches) || !decode(item(p,5),h,4) ||
+     !decode(item(p,1),h+4,32) || !decode(tm,h+68,4) || !decode(item(p,6),h+72,4)) return false;
+  String cb=item(p,2)+extra1+extra2+item(p,3);
+  if(cb.length()%2!=0 || cb.length()>8192) return false;
+  std::vector<uint8_t> bytes(cb.length()/2);
+  if(bytes.empty()||!decode(cb,bytes.data(),bytes.size())) return false;
+  sha256d(bytes.data(),bytes.size(),branch);
+  for(int i=0;i<cJSON_GetArraySize(branches);i++) {
+    if(!decode(item(branches,i),branch+32,32)) return false;
+    sha256d(branch,64,branch);
+  }
+  memcpy(h+36,branch,32);
+  for(int i=0;i<36;i+=4) std::reverse(h+i,h+i+4);
+  std::reverse(h+68,h+72);std::reverse(h+72,h+76);
+  setTarget(nextDiff);jobDiff=nextDiff;
+  Serial.printf("[JOB] new work, pool wire-diff=%.8g, worker=%s\n",
+      nextDiff,worker.c_str());
+  job=id;jobTime=tm;
+  lastJobAt=millis();
+  publishMiningWork(h,target);
+  return true;
+}
+void drop(const char *reason) {
+  pool.stop();online=authorized=subscribed=active=false;pauseMining();
+  for(auto &slot:outstanding) slot.id=0;pendingCount=0;consecutiveReplyTimeouts=0;
+  // Do NOT zero the hashrate meter on a network event. Its real-hash
+  // 30s window naturally decays while the mining worker is paused.
+  nextDiff=jobDiff=0;line="";extra1="";extra2="";
+  retryAt=millis()+5000;note(reason);
+}
+void request(uint32_t id,const char *method,std::initializer_list<String> args) {
+  cJSON *root=cJSON_CreateObject();
+  cJSON_AddNumberToObject(root,"id",id);cJSON_AddStringToObject(root,"method",method);
+  cJSON *params=cJSON_AddArrayToObject(root,"params");
+  for(const String &s:args)cJSON_AddItemToArray(params,cJSON_CreateString(s.c_str()));
+  char *msg=cJSON_PrintUnformatted(root);
+  if(msg) {pool.print(msg);pool.print('\n');cJSON_free(msg);}cJSON_Delete(root);
+}
+// Match asynchronous share responses to the correct mining.submit ID.
+int findOutstanding(uint32_t id) {
+  for(int i=0;i<MAX_OUTSTANDING_SHARES;i++)
+    if(outstanding[i].id==id) return i;
+  return -1;
+}
+bool addOutstanding(uint32_t id,uint32_t now) {
+  for(auto &slot:outstanding) {
+    if(slot.id==0) {
+      slot.id=id;slot.sentAt=now;slot.wireDiff=jobDiff;pendingCount++;return true;
+    }
+  }
+  return false;
+}
+void clearOutstanding(int i) {
+  if(i<0 || i>=MAX_OUTSTANDING_SHARES || !outstanding[i].id) return;
+  outstanding[i].id=0;
+  if(pendingCount)pendingCount--;
+  lastReplyAt=millis();
+}
+void message(cJSON *root) {
+  cJSON *res=cJSON_GetObjectItem(root,"result"),*err=cJSON_GetObjectItem(root,"error");
+  cJSON *params=cJSON_GetObjectItem(root,"params");
+  const char *method=cJSON_GetStringValue(cJSON_GetObjectItem(root,"method"));
+  if(method) {
+    if(!strcmp(method,"mining.set_difficulty")) {
+      nextDiff=cJSON_GetNumberValue(cJSON_GetArrayItem(params,0));
+      if(!isfinite(nextDiff)||nextDiff<=0) drop("Bad difficulty");
+      else Serial.printf("[POOL] set_difficulty wire=%.9g\n", nextDiff);
+    } else if(!strcmp(method,"mining.notify")) {
+      active=newJob(params);if(!active)pauseMining();
+      note(active?"Job received":"Unsupported job");
+    } else if(!strcmp(method,"mining.set_extranonce")) drop("New subscription");
+    return;
+  }
+  double id=cJSON_GetNumberValue(cJSON_GetObjectItem(root,"id"));
+  bool ok=(!err||cJSON_IsNull(err));
+  if(id==1) {
+    extra1=item(res,1);double n=cJSON_GetNumberValue(cJSON_GetArrayItem(res,2));
+    uint8_t tmp[32];
+    if(!ok||extra1.length()>64||!decode(extra1,tmp,extra1.length()/2)||
+       !(n>=1&&n<=16&&n==floor(n))) {drop("Subscribe failed");return;}
+    extra2="";for(int i=0;i<(int)n;i++)extra2+="00";
+    subscribed=true;
+    request(2,"mining.authorize",{wallet+"."+worker,"x"});
+  } else if(id==2) {
+    authorized=ok&&cJSON_IsTrue(res);
+    if(!authorized) drop("Wallet rejected");
+    else {authorizeMiningWork();note(active?"Mining":"Waiting for job");}
+  } else if(id>=3 && id<=2000000000.0 && id==floor(id) &&
+            findOutstanding((uint32_t)id)>=0) {
+    const int index=findOutstanding((uint32_t)id);
+    if(ok&&cJSON_IsTrue(res)) {accepted++;acceptedWireDiffSum+=outstanding[index].wireDiff;}
+    else {
+      rejected++;rejectedWireDiffSum+=outstanding[index].wireDiff;
+      Serial.printf("[SHARE] rejected id=%lu reason=%s wireDiff=%.9g\n",
+        (unsigned long)id,cJSON_IsArray(err)?item(err,1).c_str():"unknown",outstanding[index].wireDiff);
+    }
+    clearOutstanding(index);consecutiveReplyTimeouts=0;
+  }
+}
+void runPool() {
+  if(WiFi.status()!=WL_CONNECTED) {
+    if(online)drop("WiFi lost");
+    note("Connecting WiFi");return;
+  }
+  if(!online) {
+    if((int32_t)(millis()-retryAt)<0) return;
+    if(!pool.connect(poolHost.c_str(),poolPort,2500)) {drop("Pool unreachable");return;}
+    online=true;lastRx=millis();note("Subscribing");
+    Serial.printf("[POOL] connected to %s:%u worker=%s\n",poolHost.c_str(),(unsigned)poolPort,worker.c_str());
+    request(1,"mining.subscribe",{"PEPEW-ESP32/1.4.6"});return;
+  }
+  if(!pool.connected()||millis()-lastRx>180000) {drop("Pool reconnect");return;}
+  // A single late reply must NOT disconnect the entire pool session.
+  for(int i=0;i<MAX_OUTSTANDING_SHARES;i++) {
+    if(outstanding[i].id!=0 && millis()-outstanding[i].sentAt>45000UL) {
+      Serial.printf("[SHARE] timeout id=%lu age=%lums\n",
+        (unsigned long)outstanding[i].id,(unsigned long)(millis()-outstanding[i].sentAt));
+      shareReplyTimeouts++;consecutiveReplyTimeouts++;clearOutstanding(i);
+    }
+  }
+  if(consecutiveReplyTimeouts>=8) {
+    consecutiveReplyTimeouts=0;drop("8 unanswered shares; reconnect");return;
+  }
+  // Avoid starving draw loop due to a burst of network packets.
+  int readCount=0;
+  while(pool.available()&&readCount++<1024) {
+    int ch=pool.read();if(ch<0)break;
+    if(ch=='\n') {
+      cJSON *doc=cJSON_Parse(line.c_str());line="";
+      if(!doc){drop("Invalid JSON");return;}
+      lastRx=millis();message(doc);cJSON_Delete(doc);
+      if(!online)return;
+    } else if(ch!='\r') {
+      if(line.length()>=16384||!line.concat((char)ch)) {drop("Job too large");return;}
+    }
+  }
+}
+void flushFoundShares() {
+  if(!shareQueue) return;
+  ShareCandidate candidate;
+  int handled=0;
+  while(handled++<12 && xQueueReceive(shareQueue,&candidate,0)==pdTRUE) {
+    if(candidate.generation!=activeGeneration() || !active || !authorized || !online) {
+      staleCandidates++;continue;
+    }
+    if(pendingCount>=MAX_OUTSTANDING_SHARES) {
+      droppedShares++;
+      if(millis()-lastSubmitWindow>10000UL) {
+        lastSubmitWindow=millis();
+        Serial.printf("[POOL] share slots full: %u pending, total dropped=%lu\n",
+          (unsigned)pendingCount,(unsigned long)droppedShares);
+      }
+      continue;
+    }
+    char hex[9];snprintf(hex,sizeof(hex),"%08lx",(unsigned long)candidate.nonce);
+    if(sequence>=2000000000)sequence=3;
+    uint32_t id=sequence++;
+    if(addOutstanding(id,millis())) {
+      lastSubmitAt=millis();
+      request(id,"mining.submit",{wallet+"."+worker,job,extra2,jobTime,hex});
+    }
+  }
+}
+void updateRate() {
+  const uint32_t now=millis();
+  if(now-bucketSince<1000UL) return;
+  const uint32_t dt=now-bucketSince;
+  bucketSince=now;
+  const uint64_t completed=readMinerSnapshot().hashes;
+  // New hashes are counted by the independent worker, even during blocking
+  // TCP connect, HTTP requests or TFT drawing.
+  const uint32_t hashes=(uint32_t)(completed-lastMeterHashCount);
+  lastMeterHashCount=completed;
+  oneSecondRate=(double)hashes*1000.0/(double)dt;
+  // Time-weighted sliding window: network/UI pauses count as real elapsed time.
+  if(bucketCount==RATE_BUCKETS) {
+    bucketHashTotal-=bucketHash[bucketPos];
+    bucketMsTotal-=bucketMs[bucketPos];
+  } else bucketCount++;
+  bucketHash[bucketPos]=hashes;
+  bucketMs[bucketPos]=dt;
+  bucketHashTotal+=hashes;
+  bucketMsTotal+=dt;
+  bucketPos=(bucketPos+1)%RATE_BUCKETS;
+  realRate=bucketMsTotal? (double)bucketHashTotal*1000.0/(double)bucketMsTotal : 0.0;
+  // The 30-second rate is not masked; the pick stops if hashes stop.
+}
+
+// -------------------------- Live PEPEW market data from CoinPaprika
+void fetchPrice() {
+  if(WiFi.status()!=WL_CONNECTED) return;
+  WiFiClientSecure client;
+  // Prototype-only. Replace with a verified CA certificate / pin before selling devices.
+  client.setInsecure();
+  HTTPClient http;
+  http.setConnectTimeout(3500);http.setTimeout(5000);
+  if(!http.begin(client,"https://api.coinpaprika.com/v1/tickers/pepew-pepe-pow")) return;
+  int code=http.GET();
+  if(code==HTTP_CODE_OK) {
+    String body=http.getString();
+    cJSON *root=cJSON_Parse(body.c_str());
+    if(root) {
+      cJSON *quotes=cJSON_GetObjectItem(root,"quotes");
+      cJSON *usd=cJSON_GetObjectItem(quotes,"USD");
+      cJSON *p=cJSON_GetObjectItem(usd,"price");
+      double v=cJSON_GetNumberValue(p);
+      if(isfinite(v)&&v>0&&v<1.0 && priceLock &&
+         xSemaphoreTake(priceLock,pdMS_TO_TICKS(500))==pdTRUE) {
+        priceUsd=v;priceFetchedMillis=millis();priceGood=true;
+        xSemaphoreGive(priceLock);
+        Serial.printf("Price: %.10f USD (CoinPaprika)\n",v);
+      }
+      cJSON_Delete(root);
+    }
+  } else Serial.printf("Price request failed HTTP=%d\n",code);
+  http.end();
+}
+void priceTask(void*) {
+  uint32_t lastCheck=millis()-900000UL;
+  for(;;) {
+    uint32_t now=millis();
+    if(WiFi.status()==WL_CONNECTED && now-lastCheck>=900000UL) {
+      lastCheck=now;fetchPrice();
+    }
+    vTaskDelay(pdMS_TO_TICKS(1000));
+  }
+}
+
+// Check coinbase/Merkle SHA-256 on the device before any Stratum work.
+// Chain self-test covers HooHash independently; this test covers the new SHA driver.
+bool stratumHashCheck() {
+  static const uint8_t expected[32] = {0xba,0x78,0x16,0xbf,0x8f,0x01,0xcf,0xea,0x41,0x41,0x40,0xde,0x5d,0xae,0x22,0x23,0xb0,0x03,0x61,0xa3,0x96,0x17,0x7a,0x9c,0xb4,0x10,0xff,0x61,0xf2,0x00,0x15,0xad};
+  static const uint8_t abc[] = {'a','b','c'};
+  uint8_t output[32];
+  pepew_sha256(abc,sizeof(abc),output);
+  return memcmp(output,expected,sizeof(expected))==0;
+}
+
+void setup() {
+  Serial.begin(115200);delay(150);
+  Serial.println("PEPEW Miner v" FW_VERSION " — RC1 portable SHA256 + dual-task mining");
+  Serial.printf("Reset reason: %d; flash=%u\n",(int)esp_reset_reason(),ESP.getFlashChipSize());
+  pinMode(0,INPUT_PULLUP);
+  SPI.begin(TFT_SCK,-1,TFT_MOSI,TFT_CS);
+  tft.begin(10000000);tft.setRotation(1);drawHeader();
+  healthy=chainCheck();
+  note(healthy?"HooHash self-test OK":"HooHash self-test FAILED");
+  bool shaOk=stratumHashCheck();
+  Serial.println(shaOk?"Stratum SHA256 self-test OK":"Stratum SHA256 self-test FAILED");
+  healthy=healthy && shaOk;
+  if(!healthy) {
+    tft.setCursor(10,155);tft.setTextSize(2);tft.setTextColor(RED);
+    tft.print("HASH TEST FAILED");return;
+  }
+  // Offline reference benchmark (does not imply pool acceptance).
+  uint8_t sample[32];uint32_t count=0;
+  int64_t start=esp_timer_get_time();
+  do {pow_nonce(count++,sample);delay(1);} while(esp_timer_get_time()-start<1200000);
+  benchmarkRate=count*1000000.0/(esp_timer_get_time()-start);
+  Serial.printf("HooHash offline bench: %.2f H/s\n",benchmarkRate);
+  line.reserve(4096); // avoid per-character heap churn on repeated Stratum messages
+  shareQueue=xQueueCreate(32,sizeof(ShareCandidate));
+  if(!shareQueue) {healthy=false;note("Share queue allocation failed");return;}
+  // Priority 1 is intentionally modest: Wi-Fi/TFT responsiveness comes first.
+  // Worker and Arduino loop time-slice on Core 1; Wi-Fi/price are on Core 0.
+  if(xTaskCreatePinnedToCore(miningTask,"hoohash",12288,nullptr,1,&miningTaskHandle,1)!=pdPASS) {
+    healthy=false;note("Mining worker start failed");return;
+  }
+  prefs.begin("pepew",false);
+  ssid=prefs.getString("ssid","");password=prefs.getString("pass","");
+  wallet=prefs.getString("wallet","");
+  worker=prefs.getString("worker","esp32");if(!worker.length())worker="esp32";
+  poolHost=prefs.getString("pool","pool.pepepow.net");
+  if(!poolHost.length())poolHost="pool.pepepow.net";
+  poolPort=prefs.getUShort("port",39333);if(!poolPort)poolPort=39333;
+  priceLock=xSemaphoreCreateMutex();
+  // POSIX TZ sign is inverted: MSK-3 == UTC+03:00, no DST.
+  configTzTime("MSK-3","pool.ntp.org","time.google.com","time.cloudflare.com");
+  WiFi.setAutoReconnect(true);
+  if(ssid.length() && wallet.length()) {
+    WiFi.mode(WIFI_STA);WiFi.begin(ssid.c_str(),password.c_str());
+    note("Connecting WiFi");
+  } else startSetup();
+  if(xTaskCreatePinnedToCore(priceTask,"price",12288,nullptr,1,nullptr,0)!=pdPASS)
+    Serial.println("Price background task creation failed");
+  lastTftRecovery=millis();bucketSince=millis();
+  if(!configure) paintDisplay(true);
+}
+void loop() {
+  static uint32_t pressed=0;static bool setupTriggered=false;
+  if(digitalRead(0)==LOW) {
+    if(!pressed)pressed=millis();
+    if(!setupTriggered && !configure && millis()-pressed>3000) {
+      setupTriggered=true;drop("Setup button");startSetup();
+    }
+  } else {pressed=0;setupTriggered=false;}
+  if(!healthy) {delay(500);return;}
+  if(configure) {web.handleClient();delay(2);return;}
+  runPool();
+  flushFoundShares();
+  uint32_t now=millis();
+  updateRate();
+  if(now-lastUiTick>=1000) {lastUiTick=now;paintDisplay();}
+  // Pick animation is driven by actual recent hashing, not just network/job status.
+  MinerSnapshot ms=readMinerSnapshot();
+  bool moving=(active && authorized && online && ms.lastHashAt>0 && now-ms.lastHashAt<1500);
+  if(moving && now-lastPickFrame>=330) {
+    lastPickFrame=now;uint8_t frame=(now/330)%3;
+    if(frame!=currentPickFrame) {currentPickFrame=frame;drawPick(frame,true);}
+  } else if(!moving && currentPickFrame!=1) {
+    currentPickFrame=1;drawPick(1,false);
+  }
+  if(WiFi.status()!=WL_CONNECTED && now-lastWifiTick>=15000) {
+    lastWifiTick=now;WiFi.reconnect();
+  }
+  // Preventative TFT reinitialization; not a proven fix for hardware SPI failures.
+  if(now-lastTftRecovery>=21600000UL) {
+    lastTftRecovery=now;tft.begin(10000000);tft.setRotation(1);
+    paintDisplay(true);Serial.println("TFT periodic reinit (6h)");
+  }
+  // Diagnostics: hash freshness, share queue, Wi-Fi, and pool state.
+  // With these fields a 0 H/s reading can be traced to the actual cause.
+  if(now-lastMinerStatus>=10000UL) {
+    lastMinerStatus=now;
+    Serial.printf("[MINER] %s 30s=%.2f H/s 1s=%.2f H/s hashes=%llu "
+      "A=%lu(+%lu) R=%lu(+%lu) found=%lu pending=%u dropped=%lu "
+      "queueDropped=%lu stale=%lu timeouts=%lu wireDiff=%.9g acceptedWork=%.6g "
+      "lastHash=%lums lastJob=%lums active=%d auth=%d wifi=%d pool=%d heap=%u\n",
+      status.c_str(),realRate,oneSecondRate,(unsigned long long)ms.hashes,
+      (unsigned long)accepted,(unsigned long)(accepted-acceptedAtLastDiag),
+      (unsigned long)rejected,(unsigned long)(rejected-rejectedAtLastDiag),
+      (unsigned long)ms.found,(unsigned)pendingCount,(unsigned long)droppedShares,
+      (unsigned long)ms.queueDropped,(unsigned long)staleCandidates,(unsigned long)shareReplyTimeouts,
+      jobDiff,acceptedWireDiffSum,(unsigned long)(now-ms.lastHashAt),
+      (unsigned long)(now-lastJobAt),(int)active,(int)authorized,
+      (int)(WiFi.status()==WL_CONNECTED),(int)online,ESP.getFreeHeap());
+    acceptedAtLastDiag=accepted;rejectedAtLastDiag=rejected;
+  }
+  delay(1);
+}

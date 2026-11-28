@@ -1,0 +1,357 @@
+--- PEPEWMiner_v1.4.4.ino
++++ PEPEWMiner_v1.4.5.ino
+@@ -1,4 +1,4 @@
+-// PEPEW Miner 1.4.4-RC1 — ESP32-S3 N16R8 + 2.8" ILI9341 320x240
++// PEPEW Miner 1.4.5-RC1 — ESP32-S3 N16R8 + 2.8" ILI9341 320x240
+ // Based on the PEPEW Miner v1.2 working Stratum/HooHash experimental source.
+ // GPL-3.0-or-later. This is a TEST BUILD; do not mass distribute before validation.
+ #include <Arduino.h>
+@@ -22,10 +22,11 @@
+ #include <freertos/FreeRTOS.h>
+ #include <freertos/semphr.h>
+ #include <freertos/task.h>
++#include <freertos/queue.h>
+ #include "check.h"
+ #include "pepew_icons.h"
+ 
+-#define FW_VERSION "1.4.4"
++#define FW_VERSION "1.4.5"
+ // The WORKING wiring verified with v1.4.x. DO NOT use the old v1.2 ZIP pin order.
+ #define TFT_CS   10
+ #define TFT_RST  11
+@@ -47,7 +48,7 @@
+ String ssid, password, wallet, worker, poolHost, line, extra1, extra2, job, jobTime, status, setupKey;
+ uint16_t poolPort=39333;
+ uint8_t target[32];
+-uint32_t nonce=0, accepted=0, rejected=0, sequence=3;
++uint32_t accepted=0, rejected=0, sequence=3;
+ uint32_t retryAt=0, lastRx=0;
+ // Multiple share requests may be in flight. Never stop hashing while waiting
+ // for a Stratum mining.submit reply. 8 slots is intentionally RAM-bounded.
+@@ -56,25 +57,105 @@
+ OutstandingShare outstanding[MAX_OUTSTANDING_SHARES] = {};
+ uint8_t pendingCount = 0;
+ uint32_t lastSubmitAt=0, lastReplyAt=0, lastJobAt=0;
++uint32_t shareReplyTimeouts=0, consecutiveReplyTimeouts=0, staleCandidates=0;
+ uint32_t lastRateDiag=0;
+ uint32_t lastTftRecovery=0, lastUiTick=0, lastWifiTick=0;
+-uint32_t lastHashAt=0;
++bool authorized=false, subscribed=false, active=false, online=false, configure=false, healthy=false;
++// Mining is independent of TFT, Stratum I/O, Wi-Fi reconnect and HTTP(S).
++// pow_prepare()/pow_nonce() exclusively run in miningTask on core 1.
++// The control plane publishes an immutable 76-byte work header + target snapshot.
++struct WorkSnapshot { uint8_t header[76]; uint8_t target[32]; uint32_t generation; bool enabled; };
++struct ShareCandidate { uint32_t generation; uint32_t nonce; };
++static WorkSnapshot sharedWork={};
++static portMUX_TYPE miningMux=portMUX_INITIALIZER_UNLOCKED;
++static QueueHandle_t shareQueue=nullptr;
++static TaskHandle_t miningTaskHandle=nullptr;
++static uint64_t workerHashes=0;
++static uint32_t workerLastHashAt=0, workerFound=0, workerQueueDropped=0;
++struct MinerSnapshot { uint64_t hashes; uint32_t lastHashAt, found, queueDropped; };
++MinerSnapshot readMinerSnapshot() {
++  MinerSnapshot out={};
++  portENTER_CRITICAL(&miningMux);
++  out.hashes=workerHashes;out.lastHashAt=workerLastHashAt;
++  out.found=workerFound;out.queueDropped=workerQueueDropped;
++  portEXIT_CRITICAL(&miningMux);
++  return out;
++}
++uint32_t activeGeneration() {
++  uint32_t out;
++  portENTER_CRITICAL(&miningMux);out=sharedWork.generation;portEXIT_CRITICAL(&miningMux);
++  return out;
++}
++void pauseMining() {
++  portENTER_CRITICAL(&miningMux);
++  sharedWork.enabled=false;sharedWork.generation++;
++  portEXIT_CRITICAL(&miningMux);
++}
++void publishMiningWork(const uint8_t header[76],const uint8_t nextTarget[32]) {
++  portENTER_CRITICAL(&miningMux);
++  memcpy(sharedWork.header,header,76);
++  memcpy(sharedWork.target,nextTarget,32);
++  sharedWork.generation++;
++  sharedWork.enabled=online && authorized;
++  portEXIT_CRITICAL(&miningMux);
++}
++void authorizeMiningWork() {
++  portENTER_CRITICAL(&miningMux);
++  if(active && online && authorized) { sharedWork.enabled=true;sharedWork.generation++; }
++  portEXIT_CRITICAL(&miningMux);
++}
++void miningTask(void*) {
++  uint32_t seenGeneration=UINT32_MAX, nextNonce=0;
++  uint8_t targetLocal[32]={};uint8_t headerLocal[76]={};
++  uint32_t batch=0;
++  for(;;) {
++    WorkSnapshot snapshot;
++    portENTER_CRITICAL(&miningMux);
++    snapshot=sharedWork;
++    portEXIT_CRITICAL(&miningMux);
++    if(!snapshot.enabled) {vTaskDelay(pdMS_TO_TICKS(20));continue;}
++    if(snapshot.generation!=seenGeneration) {
++      memcpy(headerLocal,snapshot.header,76);
++      memcpy(targetLocal,snapshot.target,32);
++      uint32_t start=millis();
++      pow_prepare(headerLocal); // NEVER called by the networking task after startup.
++      seenGeneration=snapshot.generation;nextNonce=esp_random();
++      Serial.printf("[HASH] work generation=%lu matrix=%lums core=%d\n",
++         (unsigned long)seenGeneration,(unsigned long)(millis()-start),xPortGetCoreID());
++    }
++    const uint32_t nonceToHash=nextNonce++;
++    uint8_t digest[32];pow_nonce(nonceToHash,digest);
++    const bool found=(memcmp(digest,targetLocal,32)<=0);
++    const uint32_t now=millis();
++    portENTER_CRITICAL(&miningMux);
++    ++workerHashes;workerLastHashAt=now;if(found)++workerFound;
++    portEXIT_CRITICAL(&miningMux);
++    if(found && shareQueue) {
++      ShareCandidate candidate={seenGeneration,nonceToHash};
++      if(xQueueSend(shareQueue,&candidate,0)!=pdTRUE) {
++        portENTER_CRITICAL(&miningMux);workerQueueDropped++;portEXIT_CRITICAL(&miningMux);
++      }
++    }
++    // Cooperative scheduling: the display/network loop must never be starved.
++    if(++batch>=4) {batch=0;vTaskDelay(1);}
++  }
++}
+ // Actual completed hashes sampled in ~1 s buckets over a true 30 s time window.
+ // A share acknowledgment no longer controls the speed meter.
+ static constexpr uint8_t RATE_BUCKETS=30;
+ uint32_t bucketHash[RATE_BUCKETS]={}, bucketMs[RATE_BUCKETS]={};
+ uint8_t bucketPos=0, bucketCount=0;
+-uint32_t bucketHashTotal=0, bucketMsTotal=0, bucketSince=0, bucketNewHashes=0;
+-uint64_t hashesTotal=0;
++uint32_t bucketHashTotal=0, bucketMsTotal=0, bucketSince=0;
++uint64_t lastMeterHashCount=0;
+ double oneSecondRate=0;
+-uint32_t droppedShares=0, foundShares=0;
++uint32_t droppedShares=0;
+ uint32_t acceptedAtLastDiag=0, rejectedAtLastDiag=0;
+ uint32_t lastDiffLog=0;
+ uint32_t lastSubmitWindow=0;
+ uint32_t lastMinerStatus=0;
+ double nextDiff=0, jobDiff=0, realRate=0, benchmarkRate=0;
+ double acceptedWireDiffSum=0, rejectedWireDiffSum=0;
+-bool authorized=false, subscribed=false, active=false, online=false, configure=false, healthy=false;
++
+ bool webStarted=false;
+ int prevWifiLevel=-100;
+ uint32_t lastDisplayA=UINT32_MAX, lastDisplayR=UINT32_MAX;
+@@ -241,7 +322,7 @@
+ // -------------------------- Setup portal (only active in AP mode)
+ void startSetup() {
+   if(configure) return;
+-  configure=true; online=authorized=subscribed=active=false; pool.stop();
++  configure=true; online=authorized=subscribed=active=false; pauseMining(); pool.stop();
+   for(auto &slot:outstanding) slot.id=0; pendingCount=0;
+   char key[14];
+   snprintf(key,sizeof(key),"%08lx%04lx",(unsigned long)esp_random(),(unsigned long)(esp_random()&0xFFFF));
+@@ -338,21 +419,19 @@
+   for(int i=0;i<36;i+=4) std::reverse(h+i,h+i+4);
+   std::reverse(h+68,h+72);std::reverse(h+72,h+76);
+   setTarget(nextDiff);jobDiff=nextDiff;
+-  uint32_t prepStart=millis();
+-  pow_prepare(h);
+-  uint32_t prepMs=millis()-prepStart;
+-  Serial.printf("[JOB] new work, pool wire-diff=%.8g, prep=%lums, worker=%s\n",
+-      nextDiff,(unsigned long)prepMs,worker.c_str());
+-  job=id;jobTime=tm;nonce=esp_random();
++  Serial.printf("[JOB] new work, pool wire-diff=%.8g, worker=%s\n",
++      nextDiff,worker.c_str());
++  job=id;jobTime=tm;
+   lastJobAt=millis();
++  publishMiningWork(h,target);
+   return true;
+ }
+ void drop(const char *reason) {
+-  pool.stop();online=authorized=subscribed=active=false;
+-  for(auto &slot:outstanding) slot.id=0;pendingCount=0;
+-  realRate=0;oneSecondRate=0;bucketNewHashes=0;bucketHashTotal=0;bucketMsTotal=0;
+-  bucketPos=bucketCount=0;memset(bucketHash,0,sizeof(bucketHash));memset(bucketMs,0,sizeof(bucketMs));
+-  bucketSince=millis();nextDiff=jobDiff=0;line="";extra1="";extra2="";
++  pool.stop();online=authorized=subscribed=active=false;pauseMining();
++  for(auto &slot:outstanding) slot.id=0;pendingCount=0;consecutiveReplyTimeouts=0;
++  // Do NOT zero the hashrate meter on a network event. Its real-hash
++  // 30s window naturally decays while the mining worker is paused.
++  nextDiff=jobDiff=0;line="";extra1="";extra2="";
+   retryAt=millis()+5000;note(reason);
+ }
+ void request(uint32_t id,const char *method,std::initializer_list<String> args) {
+@@ -393,7 +472,8 @@
+       if(!isfinite(nextDiff)||nextDiff<=0) drop("Bad difficulty");
+       else Serial.printf("[POOL] set_difficulty wire=%.9g\n", nextDiff);
+     } else if(!strcmp(method,"mining.notify")) {
+-      active=newJob(params);note(active?"Job received":"Unsupported job");
++      active=newJob(params);if(!active)pauseMining();
++      note(active?"Job received":"Unsupported job");
+     } else if(!strcmp(method,"mining.set_extranonce")) drop("New subscription");
+     return;
+   }
+@@ -409,7 +489,8 @@
+     request(2,"mining.authorize",{wallet+"."+worker,"x"});
+   } else if(id==2) {
+     authorized=ok&&cJSON_IsTrue(res);
+-    if(!authorized) drop("Wallet rejected");else note(active?"Mining":"Waiting for job");
++    if(!authorized) drop("Wallet rejected");
++    else {authorizeMiningWork();note(active?"Mining":"Waiting for job");}
+   } else if(id>=3 && id<=2000000000.0 && id==floor(id) &&
+             findOutstanding((uint32_t)id)>=0) {
+     const int index=findOutstanding((uint32_t)id);
+@@ -419,7 +500,7 @@
+       Serial.printf("[SHARE] rejected id=%lu reason=%s wireDiff=%.9g\n",
+         (unsigned long)id,cJSON_IsArray(err)?item(err,1).c_str():"unknown",outstanding[index].wireDiff);
+     }
+-    clearOutstanding(index);
++    clearOutstanding(index);consecutiveReplyTimeouts=0;
+   }
+ }
+ void runPool() {
+@@ -435,11 +516,17 @@
+     request(1,"mining.subscribe",{"PEPEW-ESP32/1.4.4"});return;
+   }
+   if(!pool.connected()||millis()-lastRx>180000) {drop("Pool reconnect");return;}
+-  for(const auto &slot: outstanding) {
+-    if(slot.id!=0 && millis()-slot.sentAt>45000UL) {
+-      drop("Share response timeout");return;
++  // A single late reply must NOT disconnect the entire pool session.
++  for(int i=0;i<MAX_OUTSTANDING_SHARES;i++) {
++    if(outstanding[i].id!=0 && millis()-outstanding[i].sentAt>45000UL) {
++      Serial.printf("[SHARE] timeout id=%lu age=%lums\n",
++        (unsigned long)outstanding[i].id,(unsigned long)(millis()-outstanding[i].sentAt));
++      shareReplyTimeouts++;consecutiveReplyTimeouts++;clearOutstanding(i);
+     }
+   }
++  if(consecutiveReplyTimeouts>=8) {
++    consecutiveReplyTimeouts=0;drop("8 unanswered shares; reconnect");return;
++  }
+   // Avoid starving draw loop due to a burst of network packets.
+   int readCount=0;
+   while(pool.available()&&readCount++<1024) {
+@@ -453,39 +540,43 @@
+       if(line.length()>=16384||!line.concat((char)ch)) {drop("Job too large");return;}
+     }
+   }
+-  if(!active||!authorized)return;
+-  uint8_t digest[32];pow_nonce(nonce,digest);
+-  bucketNewHashes++;hashesTotal++;lastHashAt=millis();
+-  if(memcmp(digest,target,32)<=0) {
+-    foundShares++;
+-    // A slow pool must not halt the HooHash loop. Allow several pending shares,
+-    // with explicit IDs, and keep computing even if all slots are occupied.
+-    if(pendingCount<MAX_OUTSTANDING_SHARES) {
+-      char hex[9];snprintf(hex,sizeof(hex),"%08lx",(unsigned long)nonce);
+-      if(sequence>=2000000000)sequence=3;
+-      uint32_t id=sequence++;
+-      if(addOutstanding(id,millis())) {
+-        lastSubmitAt=millis();
+-        request(id,"mining.submit",{wallet+"."+worker,job,extra2,jobTime,hex});
+-      }
+-    } else {
++}
++void flushFoundShares() {
++  if(!shareQueue) return;
++  ShareCandidate candidate;
++  int handled=0;
++  while(handled++<12 && xQueueReceive(shareQueue,&candidate,0)==pdTRUE) {
++    if(candidate.generation!=activeGeneration() || !active || !authorized || !online) {
++      staleCandidates++;continue;
++    }
++    if(pendingCount>=MAX_OUTSTANDING_SHARES) {
+       droppedShares++;
+-      if(millis()-lastSubmitWindow>=10000) {
++      if(millis()-lastSubmitWindow>10000UL) {
+         lastSubmitWindow=millis();
+-        Serial.printf("[POOL] Share queue full (%u), total dropped=%lu; still hashing\n",
++        Serial.printf("[POOL] share slots full: %u pending, total dropped=%lu\n",
+           (unsigned)pendingCount,(unsigned long)droppedShares);
+       }
++      continue;
++    }
++    char hex[9];snprintf(hex,sizeof(hex),"%08lx",(unsigned long)candidate.nonce);
++    if(sequence>=2000000000)sequence=3;
++    uint32_t id=sequence++;
++    if(addOutstanding(id,millis())) {
++      lastSubmitAt=millis();
++      request(id,"mining.submit",{wallet+"."+worker,job,extra2,jobTime,hex});
+     }
+   }
+-  nonce++;
+ }
+ void updateRate() {
+   const uint32_t now=millis();
+   if(now-bucketSince<1000UL) return;
+   const uint32_t dt=now-bucketSince;
+   bucketSince=now;
+-  const uint32_t hashes=bucketNewHashes;
+-  bucketNewHashes=0;
++  const uint64_t completed=readMinerSnapshot().hashes;
++  // New hashes are counted by the independent worker, even during blocking
++  // TCP connect, HTTP requests or TFT drawing.
++  const uint32_t hashes=(uint32_t)(completed-lastMeterHashCount);
++  lastMeterHashCount=completed;
+   oneSecondRate=(double)hashes*1000.0/(double)dt;
+   // Time-weighted sliding window: network/UI pauses count as real elapsed time.
+   if(bucketCount==RATE_BUCKETS) {
+@@ -543,7 +634,7 @@
+ 
+ void setup() {
+   Serial.begin(115200);delay(150);
+-  Serial.println("PEPEW Miner v" FW_VERSION " — RC1 with 30s hash meter and pool diagnostics");
++  Serial.println("PEPEW Miner v" FW_VERSION " — RC1 dual-task mining / network separation");
+   Serial.printf("Reset reason: %d; flash=%u\n",(int)esp_reset_reason(),ESP.getFlashChipSize());
+   pinMode(0,INPUT_PULLUP);
+   SPI.begin(TFT_SCK,-1,TFT_MOSI,TFT_CS);
+@@ -557,6 +648,13 @@
+   benchmarkRate=count*1000000.0/(esp_timer_get_time()-start);
+   Serial.printf("HooHash offline bench: %.2f H/s\n",benchmarkRate);
+   line.reserve(4096); // avoid per-character heap churn on repeated Stratum messages
++  shareQueue=xQueueCreate(32,sizeof(ShareCandidate));
++  if(!shareQueue) {healthy=false;note("Share queue allocation failed");return;}
++  // Priority 1 is intentionally modest: Wi-Fi/TFT responsiveness comes first.
++  // Worker and Arduino loop time-slice on Core 1; Wi-Fi/price are on Core 0.
++  if(xTaskCreatePinnedToCore(miningTask,"hoohash",12288,nullptr,1,&miningTaskHandle,1)!=pdPASS) {
++    healthy=false;note("Mining worker start failed");return;
++  }
+   prefs.begin("pepew",false);
+   ssid=prefs.getString("ssid","");password=prefs.getString("pass","");
+   wallet=prefs.getString("wallet","");
+@@ -588,11 +686,13 @@
+   if(!healthy) {delay(500);return;}
+   if(configure) {web.handleClient();delay(2);return;}
+   runPool();
++  flushFoundShares();
+   uint32_t now=millis();
+   updateRate();
+   if(now-lastUiTick>=1000) {lastUiTick=now;paintDisplay();}
+   // Pick animation is driven by actual recent hashing, not just network/job status.
+-  bool moving=(active && authorized && online && now-lastHashAt<1500);
++  MinerSnapshot ms=readMinerSnapshot();
++  bool moving=(active && authorized && online && ms.lastHashAt>0 && now-ms.lastHashAt<1500);
+   if(moving && now-lastPickFrame>=330) {
+     lastPickFrame=now;uint8_t frame=(now/330)%3;
+     if(frame!=currentPickFrame) {currentPickFrame=frame;drawPick(frame,true);}
+@@ -613,14 +713,16 @@
+     lastMinerStatus=now;
+     Serial.printf("[MINER] %s 30s=%.2f H/s 1s=%.2f H/s hashes=%llu "
+       "A=%lu(+%lu) R=%lu(+%lu) found=%lu pending=%u dropped=%lu "
+-      "wireDiff=%.9g acceptedWork=%.6g lastHash=%lums lastJob=%lums wifi=%d pool=%d heap=%u\n",
+-      status.c_str(),realRate,oneSecondRate,(unsigned long long)hashesTotal,
++      "queueDropped=%lu stale=%lu timeouts=%lu wireDiff=%.9g acceptedWork=%.6g "
++      "lastHash=%lums lastJob=%lums active=%d auth=%d wifi=%d pool=%d heap=%u\n",
++      status.c_str(),realRate,oneSecondRate,(unsigned long long)ms.hashes,
+       (unsigned long)accepted,(unsigned long)(accepted-acceptedAtLastDiag),
+       (unsigned long)rejected,(unsigned long)(rejected-rejectedAtLastDiag),
+-      (unsigned long)foundShares,(unsigned)pendingCount,(unsigned long)droppedShares,
+-      jobDiff,acceptedWireDiffSum,(unsigned long)(now-lastHashAt),
+-      (unsigned long)(now-lastJobAt),(int)(WiFi.status()==WL_CONNECTED),
+-      (int)online,ESP.getFreeHeap());
++      (unsigned long)ms.found,(unsigned)pendingCount,(unsigned long)droppedShares,
++      (unsigned long)ms.queueDropped,(unsigned long)staleCandidates,(unsigned long)shareReplyTimeouts,
++      jobDiff,acceptedWireDiffSum,(unsigned long)(now-ms.lastHashAt),
++      (unsigned long)(now-lastJobAt),(int)active,(int)authorized,
++      (int)(WiFi.status()==WL_CONNECTED),(int)online,ESP.getFreeHeap());
+     acceptedAtLastDiag=accepted;rejectedAtLastDiag=rejected;
+   }
+   delay(1);

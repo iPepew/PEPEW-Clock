@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+root=$PWD
+build=$(mktemp -d)
+trap 'rm -rf "$build"' EXIT
+cd "$build"
+cc -std=c11 -O2 -ffp-contract=off -DBLAKE3_NO_SSE2 -c "$root"/PEPEWMiner/*.c
+c++ -std=c++11 "$root/tests/chain.cpp" ./*.o -lm -o chain
+./chain
+c++ -std=c++11 "$root/tests/sha256_vectors.cpp" ./*.o -lm -o sha256_vectors
+./sha256_vectors
+python3 "$root/tests/test_meter.py"
+python3 "$root/tests/validate_layout.py"

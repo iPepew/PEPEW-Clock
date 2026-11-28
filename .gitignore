@@ -1,0 +1,12 @@
+# Personal backups (contain Wi-Fi passwords / sensitive settings)
+*_BACKUP*.bin
+**/backup*.bin
+# Arduino build output
+build/
+dist/
+*.elf
+*.map
+# IDE & OS
+.vscode/
+.DS_Store
+Thumbs.db
