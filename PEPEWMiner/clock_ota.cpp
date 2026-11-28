@@ -1,0 +1,332 @@
+/*
+ * PEPEW Clock v1.4.7 RC1: signed GitHub Releases OTA for ESP32-S3 N16R8.
+ * SHA-256 and signed manifest, HTTPS CA validation, two OTA app slots.
+ * The bootloader in standard Arduino core may NOT have automatic crash rollback.
+ * This module includes a limited application-level trial/rollback mechanism.
+ * GPL-3.0-or-later.
+ */
+#include "clock_ota.h"
+#include "ota_public_key.h"
+#include "sha256_compat.h"
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <Update.h>
+#include <Preferences.h>
+#include <cJSON.h>
+#include <esp_ota_ops.h>
+#include <esp_partition.h>
+#include <mbedtls/pk.h>
+#include <mbedtls/md.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <ctype.h>
+#include <time.h>
+#include <math.h>
+#include <string.h>
+
+namespace {
+constexpr char kBoard[] = "ESP32S3-N16R8-ILI9341";
+constexpr char kChannel[] = "stable";
+constexpr char kManifestUrl[] = "https://raw.githubusercontent.com/iPepew/PEPEW-Clock/main/ota/stable.json";
+constexpr char kReleasePrefix[] = "https://github.com/iPepew/PEPEW-Clock/releases/download/";
+constexpr uint32_t kFirstCheckMs = 180000;        // first check after 3 minutes
+constexpr uint32_t kCheckIntervalMs = 6UL*60*60*1000; // then every six hours
+constexpr uint32_t kRetryIntervalMs = 30UL*60*1000;
+constexpr uint32_t kHealthWindowMs = 120000;
+constexpr uint32_t kMaxImageSize = 0x300000;     // 3MB per OTA slot
+const char *gVersion = "1.4.7";
+volatile bool gSuspended = false;
+bool gTrial = false;
+bool gReady = false;
+uint32_t gStartup = 0;
+TaskHandle_t gTask = nullptr;
+
+struct Manifest {
+  String board, channel, version, sha, url, signature;
+  uint32_t size = 0;
+  bool enabled = false;
+};
+
+bool validHex(const String &s, size_t expectedChars) {
+  if(s.length()!=expectedChars) return false;
+  for(size_t i=0;i<s.length();i++) if(!isxdigit((unsigned char)s[i])) return false;
+  return true;
+}
+int nibbleHex(char c) {
+  if(c>='0'&&c<='9')return c-'0';
+  if(c>='a'&&c<='f')return c-'a'+10;
+  if(c>='A'&&c<='F')return c-'A'+10;
+  return -1;
+}
+size_t bytesFromHex(const String &s,uint8_t *dest,size_t cap) {
+  if((s.length()&1)!=0 || s.length()/2>cap)return 0;
+  for(size_t i=0;i<s.length()/2;i++) {
+    int hi=nibbleHex(s[i*2]),lo=nibbleHex(s[i*2+1]);
+    if(hi<0||lo<0)return 0;
+    dest[i]=(uint8_t)((hi<<4)|lo);
+  }
+  return s.length()/2;
+}
+String toHex(const uint8_t *digest,size_t size) {
+  const char chars[]="0123456789abcdef";
+  String out;out.reserve(size*2);
+  for(size_t i=0;i<size;i++) {out+=chars[digest[i]>>4];out+=chars[digest[i]&15];}
+  return out;
+}
+
+bool parseThree(const String &s,int v[3]) {
+  if(s.length()==0 || s.length()>20)return false;
+  int i=0,n=0;v[0]=v[1]=v[2]=0;
+  while(i<(int)s.length()) {
+    if(n>=3 || !isdigit((unsigned char)s[i]))return false;
+    int value=0, digits=0;
+    while(i<(int)s.length() && isdigit((unsigned char)s[i])) {
+      if(++digits>5)return false;
+      value=value*10+(s[i++]-'0');
+    }
+    v[n++]=value;
+    if(i==(int)s.length())break;
+    if(s[i++]!='.')return false;
+    if(i==(int)s.length())return false;
+  }
+  return n==3;
+}
+bool newerVersion(const String &remote) {
+  int a[3],b[3];
+  if(!parseThree(remote,a) || !parseThree(gVersion,b))return false;
+  for(int i=0;i<3;i++) {if(a[i]>b[i])return true; if(a[i]<b[i])return false;}
+  return false;
+}
+String canonical(const Manifest &m) {
+  // Exact matching format in scripts/sign_ota_manifest.py.
+  String s="PEPEW-CLOCK-OTA-V1\n";
+  s+=m.board+"\n"+m.channel+"\n"+m.version+"\n";
+  s+=String(m.size)+"\n"+m.sha+"\n"+m.url+"\n";
+  s+=(m.enabled?"true\n":"false\n");
+  return s;
+}
+bool signedManifest(const Manifest &m) {
+  // P-256 ECDSA signature in ASN.1 DER, encoded as hex. No token on device.
+  if(m.signature.length()<120 || m.signature.length()>160 || !validHex(m.signature,m.signature.length()))return false;
+  uint8_t sig[80]={};
+  const size_t sigLen=bytesFromHex(m.signature,sig,sizeof(sig));
+  if(sigLen<64 || sigLen>80)return false;
+  String text=canonical(m);
+  uint8_t digest[32];
+  pepew_sha256((const uint8_t*)text.c_str(),text.length(),digest);
+  mbedtls_pk_context pk;
+  mbedtls_pk_init(&pk);
+  int rc=mbedtls_pk_parse_public_key(&pk,(const unsigned char *)PEPEW_OTA_PUBLIC_KEY,
+                                     strlen(PEPEW_OTA_PUBLIC_KEY)+1);
+  if(rc==0) rc=mbedtls_pk_verify(&pk,MBEDTLS_MD_SHA256,digest,sizeof(digest),sig,sigLen);
+  mbedtls_pk_free(&pk);
+  return rc==0;
+}
+bool parseManifest(const String &json,Manifest &m) {
+  if(json.length()>2048)return false;
+  cJSON *doc=cJSON_Parse(json.c_str());
+  if(!doc)return false;
+  auto getStr=[doc](const char *key)->String{
+    const char *s=cJSON_GetStringValue(cJSON_GetObjectItem(doc,key));
+    return s?String(s):String();
+  };
+  cJSON *schema=cJSON_GetObjectItem(doc,"schema");
+  cJSON *bytes=cJSON_GetObjectItem(doc,"size");
+  cJSON *enabled=cJSON_GetObjectItem(doc,"enabled");
+  const bool valid=cJSON_IsObject(doc)&&cJSON_IsNumber(schema)&&schema->valuedouble==1 &&
+                   cJSON_IsNumber(bytes)&&bytes->valuedouble>=0 &&
+                   bytes->valuedouble<=kMaxImageSize &&
+                   (cJSON_IsTrue(enabled)||cJSON_IsFalse(enabled));
+  if(valid) {
+    m.board=getStr("board");m.channel=getStr("channel");m.version=getStr("version");
+    m.sha=getStr("sha256");m.url=getStr("url");m.signature=getStr("signature");
+    m.enabled=cJSON_IsTrue(enabled);m.size=(uint32_t)bytes->valuedouble;
+  }
+  const bool integral=valid && bytes->valuedouble==floor(bytes->valuedouble);
+  cJSON_Delete(doc);
+  int parts[3]={};
+  return integral && m.board==kBoard && m.channel==kChannel && parseThree(m.version,parts);
+}
+
+bool otaPartitionsReady() {
+  const esp_partition_t *running=esp_ota_get_running_partition();
+  const esp_partition_t *dest=esp_ota_get_next_update_partition(nullptr);
+  bool isOta=running && (running->subtype==ESP_PARTITION_SUBTYPE_APP_OTA_0 ||
+                         running->subtype==ESP_PARTITION_SUBTYPE_APP_OTA_1);
+  return isOta && dest && dest!=running && dest->size>=kMaxImageSize;
+}
+
+bool downloadAndApply(const Manifest &m) {
+  if(gSuspended || WiFi.status()!=WL_CONNECTED || !otaPartitionsReady())return false;
+  const esp_partition_t *running=esp_ota_get_running_partition();
+  WiFiClientSecure net;
+  net.useBuiltinCACertBundle(); // TLS CERTIFICATE VALIDATION IS REQUIRED
+  HTTPClient https;
+  https.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  https.setRedirectLimit(5);
+  https.setConnectTimeout(7000);https.setTimeout(10000);
+  if(!https.begin(net,m.url)) {Serial.println("[OTA] firmware HTTPS begin failed");return false;}
+  int status=https.GET();
+  if(status!=HTTP_CODE_OK || https.getSize()!=(int)m.size) {
+    Serial.printf("[OTA] download rejected HTTP=%d length=%d expected=%lu\n",
+        status,https.getSize(),(unsigned long)m.size);
+    https.end();return false;
+  }
+  if(ESP.getFreeHeap()<50000) {Serial.println("[OTA] insufficient free heap");https.end();return false;}
+  if(!Update.begin(m.size,U_FLASH)) {
+    Serial.printf("[OTA] Update.begin failed: %s\n",Update.errorString());
+    https.end();return false;
+  }
+  NetworkClient *stream=https.getStreamPtr();
+  pepew_sha256_ctx hash;pepew_sha256_init(&hash);
+  uint8_t buf[2048];uint32_t done=0;
+  uint32_t lastGood=millis();bool good=true;
+  while(done<m.size) {
+    if(gSuspended || WiFi.status()!=WL_CONNECTED) {good=false;break;}
+    int available=stream->available();
+    if(available>0) {
+      uint32_t n=(uint32_t)available;
+      if(n>sizeof(buf))n=sizeof(buf);
+      if(n>m.size-done)n=m.size-done;
+      int nr=stream->read(buf,n);
+      if(nr>0) {
+        pepew_sha256_update(&hash,buf,nr);
+        if(Update.write(buf,nr)!=(size_t)nr) {good=false;break;}
+        done+=(uint32_t)nr;lastGood=millis();
+      }
+    } else if(!stream->connected() || millis()-lastGood>12000) {good=false;break;}
+    vTaskDelay(pdMS_TO_TICKS(1));
+  }
+  https.end();
+  if(!good || done!=m.size) {
+    Serial.printf("[OTA] download incomplete %lu/%lu\n",(unsigned long)done,(unsigned long)m.size);
+    Update.abort();return false;
+  }
+  uint8_t digest[32];pepew_sha256_final(&hash,digest);
+  if(!toHex(digest,32).equalsIgnoreCase(m.sha)) {
+    Serial.println("[OTA] SHA256 MISMATCH: update aborted");Update.abort();return false;
+  }
+  // Record the preceding OTA slot for app-level recovery BEFORE changing otadata.
+  Preferences p;
+  if(!p.begin("pepew-ota",false)) {Update.abort();return false;}
+  p.putString("prev",running->label);p.putUChar("tries",0);
+  if(!p.putBool("trial",true)) {p.end();Update.abort();return false;}
+  p.end();
+  if(!Update.end(false)) {
+    Serial.printf("[OTA] Update.end failed: %s\n",Update.errorString());
+    Preferences q;if(q.begin("pepew-ota",false)){q.putBool("trial",false);q.end();}
+    return false;
+  }
+  Serial.printf("[OTA] verified %s (%lu bytes), restarting into new slot\n",
+                m.version.c_str(),(unsigned long)m.size);
+  delay(300);ESP.restart();return true;
+}
+
+bool checkOnce() {
+  if(gSuspended || WiFi.status()!=WL_CONNECTED || !otaPartitionsReady())return false;
+  if(time(nullptr)<1700000000) {Serial.println("[OTA] clock not synchronized, skipping TLS");return false;}
+  WiFiClientSecure net;
+  net.useBuiltinCACertBundle();
+  HTTPClient https;
+  https.setConnectTimeout(5000);https.setTimeout(6000);
+  if(!https.begin(net,kManifestUrl))return false;
+  int status=https.GET();
+  String json;
+  if(status==HTTP_CODE_OK && https.getSize()<=2048)json=https.getString();
+  https.end();
+  if(status!=HTTP_CODE_OK || json.isEmpty()) {Serial.printf("[OTA] manifest unavailable HTTP=%d\n",status);return false;}
+  Manifest m;
+  if(!parseManifest(json,m)) {Serial.println("[OTA] invalid manifest schema/board");return false;}
+  if(!m.enabled) {Serial.println("[OTA] channel ready; no update published");return true;}
+  if(!newerVersion(m.version)) {Serial.println("[OTA] no newer stable version");return true;}
+  if(m.size<100000 || m.size>kMaxImageSize || !validHex(m.sha,64) ||
+     !m.url.startsWith(kReleasePrefix) || !m.url.endsWith(".bin") ||
+     m.url.indexOf('@')>=0 || m.url.indexOf('?')>=0) {
+    Serial.println("[OTA] unsafe/incompatible update fields");return false;
+  }
+  if(!signedManifest(m)) {Serial.println("[OTA] MANIFEST SIGNATURE INVALID");return false;}
+  Serial.printf("[OTA] signed update v%s available (%lu bytes)\n",
+                m.version.c_str(),(unsigned long)m.size);
+  return downloadAndApply(m);
+}
+void otaTask(void *) {
+  vTaskDelay(pdMS_TO_TICKS(kFirstCheckMs));
+  for(;;) {
+    bool ok=checkOnce();
+    uint32_t next=ok?kCheckIntervalMs:kRetryIntervalMs;
+    // Avoid long FreeRTOS tick conversions, and support suspend.
+    for(uint32_t passed=0;passed<next;passed+=1000)vTaskDelay(pdMS_TO_TICKS(1000));
+  }
+}
+} // namespace
+
+void clockOtaSuspend(bool suspended) {gSuspended=suspended;}
+
+void clockOtaEarlyBoot(const char *version) {
+  gVersion=version;
+  gStartup=millis();
+  Preferences p;
+  if(!p.begin("pepew-ota",false))return;
+  gTrial=p.getBool("trial",false);
+  if(gTrial) {
+    String prev=p.getString("prev","");
+    const esp_partition_t *running=esp_ota_get_running_partition();
+    if(running && prev==running->label) {
+      // The previous app is running again; clear a stale trial marker.
+      p.putBool("trial",false);p.putUChar("tries",0);gTrial=false;
+      Serial.println("[OTA] already running previous partition; cleared trial");
+    } else {
+      uint8_t tries=p.getUChar("tries",0);
+      if(tries<250)tries++;
+      p.putUChar("tries",tries);
+      Serial.printf("[OTA] probation boot attempt %u/3\n",(unsigned)tries);
+      if(tries>=3 && prev.length()) {
+        const esp_partition_t *old=esp_partition_find_first(ESP_PARTITION_TYPE_APP,
+                                         ESP_PARTITION_SUBTYPE_ANY,prev.c_str());
+        if(old && esp_ota_set_boot_partition(old)==ESP_OK) {
+          Serial.println("[OTA] restoring previous app slot");
+          p.putBool("trial",false);p.end();delay(100);ESP.restart();
+        }
+      }
+    }
+  }
+  p.end();
+}
+void clockOtaHealthTick(bool selfTestsAndWorkerOK) {
+  if(!gTrial || gReady || !selfTestsAndWorkerOK || millis()-gStartup<kHealthWindowMs)return;
+  Preferences p;
+  if(!p.begin("pepew-ota",false))return;
+  p.putBool("trial",false);p.putUChar("tries",0);p.end();
+  gReady=true;gTrial=false;
+  const esp_partition_t *running=esp_ota_get_running_partition();
+  if(running) {
+    esp_ota_img_states_t state;
+    if(esp_ota_get_state_partition(running,&state)==ESP_OK && state==ESP_OTA_IMG_PENDING_VERIFY)
+      esp_ota_mark_app_valid_cancel_rollback();
+  }
+  Serial.println("[OTA] probation complete: app operational");
+}
+void clockOtaStart() {
+  if(!otaPartitionsReady()) {
+    Serial.println("[OTA] DISABLED: two 3MB OTA slots and running ota_0/ota_1 required");
+    return;
+  }
+  if(!gTask && xTaskCreatePinnedToCore(otaTask,"pepew_ota",20480,nullptr,1,&gTask,0)!=pdPASS)
+    Serial.println("[OTA] background task creation failed");
+  else Serial.printf("[OTA] watching %s on GitHub; first check in 3 minutes\n",kChannel);
+}
+
+void clockOtaFatalBootFailure() {
+  if(!gTrial)return;
+  Preferences p;
+  if(!p.begin("pepew-ota",false))return;
+  String previous=p.getString("prev","");
+  const esp_partition_t *old=esp_partition_find_first(ESP_PARTITION_TYPE_APP,
+                                         ESP_PARTITION_SUBTYPE_ANY,previous.c_str());
+  if(previous.length() && old && esp_ota_set_boot_partition(old)==ESP_OK) {
+    Serial.println("[OTA] hash self-test failed on trial image; reverting to previous app");
+    p.putBool("trial",false);p.end();delay(150);ESP.restart();
+  }
+  p.end();
+}

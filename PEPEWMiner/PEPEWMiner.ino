@@ -1,4 +1,4 @@
-// PEPEW Miner 1.4.6-RC1 — ESP32-S3 N16R8 + 2.8" ILI9341 320x240
+// PEPEW Clock 1.4.7-RC1 — ESP32-S3 N16R8 + 2.8" ILI9341 320x240
 // Based on the PEPEW Miner v1.2 working Stratum/HooHash experimental source.
 // GPL-3.0-or-later. This is a TEST BUILD; do not mass distribute before validation.
 #include <Arduino.h>
@@ -24,8 +24,9 @@
 #include <freertos/queue.h>
 #include "check.h"
 #include "pepew_icons.h"
+#include "clock_ota.h"
 
-#define FW_VERSION "1.4.6"
+#define FW_VERSION "1.4.7"
 // The WORKING wiring verified with v1.4.x. DO NOT use the old v1.2 ZIP pin order.
 #define TFT_CS   10
 #define TFT_RST  11
@@ -324,7 +325,7 @@ void paintDisplay(bool all=false) {
 // -------------------------- Setup portal (only active in AP mode)
 void startSetup() {
   if(configure) return;
-  configure=true; online=authorized=subscribed=active=false; pauseMining(); pool.stop();
+  configure=true; clockOtaSuspend(true); online=authorized=subscribed=active=false; pauseMining(); pool.stop();
   for(auto &slot:outstanding) slot.id=0; pendingCount=0;
   char key[14];
   snprintf(key,sizeof(key),"%08lx%04lx",(unsigned long)esp_random(),(unsigned long)(esp_random()&0xFFFF));
@@ -512,7 +513,7 @@ void runPool() {
     if(!pool.connect(poolHost.c_str(),poolPort,2500)) {drop("Pool unreachable");return;}
     online=true;lastRx=millis();note("Subscribing");
     Serial.printf("[POOL] connected to %s:%u worker=%s\n",poolHost.c_str(),(unsigned)poolPort,worker.c_str());
-    request(1,"mining.subscribe",{"PEPEW-ESP32/1.4.6"});return;
+    request(1,"mining.subscribe",{"PEPEW-Clock/1.4.7"});return;
   }
   if(!pool.connected()||millis()-lastRx>180000) {drop("Pool reconnect");return;}
   // A single late reply must NOT disconnect the entire pool session.
@@ -643,8 +644,9 @@ bool stratumHashCheck() {
 
 void setup() {
   Serial.begin(115200);delay(150);
-  Serial.println("PEPEW Miner v" FW_VERSION " — RC1 portable SHA256 + dual-task mining");
+  Serial.println("PEPEW Clock v" FW_VERSION " — RC1 signed GitHub OTA candidate");
   Serial.printf("Reset reason: %d; flash=%u\n",(int)esp_reset_reason(),ESP.getFlashChipSize());
+  clockOtaEarlyBoot(FW_VERSION);
   pinMode(0,INPUT_PULLUP);
   SPI.begin(TFT_SCK,-1,TFT_MOSI,TFT_CS);
   tft.begin(10000000);tft.setRotation(1);drawHeader();
@@ -655,7 +657,7 @@ void setup() {
   healthy=healthy && shaOk;
   if(!healthy) {
     tft.setCursor(10,155);tft.setTextSize(2);tft.setTextColor(RED);
-    tft.print("HASH TEST FAILED");return;
+    tft.print("HASH TEST FAILED");clockOtaFatalBootFailure();return;
   }
   // Offline reference benchmark (does not imply pool acceptance).
   uint8_t sample[32];uint32_t count=0;
@@ -688,6 +690,7 @@ void setup() {
   } else startSetup();
   if(xTaskCreatePinnedToCore(priceTask,"price",12288,nullptr,1,nullptr,0)!=pdPASS)
     Serial.println("Price background task creation failed");
+  clockOtaStart();
   lastTftRecovery=millis();bucketSince=millis();
   if(!configure) paintDisplay(true);
 }
@@ -705,6 +708,7 @@ void loop() {
   flushFoundShares();
   uint32_t now=millis();
   updateRate();
+  clockOtaHealthTick(healthy && miningTaskHandle && shareQueue);
   if(now-lastUiTick>=1000) {lastUiTick=now;paintDisplay();}
   // Pick animation is driven by actual recent hashing, not just network/job status.
   MinerSnapshot ms=readMinerSnapshot();

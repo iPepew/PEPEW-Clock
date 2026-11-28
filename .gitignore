@@ -10,3 +10,8 @@ dist/
 .vscode/
 .DS_Store
 Thumbs.db
+# Never publish OTA signing keys or local secrets.
+*PRIVATE*.pem
+*.key
+private_keys/
+.DS_Store

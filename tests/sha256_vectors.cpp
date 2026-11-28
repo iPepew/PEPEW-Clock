@@ -30,5 +30,17 @@ int main() {
   uint8_t before[32];pepew_sha256d(inPlace,64,before);
   pepew_sha256d(inPlace,64,inPlace);
   if(std::memcmp(before,inPlace,32)) {std::puts("SHA256d overlap FAILED");return 3;}
-  std::puts("SHA256 + double-SHA256 vectors OK");
+  // OTA updates are streamed in variable-size blocks, never held fully in RAM.
+  const char *message="The quick brown fox jumps over the lazy dog";
+  pepew_sha256_ctx stream;
+  pepew_sha256_init(&stream);
+  for(size_t i=0;i<std::strlen(message);i+=3) {
+    size_t n=std::strlen(message)-i;
+    if(n>3)n=3;
+    pepew_sha256_update(&stream,(const uint8_t*)message+i,n);
+  }
+  pepew_sha256_final(&stream,digest);
+  hex(digest,out);
+  if(std::strcmp(out,cases[2].exp)) {std::printf("SHA256 streaming FAILED: %s\n",out);return 4;}
+  std::puts("SHA256 + double-SHA256 + streamed OTA SHA256 vectors OK");
 }

@@ -5,12 +5,7 @@
 #include "sha256_compat.h"
 #include <string.h>
 
-typedef struct {
-  uint32_t h[8];
-  uint64_t bytes;
-  uint8_t block[64];
-  size_t used;
-} sha256_ctx;
+typedef pepew_sha256_ctx sha256_ctx;
 
 static uint32_t rotr32(uint32_t x, unsigned n) { return (x >> n) | (x << (32 - n)); }
 static uint32_t load32be(const uint8_t *p) {
@@ -54,14 +49,14 @@ static void transform(sha256_ctx *ctx, const uint8_t b[64]) {
   ctx->h[0]+=a;ctx->h[1]+=b0;ctx->h[2]+=c;ctx->h[3]+=d;
   ctx->h[4]+=e;ctx->h[5]+=f;ctx->h[6]+=g;ctx->h[7]+=h;
 }
-static void init(sha256_ctx *ctx) {
+void pepew_sha256_init(pepew_sha256_ctx *ctx) {
   static const uint32_t h0[8]={
     0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,
     0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19
   };
   memcpy(ctx->h,h0,sizeof(h0));ctx->bytes=0;ctx->used=0;
 }
-static void update(sha256_ctx *ctx, const uint8_t *data, size_t len) {
+void pepew_sha256_update(pepew_sha256_ctx *ctx, const uint8_t *data, size_t len) {
   ctx->bytes+=(uint64_t)len;
   while (len>0) {
     size_t take=64-ctx->used;
@@ -71,7 +66,7 @@ static void update(sha256_ctx *ctx, const uint8_t *data, size_t len) {
     if(ctx->used==64) {transform(ctx,ctx->block);ctx->used=0;}
   }
 }
-static void finish(sha256_ctx *ctx, uint8_t out[32]) {
+void pepew_sha256_final(pepew_sha256_ctx *ctx, uint8_t out[32]) {
   uint64_t nbits=ctx->bytes*8;
   ctx->block[ctx->used++]=0x80;
   if(ctx->used>56) {
@@ -85,7 +80,7 @@ static void finish(sha256_ctx *ctx, uint8_t out[32]) {
 }
 void pepew_sha256(const uint8_t *data, size_t size, uint8_t digest[32]) {
   sha256_ctx ctx;
-  init(&ctx);update(&ctx,data,size);finish(&ctx,digest);
+  pepew_sha256_init(&ctx);pepew_sha256_update(&ctx,data,size);pepew_sha256_final(&ctx,digest);
 }
 void pepew_sha256d(const uint8_t *data, size_t size, uint8_t digest[32]) {
   uint8_t tmp[32];

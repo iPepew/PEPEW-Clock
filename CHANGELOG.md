@@ -21,3 +21,11 @@
 ## v1.4.4 RC1
 
 - Fixed 30-second sliding real-hash meter; 8 pending Stratum shares; 16-bit Wi-Fi/pick sprites; extended pool diagnostics.
+
+## v1.4.7 RC1 (2026-11-28) — experimental signed GitHub OTA
+- Separate Wi-Fi OTA worker, signed P-256 ECDSA manifest, TLS certificate validation.
+- Portable streaming SHA256 verification before activating an alternate OTA application.
+- Custom 16MB partition table: two 3MB OTA slots; `otadata` and existing NVS retained.
+- App-level probation and limited recovery to previous app slot. Bootloader rollback NOT guaranteed.
+- Safe default: `ota/stable.json` disabled until signed & tested stable release.
+- HooHash, Stratum, 30-second hash meter and TFT visuals unchanged.
