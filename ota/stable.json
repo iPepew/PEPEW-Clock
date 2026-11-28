@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "board": "ESP32S3-N16R8-ILI9341",
+  "channel": "stable",
+  "enabled": false,
+  "version": "1.4.7",
+  "size": 0,
+  "sha256": "",
+  "url": "",
+  "signature": "3045022100f5203f65410b9d8ce7348b1645776054c162c66414a140903c5573f82b7c4e3e0220300c1a07242f277e1f301ddc6f277bf3df4613764b338235dae5802de53462ba"
+}
