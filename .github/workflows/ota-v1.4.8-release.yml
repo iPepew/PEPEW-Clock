@@ -1,0 +1,57 @@
+name: PEPEW Clock v1.4.8 - one-device OTA release test
+
+on:
+  push:
+    branches:
+      - feature/ota-v1.4.8-first-test
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: arduino/setup-arduino-cli@v2
+      - name: Install pinned Arduino ESP32 dependencies
+        run: |
+          set -euo pipefail
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32@3.3.13
+          arduino-cli lib install "Adafruit GFX Library" "Adafruit ILI9341" "Adafruit BusIO"
+      - name: Compile the exact v1.4.8 application with two 3MB OTA slots
+        run: |
+          set -euo pipefail
+          grep -Fq '#define FW_VERSION "1.4.8"' PEPEWMiner/PEPEWMiner.ino
+          mkdir -p dist
+          arduino-cli compile --fqbn esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi,PartitionScheme=custom --output-dir dist PEPEWMiner
+      - name: Run correctness and partition tests
+        run: |
+          set -euo pipefail
+          python3 tests/verify_partitions.py
+          sh tests/run.sh
+      - name: Publish immutable pre-release firmware asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="v1.4.8-ota-test"
+          asset="PEPEW-Clock-ESP32S3.bin"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "::error::The immutable OTA test release $tag already exists"
+            exit 1
+          fi
+          cp dist/PEPEWMiner.ino.bin "dist/$asset"
+          bytes=$(stat -c%s "dist/$asset")
+          test "$bytes" -ge 100000
+          test "$bytes" -le 3145728
+          checksum=$(sha256sum "dist/$asset" | cut -d' ' -f1)
+          printf 'PEPEW Clock v1.4.8 one-device OTA test\n\nTarget: ESP32-S3 N16R8 / ILI9341.\nDo not flash to an incompatible board.\nThis is an intentionally minimal version bump on v1.4.7. Stratum bug #3 is not changed.\n\nFirmware asset: %s\nBytes: %s\nSHA256: %s\nSource commit: %s\n' "$asset" "$bytes" "$checksum" "$GITHUB_SHA" > /tmp/pepew-release-notes.txt
+          gh release create "$tag" "dist/$asset" --target "$GITHUB_SHA" --prerelease --title "PEPEW Clock v1.4.8 — first signed OTA device test" --notes-file /tmp/pepew-release-notes.txt
+          gh release view "$tag" --json assets --jq '.assets[].name' | grep -Fx "$asset"
+          echo "OTA_TEST_RELEASE_SHA256=$checksum"
+          echo "OTA_TEST_RELEASE_BYTES=$bytes"
