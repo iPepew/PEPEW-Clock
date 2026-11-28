@@ -26,7 +26,7 @@
 #include "pepew_icons.h"
 #include "clock_ota.h"
 
-#define FW_VERSION "1.4.7"
+#define FW_VERSION "1.4.8"
 // The WORKING wiring verified with v1.4.x. DO NOT use the old v1.2 ZIP pin order.
 #define TFT_CS   10
 #define TFT_RST  11
@@ -513,7 +513,7 @@ void runPool() {
     if(!pool.connect(poolHost.c_str(),poolPort,2500)) {drop("Pool unreachable");return;}
     online=true;lastRx=millis();note("Subscribing");
     Serial.printf("[POOL] connected to %s:%u worker=%s\n",poolHost.c_str(),(unsigned)poolPort,worker.c_str());
-    request(1,"mining.subscribe",{"PEPEW-Clock/1.4.7"});return;
+    request(1,"mining.subscribe",{"PEPEW-Clock/1.4.8"});return;
   }
   if(!pool.connected()||millis()-lastRx>180000) {drop("Pool reconnect");return;}
   // A single late reply must NOT disconnect the entire pool session.
@@ -644,7 +644,8 @@ bool stratumHashCheck() {
 
 void setup() {
   Serial.begin(115200);delay(150);
-  Serial.println("PEPEW Clock v" FW_VERSION " — RC1 signed GitHub OTA candidate");
+  Serial.println("PEPEW Clock v" FW_VERSION " — first signed OTA field test");
+  Serial.println("[OTA-TEST] v1.4.8 booted; miner and user configuration retained");
   Serial.printf("Reset reason: %d; flash=%u\n",(int)esp_reset_reason(),ESP.getFlashChipSize());
   clockOtaEarlyBoot(FW_VERSION);
   pinMode(0,INPUT_PULLUP);
