@@ -9,6 +9,10 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+typedef struct { uint32_t h[8]; uint64_t bytes; uint8_t block[64]; size_t used; } pepew_sha256_ctx;
+void pepew_sha256_init(pepew_sha256_ctx *ctx);
+void pepew_sha256_update(pepew_sha256_ctx *ctx, const uint8_t *data, size_t len);
+void pepew_sha256_final(pepew_sha256_ctx *ctx, uint8_t digest[32]);
 void pepew_sha256(const uint8_t *data, size_t size, uint8_t digest[32]);
 void pepew_sha256d(const uint8_t *data, size_t size, uint8_t digest[32]);
 #ifdef __cplusplus

@@ -12,3 +12,5 @@ c++ -std=c++11 "$root/tests/sha256_vectors.cpp" ./*.o -lm -o sha256_vectors
 ./sha256_vectors
 python3 "$root/tests/test_meter.py"
 python3 "$root/tests/validate_layout.py"
+
+python3 "$root/tests/test_signed_manifest.py"

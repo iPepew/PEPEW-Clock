@@ -1,0 +1,59 @@
+name: PEPEW Clock v1.4.9 OTA trial - build and release
+
+on:
+  push:
+    branches:
+      - feature/ota-v1.4.9-stratum-pick
+
+permissions:
+  contents: write
+
+jobs:
+  release-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: arduino/setup-arduino-cli@v2
+      - name: Install pinned ESP32-S3 toolchain
+        run: |
+          set -euo pipefail
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32@3.3.13
+          arduino-cli lib install "Adafruit GFX Library" "Adafruit ILI9341" "Adafruit BusIO"
+      - name: Compile v1.4.9 for ESP32-S3 N16R8 and two 3MB OTA slots
+        run: |
+          set -euo pipefail
+          grep -Fq '#define FW_VERSION "1.4.9"' PEPEWMiner/PEPEWMiner.ino
+          mkdir -p dist
+          arduino-cli compile --fqbn esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi,PartitionScheme=custom --output-dir dist PEPEWMiner
+      - name: Verify binary, partitions, HooHash and secure OTA
+        run: |
+          set -euo pipefail
+          python3 tests/verify_partitions.py
+          sh tests/run.sh
+          test -s dist/PEPEWMiner.ino.bin
+          bytes=$(stat -c%s dist/PEPEWMiner.ino.bin)
+          test "$bytes" -ge 100000
+          test "$bytes" -le 3145728
+      - name: Publish immutable one-device OTA test binary
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="v1.4.9-ota-test"
+          asset="PEPEW-Clock-ESP32S3.bin"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "::error::Release already exists; refusing overwrite"
+            exit 1
+          fi
+          cp dist/PEPEWMiner.ino.bin "dist/$asset"
+          bytes=$(stat -c%s "dist/$asset")
+          sha=$(sha256sum "dist/$asset" | cut -d' ' -f1)
+          printf 'PEPEW Clock v1.4.9 OTA test\n\nESP32-S3 N16R8, ILI9341 320x240 only.\nStratum TCP full-write checking, paced submissions, adaptive backoff, 3-slot limit, longer nonce queue; realistic 3-frame metal/wood pickaxe.\n\nThese changes are not yet proven by long-duration hardware testing. Do not distribute as stable until tests pass.\n\nFirmware: %s\nBytes: %s\nSHA256: %s\nCommit: %s\n' "$asset" "$bytes" "$sha" "$GITHUB_SHA" > /tmp/release-notes.txt
+          gh release create "$tag" "dist/$asset" --target "$GITHUB_SHA" --prerelease --title 'PEPEW Clock v1.4.9 — OTA Stratum & realistic pick test' --notes-file /tmp/release-notes.txt
+          gh release view "$tag" --json assets --jq '.assets[].name' | grep -Fx "$asset"
+          echo "OTA_V149_SHA256=$sha"
+          echo "OTA_V149_BYTES=$bytes"
