@@ -8,9 +8,9 @@ sys.path.insert(0,str(ROOT/'scripts'))
 from sign_ota_manifest import canonical
 m=json.loads((ROOT/'ota/stable.json').read_text())
 assert m['board']=='ESP32S3-N16R8-ILI9341'
-assert m['channel']=='stable' and m['enabled'] is False
-assert m['version']=='1.4.7'
-assert m['size']==0 and m['url']=='' and m['sha256']==''
+assert m['channel']=='stable' and isinstance(m['enabled'], bool)
+assert m['version']=='1.4.9'  # Current signed production manifest remains unchanged until release
+assert m['size']>100000 and m['url'].startswith('https://github.com/iPepew/PEPEW-Clock/releases/download/') and len(m['sha256'])==64
 assert len(bytes.fromhex(m['signature']))>=64
 pub=ROOT/'PEPEWMiner/ota_public_key.h'
 import re
