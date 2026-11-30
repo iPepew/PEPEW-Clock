@@ -627,33 +627,47 @@ void updateRate() {
 }
 
 // -------------------------- Live PEPEW market data from CoinPaprika
-void fetchPrice() {
-  if(WiFi.status()!=WL_CONNECTED) return;
+// Fetch market data without blocking the dedicated hashing core.
+// Prefer Edison Light API; fall back to CoinPaprika on malformed/unavailable data.
+bool requestMarketPrice(const char *url, bool edison) {
   WiFiClientSecure client;
-  // Prototype-only. Replace with a verified CA certificate / pin before selling devices.
+  // Market quotes are non-critical. OTA uses separate strict TLS verification.
   client.setInsecure();
   HTTPClient http;
-  http.setConnectTimeout(3500);http.setTimeout(5000);
-  if(!http.begin(client,"https://api.coinpaprika.com/v1/tickers/pepew-pepe-pow")) return;
-  int code=http.GET();
+  http.setConnectTimeout(2500); http.setTimeout(4000);
+  if (!http.begin(client,url)) return false;
+  const int code=http.GET();
+  double value=0;
   if(code==HTTP_CODE_OK) {
-    String body=http.getString();
-    cJSON *root=cJSON_Parse(body.c_str());
+    String payload=http.getString();
+    cJSON *root=cJSON_Parse(payload.c_str());
     if(root) {
-      cJSON *quotes=cJSON_GetObjectItem(root,"quotes");
-      cJSON *usd=cJSON_GetObjectItem(quotes,"USD");
-      cJSON *p=cJSON_GetObjectItem(usd,"price");
-      double v=cJSON_GetNumberValue(p);
-      if(isfinite(v)&&v>0&&v<1.0 && priceLock &&
-         xSemaphoreTake(priceLock,pdMS_TO_TICKS(500))==pdTRUE) {
-        priceUsd=v;priceFetchedMillis=millis();priceGood=true;
-        xSemaphoreGive(priceLock);
-        Serial.printf("Price: %.10f USD (CoinPaprika)\n",v);
+      cJSON *node=nullptr;
+      if(edison) node=cJSON_GetObjectItem(root,"price_usdt");
+      else {
+        cJSON *quotes=cJSON_GetObjectItem(root,"quotes");
+        node=cJSON_GetObjectItem(cJSON_GetObjectItem(quotes,"USD"),"price");
+      }
+      if(cJSON_IsNumber(node)) value=cJSON_GetNumberValue(node);
+      else if(cJSON_IsString(node)) {
+        const char *str=cJSON_GetStringValue(node);
+        if(str) {char *end=nullptr;value=strtod(str,&end);if(end==str||*end!='\\0')value=0;}
       }
       cJSON_Delete(root);
     }
-  } else Serial.printf("Price request failed HTTP=%d\n",code);
+  }
   http.end();
+  if(!isfinite(value)||value<=0||value>=1.0)return false;
+  if(!priceLock || xSemaphoreTake(priceLock,pdMS_TO_TICKS(500))!=pdTRUE)return false;
+  priceUsd=value;priceFetchedMillis=millis();priceGood=true;
+  xSemaphoreGive(priceLock);
+  Serial.printf("[PRICE] %.10f USDT source=%s\\n",value,edison?"Edison":"CoinPaprika");
+  return true;
+}
+void fetchPrice() {
+  if(WiFi.status()!=WL_CONNECTED)return;
+  if(!requestMarketPrice("https://light.pepepow.net/api/price",true))
+    requestMarketPrice("https://api.coinpaprika.com/v1/tickers/pepew-pepe-pow",false);
 }
 void priceTask(void*) {
   uint32_t lastCheck=millis()-900000UL;
