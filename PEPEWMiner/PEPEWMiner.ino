@@ -342,16 +342,17 @@ void startSetup() {
   Serial.printf("Setup AP PEPEW-Setup password=%s, URL http://192.168.4.1\n",setupKey.c_str());
   if(!webStarted) {
     web.on("/",HTTP_GET,[](){
-      String h="<!doctype html><html><meta name='viewport' content='width=device-width,initial-scale=1'><meta charset='utf-8'><title>PEPEW Setup</title>";
-      h+="<style>body{font:16px sans-serif;background:#111;color:#eee;max-width:460px;margin:30px auto;padding:15px}input{display:block;width:100%;padding:10px;margin:6px 0 18px;box-sizing:border-box}button{padding:12px;background:#8f3;border:0}</style>";
-      h+="<h2>PEPEW Miner " FW_VERSION "</h2><p>Wi-Fi 2.4 GHz and PEPEW Lab Pool settings</p><form method='POST' action='/save'>";
-      h+="Wi-Fi SSID<input name='s' maxlength='32' required value='"+htmlEscape(ssid)+"'>";
-      h+="Wi-Fi password (empty: keep existing)<input name='p' type='password' maxlength='63'>";
-      h+="PEPEW wallet<input name='w' maxlength='80' required value='"+htmlEscape(wallet)+"'>";
-      h+="Worker<input name='worker' maxlength='24' value='"+htmlEscape(worker)+"'>";
-      h+="Pool host<input name='host' maxlength='80' value='"+htmlEscape(poolHost)+"'>";
-      h+="Pool port<input name='port' type='number' min='1' max='65535' value='"+String(poolPort)+"'>";
-      h+="<button>Save and restart</button></form></html>";
+      String h=R"HTML(<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PEPEW Clock Setup</title><style>*{box-sizing:border-box}body{margin:0;background:#0c1420;color:#edf4ff;font:16px system-ui,sans-serif;padding:22px}main{max-width:480px;margin:auto;background:#172438;border:1px solid #34465e;border-radius:22px;padding:26px;box-shadow:0 14px 38px #0005}.logo{text-align:center;font-size:38px;font-weight:900;letter-spacing:3px;color:#b9fa57}.sub{text-align:center;color:#afc1d5;margin:4px 0 24px}label{display:block;margin:15px 0 6px;font-weight:600}input,select{width:100%;padding:13px;border-radius:10px;border:1px solid #536a81;background:#0e192a;color:white;font:inherit}small{display:block;color:#b6c8d9;margin-top:6px}button{width:100%;margin-top:25px;border:0;border-radius:12px;padding:15px;background:#b9fa57;color:#17230b;font-size:17px;font-weight:800}</style></head><body><main><div class="logo">PEPEW</div><p class="sub">CLOCK v1.5.0 · Wi-Fi 2.4 GHz</p><form method="POST" action="/save"><label>Wi-Fi SSID</label><input name="s" maxlength="32" required value=")HTML";
+      h+=htmlEscape(ssid);
+      h+=R"HTML("><label>Wi-Fi password</label><input name="p" type="password" maxlength="63" autocomplete="new-password"><small>Leave blank to keep the existing password</small><label>PEPEW wallet</label><input name="w" maxlength="80" required value=")HTML";
+      h+=htmlEscape(wallet);
+      h+=R"HTML("><label>Worker</label><input name="worker" maxlength="24" value=")HTML";
+      h+=htmlEscape(worker);
+      h+=R"HTML("><label>Mining pool</label><select id="preset" onchange="choosePool()"><option value="custom">Custom Stratum</option><option value="lab">PEPEW Lab Pool</option></select><label>Pool host</label><input id="host" name="host" maxlength="80" required value=")HTML";
+      h+=htmlEscape(poolHost);
+      h+=R"HTML("><label>Pool port</label><input id="port" name="port" type="number" min="1" max="65535" required value=")HTML";
+      h+=String(poolPort);
+      h+=R"HTML("><small>Choose the verified preset or enter your own Stratum endpoint.</small><button type="submit">Save and restart</button></form></main><script>function choosePool(){if(document.getElementById('preset').value==='lab'){document.getElementById('host').value='pool.pepepow.net';document.getElementById('port').value='39333'}}if(document.getElementById('host').value==='pool.pepepow.net'&&document.getElementById('port').value==='39333')document.getElementById('preset').value='lab';</script></body></html>)HTML";
       web.send(200,"text/html; charset=utf-8",h);
     });
     web.on("/save",HTTP_POST,[](){
