@@ -1,4 +1,4 @@
-// PEPEW Clock 1.4.9-OTA-RC1 — ESP32-S3 N16R8 + 2.8" ILI9341 320x240
+// PEPEW Clock 1.5.0-development — ESP32-S3 N16R8 + 2.8" ILI9341 320x240
 // Based on the PEPEW Miner v1.2 working Stratum/HooHash experimental source.
 // GPL-3.0-or-later. This is a TEST BUILD; do not mass distribute before validation.
 #include <Arduino.h>
@@ -26,7 +26,7 @@
 #include "pepew_icons.h"
 #include "clock_ota.h"
 
-#define FW_VERSION "1.4.9"
+#define FW_VERSION "1.5.0"
 // The WORKING wiring verified with v1.4.x. DO NOT use the old v1.2 ZIP pin order.
 #define TFT_CS   10
 #define TFT_RST  11
@@ -64,6 +64,7 @@ OutstandingShare outstanding[MAX_OUTSTANDING_SHARES] = {};
 uint8_t pendingCount = 0;
 uint32_t lastSubmitAt=0, lastReplyAt=0, lastJobAt=0;
 uint32_t shareReplyTimeouts=0, consecutiveReplyTimeouts=0, staleCandidates=0;
+uint32_t submittedShares=0;
 uint32_t lastRateDiag=0;
 uint32_t lastTftRecovery=0, lastUiTick=0, lastWifiTick=0;
 bool authorized=false, subscribed=false, active=false, online=false, configure=false, healthy=false;
@@ -143,7 +144,7 @@ void miningTask(void*) {
       }
     }
     // Cooperative scheduling: the display/network loop must never be starved.
-    if(++batch>=4) {batch=0;vTaskDelay(1);}
+    if(++batch>=16) {batch=0;vTaskDelay(1);}
   }
 }
 // Actual completed hashes sampled in ~1 s buckets over a true 30 s time window.
@@ -596,7 +597,7 @@ void flushFoundShares() {
     if(!request(id,"mining.submit",{wallet+"."+worker,job,extra2,jobTime,hex})){
       drop("Stratum submit TX failed");return;
     }
-    lastSubmitAt=now;return;
+    lastSubmitAt=now;submittedShares++;return;
   }
 }
 void updateRate() {
@@ -766,14 +767,14 @@ void loop() {
     lastMinerStatus=now;
     Serial.printf("[MINER] %s 30s=%.2f H/s 1s=%.2f H/s hashes=%llu "
       "A=%lu(+%lu) R=%lu(+%lu) found=%lu pending=%u dropped=%lu "
-       "queueDropped=%lu stale=%lu timeouts=%lu txFail=%lu ack=%lu gapMs=%lu wireDiff=%.9g acceptedWork=%.6g "
+       "queueDropped=%lu stale=%lu timeouts=%lu txFail=%lu ack=%lu submitted=%lu gapMs=%lu wireDiff=%.9g acceptedWork=%.6g "
       "lastHash=%lums lastJob=%lums active=%d auth=%d wifi=%d pool=%d heap=%u\n",
       status.c_str(),realRate,oneSecondRate,(unsigned long long)ms.hashes,
       (unsigned long)accepted,(unsigned long)(accepted-acceptedAtLastDiag),
       (unsigned long)rejected,(unsigned long)(rejected-rejectedAtLastDiag),
       (unsigned long)ms.found,(unsigned)pendingCount,(unsigned long)droppedShares,
       (unsigned long)ms.queueDropped,(unsigned long)staleCandidates,(unsigned long)shareReplyTimeouts,
-      (unsigned long)shareTxFailures,(unsigned long)shareAckCount,(unsigned long)submitMinGapMs,
+      (unsigned long)shareTxFailures,(unsigned long)shareAckCount,(unsigned long)submittedShares,(unsigned long)submitMinGapMs,
       jobDiff,acceptedWireDiffSum,(unsigned long)(now-ms.lastHashAt),
       (unsigned long)(now-lastJobAt),(int)active,(int)authorized,
       (int)(WiFi.status()==WL_CONNECTED),(int)online,ESP.getFreeHeap());
