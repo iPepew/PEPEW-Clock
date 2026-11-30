@@ -24,7 +24,7 @@ checks={
  'Refined animated pick': 'PEPEW_PICKS[frame]' in s and (Path(__file__).resolve().parent.parent/'assets'/'pick_1.png').exists(),
  'Portable double SHA256': '#include "sha256_compat.h"' in s and 'pepew_sha256d(data,size,digest)' in s and 'mbedtls_sha256' not in s,
  'On-device SHA256 self-test': 'bool stratumHashCheck()' in s and 'shaOk=stratumHashCheck()' in s,
- 'Firmware version': '#define FW_VERSION "1.4.9"' in s,
+ 'Firmware version': '#define FW_VERSION "1.5.0"' in s,
  'Correct TFT pins': all(__import__('re').search(r'#define\s+TFT_'+p+r'\s+'+str(v)+r'\b',s) for p,v in [('CS',10),('RST',11),('DC',12),('MOSI',13),('SCK',14)]),
  'Clock fits physical TFT': all(x>=0 and x+52<=320 and 45+93<=240 for x in (25,88,169,232)),
 }
