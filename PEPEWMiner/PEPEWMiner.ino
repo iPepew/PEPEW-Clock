@@ -45,7 +45,7 @@ Adafruit_ILI9341 tft(TFT_CS,TFT_DC,TFT_RST);
 WebServer web(80);
 Preferences prefs;
 WiFiClient pool;
-String ssid, password, wallet, worker, poolHost, line, extra1, extra2, job, jobTime, status, setupKey;
+String ssid, password, wallet, worker, poolHost, poolPassword, line, extra1, extra2, job, jobTime, status, setupKey;
 uint16_t poolPort=39333;
 uint8_t target[32];
 uint32_t accepted=0, rejected=0, sequence=3;
@@ -348,20 +348,22 @@ void startSetup() {
       h+=htmlEscape(wallet);
       h+=R"HTML("><label>Worker</label><input name="worker" maxlength="24" value=")HTML";
       h+=htmlEscape(worker);
-      h+=R"HTML("><label>Mining pool</label><select id="preset" onchange="choosePool()"><option value="custom">Custom Stratum</option><option value="lab">PEPEW Lab Pool</option></select><label>Pool host</label><input id="host" name="host" maxlength="80" required value=")HTML";
+      h+=R"HTML("><label>Mining pool</label><select id="preset" onchange="choosePool()"><option value="custom">Custom Stratum</option><option value="lab">Edison Lab</option><option value="foztor">Foztor</option><option value="bowser">Bowserlab</option><option value="zpool">Zpool</option></select><label>Pool host</label><input id="host" name="host" maxlength="80" required value=")HTML";
       h+=htmlEscape(poolHost);
       h+=R"HTML("><label>Pool port</label><input id="port" name="port" type="number" min="1" max="65535" required value=")HTML";
       h+=String(poolPort);
-      h+=R"HTML("><small>Choose the verified preset or enter your own Stratum endpoint.</small><button type="submit">Save and restart</button></form></main><script>function choosePool(){if(document.getElementById('preset').value==='lab'){document.getElementById('host').value='pool.pepepow.net';document.getElementById('port').value='39333'}}if(document.getElementById('host').value==='pool.pepepow.net'&&document.getElementById('port').value==='39333')document.getElementById('preset').value='lab';</script></body></html>)HTML";
+      h+=R"HTML("><label>Stratum password</label><input id="poolpass" name="poolpass" maxlength="128" value=")HTML";
+      h+=htmlEscape(poolPassword);
+      h+=R"HTML("><small>Four pool presets; custom endpoint supported. SOLO is not configured.</small><button type="submit">Save and restart</button></form></main><script>function choosePool(){const p={lab:['pool.pepepow.net',39333,'x'],foztor:['stratum-eu.pepepow.foztor.net',13232,'x'],bowser:['bowserlab.ddns.net',9912,'x'],zpool:['hoohash-pepew.sea.mine.zpool.ca',8335,'c=PEPEW,zap=PEPEW']}[document.getElementById('preset').value];if(p){document.getElementById('host').value=p[0];document.getElementById('port').value=p[1];document.getElementById('poolpass').value=p[2]}}if(document.getElementById('host').value==='pool.pepepow.net'&&document.getElementById('port').value==='39333')document.getElementById('preset').value='lab';</script></body></html>)HTML";
       web.send(200,"text/html; charset=utf-8",h);
     });
     web.on("/save",HTTP_POST,[](){
       String s=web.arg("s"),p=web.arg("p"),w=web.arg("w");
-      String wr=web.arg("worker"), h=web.arg("host");
-      s.trim();w.trim();wr.trim();h.trim();
+      String wr=web.arg("worker"), h=web.arg("host"), pp=web.arg("poolpass");
+      s.trim();w.trim();wr.trim();h.trim();pp.trim();
       if(s.length()==0 || s.length()>32 || p.length()>63 || w.length()<20 || w.length()>80 ||
          strspn(w.c_str(),"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz")!=w.length() ||
-         wr.length()>24 || h.length()>80 || h.indexOf('/')>=0 || h.indexOf(':')>=0 ||
+         wr.length()>24 || h.length()>80 || pp.length()>128 || pp.indexOf("m=solo")>=0 || h.indexOf('/')>=0 || h.indexOf(':')>=0 ||
          web.arg("port").toInt()<1 || web.arg("port").toInt()>65535) {
         web.send(400,"text/plain","Invalid configuration");return;
       }
@@ -371,6 +373,7 @@ void startSetup() {
       if(p.length()) prefs.putString("pass",p);
       prefs.putString("wallet",w);prefs.putString("worker",wr);
       prefs.putString("pool",h);prefs.putUShort("port",(uint16_t)web.arg("port").toInt());
+       prefs.putString("poolpass",pp.length()?pp:"x");
       web.send(200,"text/plain","Saved. Rebooting..."); delay(350);ESP.restart();
     });
     web.begin();webStarted=true;
@@ -513,7 +516,7 @@ void message(cJSON *root) {
        !(n>=1&&n<=16&&n==floor(n))) {drop("Subscribe failed");return;}
     extra2="";for(int i=0;i<(int)n;i++)extra2+="00";
     subscribed=true;
-    if(!request(2,"mining.authorize",{wallet+"."+worker,"x"}))drop("Stratum authorize TX failed");
+    if(!request(2,"mining.authorize",{wallet+"."+worker,poolPassword}))drop("Stratum authorize TX failed");
   } else if(id==2) {
     authorized=ok&&cJSON_IsTrue(res);
     if(!authorized) drop("Wallet rejected");
@@ -729,6 +732,7 @@ void setup() {
   poolHost=prefs.getString("pool","pool.pepepow.net");
   if(!poolHost.length())poolHost="pool.pepepow.net";
   poolPort=prefs.getUShort("port",39333);if(!poolPort)poolPort=39333;
+  poolPassword=prefs.getString("poolpass","x");if(!poolPassword.length())poolPassword="x";
   priceLock=xSemaphoreCreateMutex();
   // POSIX TZ sign is inverted: MSK-3 == UTC+03:00, no DST.
   configTzTime("MSK-3","pool.ntp.org","time.google.com","time.cloudflare.com");
