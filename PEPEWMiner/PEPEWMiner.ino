@@ -1,4 +1,4 @@
-// PEPEW Clock 1.5.0-development — ESP32-S3 N16R8 + 2.8" ILI9341 320x240
+// PEPEW Clock 1.5.1 field-audit diagnostics — ESP32-S3 N16R8 + 2.8" ILI9341 320x240
 // Based on the PEPEW Miner v1.2 working Stratum/HooHash experimental source.
 // GPL-3.0-or-later. This is a TEST BUILD; do not mass distribute before validation.
 #include <Arduino.h>
@@ -26,7 +26,7 @@
 #include "pepew_icons.h"
 #include "clock_ota.h"
 
-#define FW_VERSION "1.5.0"
+#define FW_VERSION "1.5.1"
 // The WORKING wiring verified with v1.4.x. DO NOT use the old v1.2 ZIP pin order.
 #define TFT_CS   10
 #define TFT_RST  11
@@ -160,6 +160,7 @@ uint32_t acceptedAtLastDiag=0, rejectedAtLastDiag=0;
 uint32_t lastDiffLog=0;
 uint32_t lastSubmitWindow=0;
 uint32_t lastMinerStatus=0;
+uint32_t hashAuditBeganAt=0, lastHashAuditAt=0;
 double nextDiff=0, jobDiff=0, realRate=0, benchmarkRate=0;
 double acceptedWireDiffSum=0, rejectedWireDiffSum=0;
 
@@ -695,8 +696,8 @@ bool stratumHashCheck() {
 
 void setup() {
   Serial.begin(115200);delay(150);
-  Serial.println("PEPEW Clock v" FW_VERSION " — Stratum flow-control and realistic pickaxe OTA test");
-  Serial.println("[OTA-TEST] v1.4.9 booted; paced Stratum and new RGB565 pickaxe active");
+  Serial.println("PEPEW Clock v" FW_VERSION " — HASH AUDIT diagnostic (no HooHash/Stratum changes)");
+  Serial.println("[HASH-AUDIT] boot v1.5.1; this reports local H/s separately from pool share-derived estimate");
   Serial.printf("Reset reason: %d; flash=%u\n",(int)esp_reset_reason(),ESP.getFlashChipSize());
   clockOtaEarlyBoot(FW_VERSION);
   pinMode(0,INPUT_PULLUP);
@@ -719,6 +720,7 @@ void setup() {
   Serial.printf("HooHash offline bench: %.2f H/s\n",benchmarkRate);
   line.reserve(4096); // avoid per-character heap churn on repeated Stratum messages
   shareQueue=xQueueCreate(96,sizeof(ShareCandidate));
+  hashAuditBeganAt=millis();
   if(!shareQueue) {healthy=false;note("Share queue allocation failed");return;}
   // Priority 1 is intentionally modest: Wi-Fi/TFT responsiveness comes first.
   // Worker and Arduino loop time-slice on Core 1; Wi-Fi/price are on Core 0.
@@ -798,6 +800,29 @@ void loop() {
       (unsigned long)(now-lastJobAt),(int)active,(int)authorized,
       (int)(WiFi.status()==WL_CONNECTED),(int)online,ESP.getFreeHeap());
     acceptedAtLastDiag=accepted;rejectedAtLastDiag=rejected;
+  }
+  if(now-lastHashAuditAt>=60000UL) {
+    lastHashAuditAt=now;
+    const double runningSeconds=(double)(uint32_t)(now-hashAuditBeganAt)/1000.0;
+    if(runningSeconds>0.5) {
+      const double lifetimeHashesHps=(double)ms.hashes/runningSeconds;
+      // Pool's accounting convention uses effectiveDiff*2^32 = wireDiff*65536 per accepted share.
+      const double poolModelKhs=(acceptedWireDiffSum*65536.0/runningSeconds)/1000.0;
+      // The local PoW share-target uses 0x0000ffff... baseline, 65535x easier
+      // than pool's 2^32-accounting convention. This is NOT validated real work.
+      const double targetModelHps=(acceptedWireDiffSum*(65536.0/65535.0))/runningSeconds;
+      const double acceptedPct=ms.found? (100.0*(double)accepted/(double)ms.found):0.0;
+      Serial.printf("[HASH-AUDIT] uptime=%.0fs lifetime=%.2f H/s recent=%.2f H/s "
+                    "hashes=%llu found=%lu submitted=%lu A=%lu R=%lu acceptedFound=%.2f%% "
+                    "pending=%u queueDropped=%lu stale=%lu timeouts=%lu txFail=%lu "
+                    "targetModel=%.2f H/s poolModel=%.2f KH/s modelScale=65535\\n",
+        runningSeconds,lifetimeHashesHps,realRate,(unsigned long long)ms.hashes,
+        (unsigned long)ms.found,(unsigned long)submittedShares,
+        (unsigned long)accepted,(unsigned long)rejected,acceptedPct,
+        (unsigned)pendingCount,(unsigned long)ms.queueDropped,
+        (unsigned long)staleCandidates,(unsigned long)shareReplyTimeouts,
+        (unsigned long)shareTxFailures,targetModelHps,poolModelKhs);
+    }
   }
   delay(1);
 }
