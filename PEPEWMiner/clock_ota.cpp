@@ -5,6 +5,19 @@
  * This module includes a limited application-level trial/rollback mechanism.
  * GPL-3.0-or-later.
  */
+// ESP32 Arduino core 3.3.12+ provides the built-in Mozilla CA bundle.
+// v3.3.13 is the pinned and CI-validated toolchain for PEPEW Clock.
+// Core 2.x lacks both useBuiltinCACertBundle() and NetworkClient.
+#include <esp_arduino_version.h>
+#if !defined(ESP_ARDUINO_VERSION_MAJOR)
+  #error "PEPEW Clock: ESP32 core version unknown. Install 'esp32 by Espressif Systems' v3.3.13 in Arduino IDE Board Manager."
+#elif ESP_ARDUINO_VERSION_MAJOR < 3
+  #error "PEPEW Clock: ESP32 Core 2.x is unsupported. Install 'esp32 by Espressif Systems' v3.3.13. Do not select 'Arduino ESP32 Boards'."
+#elif ESP_ARDUINO_VERSION_MAJOR == 3 && ESP_ARDUINO_VERSION_MINOR < 3
+  #error "PEPEW Clock: ESP32 Core < 3.3.12 lacks secure OTA CA bundle support. Install Espressif esp32 v3.3.13."
+#elif ESP_ARDUINO_VERSION_MAJOR == 3 && ESP_ARDUINO_VERSION_MINOR == 3 && ESP_ARDUINO_VERSION_PATCH < 12
+  #error "PEPEW Clock: ESP32 Core < 3.3.12 lacks useBuiltinCACertBundle(). Install Espressif esp32 v3.3.13."
+#endif
 #include "clock_ota.h"
 #include "ota_public_key.h"
 #include "sha256_compat.h"
