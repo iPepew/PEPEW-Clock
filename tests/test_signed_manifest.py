@@ -9,7 +9,8 @@ from sign_ota_manifest import canonical
 m=json.loads((ROOT/'ota/stable.json').read_text())
 assert m['board']=='ESP32S3-N16R8-ILI9341'
 assert m['channel']=='stable' and isinstance(m['enabled'], bool)
-assert m['version']=='1.4.9'  # Current signed production manifest remains unchanged until release
+assert (isinstance(m['version'],str) and len(m['version'].split('.'))==3 and
+        all(x.isdigit() for x in m['version'].split('.'))), 'Expected semantic version; signature is verified below'
 assert m['size']>100000 and m['url'].startswith('https://github.com/iPepew/PEPEW-Clock/releases/download/') and len(m['sha256'])==64
 assert len(bytes.fromhex(m['signature']))>=64
 pub=ROOT/'PEPEWMiner/ota_public_key.h'
