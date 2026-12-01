@@ -1,4 +1,4 @@
-name: PEPEW Clock v1.5.0 - ESP32S3 build and tests
+name: PEPEW Clock v1.5.2 EXPERIMENT - ESP32S3 build and tests
 on:
   push:
   pull_request:
@@ -31,6 +31,6 @@ jobs:
       - name: Upload experimental firmware binaries (NOT a stable OTA release)
         uses: actions/upload-artifact@v4
         with:
-          name: PEPEW-Clock-v1.5.0-ESP32S3-UNTESTED
+          name: PEPEW-Clock-v1.5.2-ESP32S3-EXPERIMENTAL
           path: dist/*
           if-no-files-found: error
