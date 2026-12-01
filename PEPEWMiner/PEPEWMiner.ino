@@ -1,4 +1,4 @@
-// PEPEW Clock 1.5.1 field-audit diagnostics — ESP32-S3 N16R8 + 2.8" ILI9341 320x240
+// PEPEW Clock 1.5.2 controlled Stratum recovery experiment — ESP32-S3 N16R8 + 2.8" ILI9341 320x240
 // Based on the PEPEW Miner v1.2 working Stratum/HooHash experimental source.
 // GPL-3.0-or-later. This is a TEST BUILD; do not mass distribute before validation.
 #include <Arduino.h>
@@ -26,7 +26,7 @@
 #include "pepew_icons.h"
 #include "clock_ota.h"
 
-#define FW_VERSION "1.5.1"
+#define FW_VERSION "1.5.2"
 // The WORKING wiring verified with v1.4.x. DO NOT use the old v1.2 ZIP pin order.
 #define TFT_CS   10
 #define TFT_RST  11
@@ -49,14 +49,15 @@ String ssid, password, wallet, worker, poolHost, poolPassword, line, extra1, ext
 uint16_t poolPort=39333;
 uint8_t target[32];
 uint32_t accepted=0, rejected=0, sequence=3;
-uint32_t retryAt=0, lastRx=0;
-// Multiple share requests may be in flight. Never stop hashing while waiting
-// for a Stratum mining.submit reply. 8 slots is intentionally RAM-bounded.
+uint32_t retryAt=0, lastRx=0, sessionConnectedAt=0;
+// Controlled experiment: at most one inflight submit. With successful pool ACKs
+// normally below 3.5 s, a single 9 s no-ACK indicates an unhealthy session.
+// Mining still continues independently while the network session is active.
 struct OutstandingShare { uint32_t id; uint32_t sentAt; double wireDiff; };
-static const uint8_t MAX_OUTSTANDING_SHARES = 3;
-static const uint32_t SHARE_ACK_TIMEOUT_MS=20000U;
+static const uint8_t MAX_OUTSTANDING_SHARES = 1;
+static const uint32_t SHARE_ACK_TIMEOUT_MS=9000U;
 static const uint32_t SHARE_MIN_GAP_FLOOR_MS=1800U;
-static const uint32_t SHARE_MIN_GAP_CEIL_MS=10000U;
+static const uint32_t SHARE_MIN_GAP_CEIL_MS=3000U;
 uint32_t submitMinGapMs=SHARE_MIN_GAP_FLOOR_MS;
 uint32_t shareTxFailures=0, shareAckCount=0, totalAckLagMs=0;
 uint8_t replySuccessStreak=0;
@@ -343,7 +344,7 @@ void startSetup() {
   Serial.printf("Setup AP PEPEW-Setup password=%s, URL http://192.168.4.1\n",setupKey.c_str());
   if(!webStarted) {
     web.on("/",HTTP_GET,[](){
-      String h=R"HTML(<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PEPEW Clock Setup</title><style>*{box-sizing:border-box}body{margin:0;background:#0c1420;color:#edf4ff;font:16px system-ui,sans-serif;padding:22px}main{max-width:480px;margin:auto;background:#172438;border:1px solid #34465e;border-radius:22px;padding:26px;box-shadow:0 14px 38px #0005}.logo{text-align:center;font-size:38px;font-weight:900;letter-spacing:3px;color:#b9fa57}.sub{text-align:center;color:#afc1d5;margin:4px 0 24px}label{display:block;margin:15px 0 6px;font-weight:600}input,select{width:100%;padding:13px;border-radius:10px;border:1px solid #536a81;background:#0e192a;color:white;font:inherit}small{display:block;color:#b6c8d9;margin-top:6px}button{width:100%;margin-top:25px;border:0;border-radius:12px;padding:15px;background:#b9fa57;color:#17230b;font-size:17px;font-weight:800}</style></head><body><main><div class="logo">PEPEW</div><p class="sub">CLOCK v1.5.0 · Wi-Fi 2.4 GHz</p><form method="POST" action="/save"><label>Wi-Fi SSID</label><input name="s" maxlength="32" required value=")HTML";
+      String h=R"HTML(<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PEPEW Clock Setup</title><style>*{box-sizing:border-box}body{margin:0;background:#0c1420;color:#edf4ff;font:16px system-ui,sans-serif;padding:22px}main{max-width:480px;margin:auto;background:#172438;border:1px solid #34465e;border-radius:22px;padding:26px;box-shadow:0 14px 38px #0005}.logo{text-align:center;font-size:38px;font-weight:900;letter-spacing:3px;color:#b9fa57}.sub{text-align:center;color:#afc1d5;margin:4px 0 24px}label{display:block;margin:15px 0 6px;font-weight:600}input,select{width:100%;padding:13px;border-radius:10px;border:1px solid #536a81;background:#0e192a;color:white;font:inherit}small{display:block;color:#b6c8d9;margin-top:6px}button{width:100%;margin-top:25px;border:0;border-radius:12px;padding:15px;background:#b9fa57;color:#17230b;font-size:17px;font-weight:800}</style></head><body><main><div class="logo">PEPEW</div><p class="sub">CLOCK v1.5.2 · Wi-Fi 2.4 GHz</p><form method="POST" action="/save"><label>Wi-Fi SSID</label><input name="s" maxlength="32" required value=")HTML";
       h+=htmlEscape(ssid);
       h+=R"HTML("><label>Wi-Fi password</label><input name="p" type="password" maxlength="63" autocomplete="new-password"><small>Leave blank to keep the existing password</small><label>PEPEW wallet</label><input name="w" maxlength="80" required value=")HTML";
       h+=htmlEscape(wallet);
@@ -441,6 +442,10 @@ bool newJob(cJSON *p) {
 void drop(const char *reason) {
   pool.stop();online=authorized=subscribed=active=false;pauseMining();
   for(auto &slot:outstanding) slot.id=0;pendingCount=0;consecutiveReplyTimeouts=0;
+  // Do not keep the previous session's saturated 10-second backoff forever.
+  // On reconnect, try one controlled request at a time with fresh pacing.
+  replySuccessStreak=0;submitMinGapMs=SHARE_MIN_GAP_FLOOR_MS;
+  lastSubmitAt=0;sessionConnectedAt=0;
   // Do NOT zero the hashrate meter on a network event. Its real-hash
   // 30s window naturally decays while the mining worker is paused.
   nextDiff=jobDiff=0;line="";extra1="";extra2="";
@@ -551,9 +556,17 @@ void runPool() {
   if(!online) {
     if((int32_t)(millis()-retryAt)<0) return;
     if(!pool.connect(poolHost.c_str(),poolPort,2500)) {drop("Pool unreachable");return;}
-    online=true;lastRx=millis();note("Subscribing");
+    online=true;lastRx=millis();sessionConnectedAt=lastRx;note("Subscribing");
     Serial.printf("[POOL] connected to %s:%u worker=%s\n",poolHost.c_str(),(unsigned)poolPort,worker.c_str());
-    if(!request(1,"mining.subscribe",{"PEPEW-Clock/1.4.9"}))drop("Stratum subscribe TX failed");return;
+    if(!request(1,"mining.subscribe",{"PEPEW-Clock/1.5.2"}))drop("Stratum subscribe TX failed");return;
+  }
+  // A connected TCP socket may remain half-open with no Stratum handshake/job.
+  // Avoid the 180-second "Subscribing" stall observed in v1.5.1 logs.
+  if((!authorized || !active) && millis()-sessionConnectedAt>20000U) {
+    Serial.printf("[POOL] handshake/job stalled for %lums (sub=%u auth=%u active=%u); reconnect\n",
+                  (unsigned long)(millis()-sessionConnectedAt),
+                  (unsigned)subscribed,(unsigned)authorized,(unsigned)active);
+    drop("Stratum handshake/job timeout");return;
   }
   if(!pool.connected()||millis()-lastRx>180000) {drop("Pool reconnect");return;}
   // A single late reply must NOT disconnect the entire pool session.
@@ -562,14 +575,14 @@ void runPool() {
       Serial.printf("[SHARE] timeout id=%lu age=%lums\n",
         (unsigned long)outstanding[i].id,(unsigned long)(millis()-outstanding[i].sentAt));
       shareReplyTimeouts++;consecutiveReplyTimeouts++;replySuccessStreak=0;
-      submitMinGapMs=std::min(SHARE_MIN_GAP_CEIL_MS,submitMinGapMs+2000U);
+      submitMinGapMs=std::min(SHARE_MIN_GAP_CEIL_MS,submitMinGapMs+500U);
       clearOutstanding(i);
     }
   }
-  if(consecutiveReplyTimeouts>=2) {
+  if(consecutiveReplyTimeouts>=1) {
     Serial.printf("[POOL] %lu unanswered shares; reconnect; next gap=%lums\n",
       (unsigned long)consecutiveReplyTimeouts,(unsigned long)submitMinGapMs);
-    drop("2 unanswered shares; reconnect");return;
+    drop("Stratum share ACK timeout; reconnect");return;
   }
   // Avoid starving draw loop due to a burst of network packets.
   int readCount=0;
@@ -696,8 +709,8 @@ bool stratumHashCheck() {
 
 void setup() {
   Serial.begin(115200);delay(150);
-  Serial.println("PEPEW Clock v" FW_VERSION " — HASH AUDIT diagnostic (no HooHash/Stratum changes)");
-  Serial.println("[HASH-AUDIT] boot v1.5.1; this reports local H/s separately from pool share-derived estimate");
+  Serial.println("PEPEW Clock v" FW_VERSION " — controlled Stratum recovery EXPERIMENT (PoW unchanged)");
+  Serial.println("[HASH-AUDIT] boot v1.5.2; one inflight, 9s ACK timeout, 20s handshake timeout, 1.8-3s pacing");
   Serial.printf("Reset reason: %d; flash=%u\n",(int)esp_reset_reason(),ESP.getFlashChipSize());
   clockOtaEarlyBoot(FW_VERSION);
   pinMode(0,INPUT_PULLUP);
