@@ -815,7 +815,7 @@ void loop() {
       Serial.printf("[HASH-AUDIT] uptime=%.0fs lifetime=%.2f H/s recent=%.2f H/s "
                     "hashes=%llu found=%lu submitted=%lu A=%lu R=%lu acceptedFound=%.2f%% "
                     "pending=%u queueDropped=%lu stale=%lu timeouts=%lu txFail=%lu "
-                    "targetModel=%.2f H/s poolModel=%.2f KH/s modelScale=65535\\n",
+                    "targetModel=%.2f H/s poolModel=%.2f KH/s modelScale=65535\n",
         runningSeconds,lifetimeHashesHps,realRate,(unsigned long long)ms.hashes,
         (unsigned long)ms.found,(unsigned long)submittedShares,
         (unsigned long)accepted,(unsigned long)rejected,acceptedPct,
