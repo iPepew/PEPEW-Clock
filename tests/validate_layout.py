@@ -24,7 +24,7 @@ checks={
  'Refined animated pick': 'PEPEW_PICKS[frame]' in s and (Path(__file__).resolve().parent.parent/'assets'/'pick_1.png').exists(),
  'Portable double SHA256': '#include "sha256_compat.h"' in s and 'pepew_sha256d(data,size,digest)' in s and 'mbedtls_sha256' not in s,
  'On-device SHA256 self-test': 'bool stratumHashCheck()' in s and 'shaOk=stratumHashCheck()' in s,
- 'Firmware version': '#define FW_VERSION "1.5.4"' in s,
+ 'Firmware version': '#define FW_VERSION "1.5.5"' in s,
  'SD diagnostic include': '#include "sd_diag.h"' in s and 'SdTrace::begin();' in s and 'SdTrace::drain();' in s,
  'SD memory queue non-blocking': 'SdTrace::event(' in s and 'xQueueSend(queue,&r,0)' in (Path(__file__).resolve().parent.parent/'PEPEWMiner'/'sd_diag.h').read_text(),
  'Pool comparison windows': all('logWindowComparison('+str(t)+'UL)' in s for t in (60000,300000,600000)),
