@@ -1,0 +1,161 @@
+name: PEPEW Clock - automatic signed stable OTA
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "PEPEWMiner/**"
+      - "tests/**"
+      - "scripts/**"
+      - ".github/workflows/auto-ota-stable.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pepew-clock-stable-ota
+  cancel-in-progress: false
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      publish: ${{ steps.check.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: check
+        name: Require strict version upgrade over signed stable manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          new="$(sed -nE 's/^#define FW_VERSION "([0-9]+\.[0-9]+\.[0-9]+)".*/\1/p' PEPEWMiner/PEPEWMiner.ino)"
+          test -n "$new"
+          old="$(python3 -c 'import json; print(json.load(open("ota/stable.json"))["version"])')"
+          echo "version=$new" >> "$GITHUB_OUTPUT"
+          if python3 - "$old" "$new" <<'PY'
+          import sys
+          old,new=(tuple(map(int,v.split("."))) for v in sys.argv[1:])
+          sys.exit(0 if new>old else 1)
+          PY
+          then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+            echo "Preparing signed release $new (previous stable $old)"
+          else
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            echo "No newer firmware (source $new; stable $old); skip release"
+          fi
+
+  build:
+    needs: version
+    if: needs.version.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - uses: arduino/setup-arduino-cli@v2
+      - name: Install pinned ESP32 platform and graphics libraries
+        run: |
+          set -euo pipefail
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32@3.3.13
+          arduino-cli lib install "Adafruit GFX Library" "Adafruit ILI9341" "Adafruit BusIO"
+      - name: Compile OTA-compatible ESP32-S3 binary
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          arduino-cli compile \
+            --fqbn esp32:esp32:esp32s3:CDCOnBoot=cdc,FlashSize=16M,PartitionScheme=custom,PSRAM=opi \
+            --output-dir dist PEPEWMiner
+          test -s dist/PEPEWMiner.ino.bin
+          bytes="$(stat -c%s dist/PEPEWMiner.ino.bin)"
+          test "$bytes" -ge 100000 && test "$bytes" -le 3145728
+          sha256sum dist/PEPEWMiner.ino.bin
+      - name: Verify partitions, HooHash, SHA256, OTA signature and layout
+        run: |
+          set -euo pipefail
+          python3 tests/verify_partitions.py
+          sh tests/run.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pepew-signed-ota-candidate
+          path: dist/PEPEWMiner.ino.bin
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [version, build]
+    if: needs.version.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    environment: ota-production
+    permissions:
+      contents: write
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: pepew-signed-ota-candidate
+          path: dist
+      - name: Verify signer, sign manifest and publish immutable OTA asset
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OTA_SIGNING_KEY_B64: ${{ secrets.PEPEW_OTA_SIGNING_KEY_B64 }}
+          OTA_VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -z "$OTA_SIGNING_KEY_B64" ]; then
+            echo "::error::Set PEPEW_OTA_SIGNING_KEY_B64 in the ota-production environment. OTA not published."
+            exit 1
+          fi
+          umask 077
+          keyfile="$(mktemp)"
+          pubfile="$(mktemp)"
+          trap 'rm -f "$keyfile" "$pubfile"' EXIT
+          printf '%s' "$OTA_SIGNING_KEY_B64" | base64 --decode > "$keyfile"
+          openssl pkey -in "$keyfile" -noout >/dev/null
+          python3 - "$pubfile" <<'PY'
+          import pathlib,re,sys
+          hdr=pathlib.Path("PEPEWMiner/ota_public_key.h").read_text()
+          blocks=re.findall(r'^\s*"(.*)"',hdr,re.M)
+          pathlib.Path(sys.argv[1]).write_text(''.join(bytes(s,'utf-8').decode('unicode_escape') for s in blocks))
+          PY
+          expected="$(openssl pkey -pubin -in "$pubfile" -outform DER | sha256sum | cut -d' ' -f1)"
+          actual="$(openssl pkey -in "$keyfile" -pubout -outform DER | sha256sum | cut -d' ' -f1)"
+          if [ "$expected" != "$actual" ]; then
+            echo "::error::Signing key does not match the OTA public key embedded in ESP32 firmware"
+            exit 1
+          fi
+          test "$(git rev-parse HEAD)" = "$(git ls-remote origin refs/heads/main | cut -f1)"
+          tag="v$OTA_VERSION"
+          asset="PEPEW-Clock-ESP32S3.bin"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "::error::Release $tag already exists; refusing to replace immutable binary"
+            exit 1
+          fi
+          cp dist/PEPEWMiner.ino.bin "dist/$asset"
+          python3 scripts/sign_ota_manifest.py \
+            --key "$keyfile" --bin "dist/$asset" --version "$OTA_VERSION" \
+            --url "https://github.com/iPepew/PEPEW-Clock/releases/download/$tag/$asset" \
+            --output ota/stable.json
+          python3 tests/test_signed_manifest.py
+          sha="$(sha256sum "dist/$asset" | cut -d' ' -f1)"
+          size="$(stat -c%s "dist/$asset")"
+          printf '%s\n' \
+            "PEPEW Clock $tag signed OTA stable firmware" \
+            "Board: ESP32-S3 N16R8 + optional ILI9341 display." \
+            "SHA256: $sha" "Bytes: $size" "Source commit: $GITHUB_SHA" > release-notes.txt
+          gh release create "$tag" "dist/$asset" --target "$GITHUB_SHA" \
+            --title "PEPEW Clock $tag" --notes-file release-notes.txt --latest
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add ota/stable.json
+          git commit -m "ota: publish signed stable $tag [skip ci]"
+          git push origin HEAD:main
+          echo "Signed stable OTA $tag published; devices will fetch the verified manifest."

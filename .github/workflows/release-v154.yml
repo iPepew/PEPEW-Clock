@@ -1,0 +1,85 @@
+name: PEPEW Clock v1.5.4 — diagnostic prerelease (not OTA-activated)
+
+on:
+  push:
+    branches:
+      - feature/v1.5.4-sd-diagnostics
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: ESP32-S3 16MB reproducible build and release asset
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - name: Checkout v1.5.4 diagnostic candidate
+        uses: actions/checkout@v4
+      - name: Set up Arduino CLI
+        uses: arduino/setup-arduino-cli@v2
+      - name: Install pinned ESP32 libraries
+        run: |
+          set -euo pipefail
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32@3.3.13
+          arduino-cli lib install "Adafruit GFX Library" "Adafruit ILI9341" "Adafruit BusIO"
+      - name: Compile signed-OTA-compatible ESP32-S3 application
+        run: |
+          set -euo pipefail
+          grep -Fq '#define FW_VERSION "1.5.4"' PEPEWMiner/PEPEWMiner.ino
+          mkdir -p dist
+          arduino-cli compile \
+            --fqbn esp32:esp32:esp32s3:CDCOnBoot=cdc,FlashSize=16M,PartitionScheme=custom,PSRAM=opi \
+            --output-dir dist PEPEWMiner
+      - name: Verify partition table, HooHash SHA256, signed OTA and layout
+        run: |
+          set -euo pipefail
+          python3 tests/verify_partitions.py
+          sh tests/run.sh
+          test -s dist/PEPEWMiner.ino.bin
+          bytes="$(stat -c%s dist/PEPEWMiner.ino.bin)"
+          test "$bytes" -ge 100000
+          test "$bytes" -le 3145728
+          sha256sum dist/PEPEWMiner.ino.bin
+      - name: Preserve build outputs
+        uses: actions/upload-artifact@v4
+        with:
+          name: PEPEW-Clock-v1.5.4-sd.2-ESP32S3-OTA-CANDIDATE
+          path: dist/*
+          if-no-files-found: error
+      - name: Publish diagnostic prerelease binary (stable manifest remains unchanged)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="v1.5.4-sd.2"
+          asset="PEPEW-Clock-ESP32S3.bin"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "::error::Release $tag already exists; refusing to overwrite the signed-OTA binary"
+            exit 1
+          fi
+          cp dist/PEPEWMiner.ino.bin "dist/$asset"
+          bytes="$(stat -c%s "dist/$asset")"
+          sha="$(sha256sum "dist/$asset" | cut -d' ' -f1)"
+          printf '%s\n' \
+            'PEPEW Clock v1.5.4 — experimental microSD diagnostic firmware' \
+            '' \
+            'Board: ESP32-S3 N16R8, 16 MB Flash, 8 MB PSRAM, ILI9341 320x240 optional for serial mining.' \
+            'MicroSD SPI logging; work/share trace and 1/5/10 minute difficulty-weighted audit. GPIOs: SCK=14 MOSI=13 MISO=15 SD_CS=16.' \
+            'Hardware SD wiring and display compatibility have not yet been validated.' \
+            'Secure OTA is NOT activated; a separately offline-signed manifest and isolated targeting are required. The two ESP boards may share stable OTA channel.' \
+            '' \
+            "Binary: $asset" \
+            "Size: $bytes bytes" \
+            "SHA256: $sha" \
+            "Commit: $GITHUB_SHA" > /tmp/pepew-v154-notes.txt
+          gh release create "$tag" "dist/$asset" --target "$GITHUB_SHA" \
+            --prerelease --title "PEPEW Clock v1.5.4 — diagnostic prerelease" \
+            --notes-file /tmp/pepew-v154-notes.txt
+          gh release view "$tag" --json assets --jq '.assets[].name' | grep -Fx "$asset"
+          echo "OTA_BIN_BYTES=$bytes"
+          echo "OTA_BIN_SHA256=$sha"
