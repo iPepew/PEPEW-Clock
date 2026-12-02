@@ -585,7 +585,7 @@ void runPool() {
     if((int32_t)(millis()-retryAt)<0) return;
     if(!pool.connect(poolHost.c_str(),poolPort,2500)) {drop("Pool unreachable");return;}
     online=true;lastRx=millis();sessionConnectedAt=lastRx;note("Subscribing");
-    SdTrace::event("CONNECT\thost=%s\tport=%u",poolHost.c_str(),(unsigned)poolPort);
+    SdTrace::event("CONNECT\tworker=%s\thost=%s\tport=%u",worker.c_str(),poolHost.c_str(),(unsigned)poolPort);
     Serial.printf("[POOL] connected to %s:%u worker=%s\n",poolHost.c_str(),(unsigned)poolPort,worker.c_str());
     if(!request(1,"mining.subscribe",{"PEPEW-Clock/1.5.3"}))drop("Stratum subscribe TX failed");return;
   }
