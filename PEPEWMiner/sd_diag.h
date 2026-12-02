@@ -29,7 +29,7 @@ static uint32_t lastFlush=0;
 static char fileName[24]="";
 
 inline void event(const char *format, ...) {
-  if(!ready || !queue) return;
+  if(!queue) return;
   Record r={};
   r.uptimeMs=millis();
   const time_t t=time(nullptr);
@@ -67,17 +67,19 @@ inline bool begin() {
   return true;
 }
 inline void drain() {
-  if(!ready || !queue) return;
+  if(!queue) return;
   Record r;
   // Limit synchronous work to avoid long latency in the network/UI loop.
   for(int n=0;n<8 && xQueueReceive(queue,&r,0)==pdTRUE;n++) {
-    if(file.printf("%lu\t%lu\t%s\n",
+    Serial.printf("[SDLOG] %lu\t%lu\t%s\n",
+       (unsigned long)r.uptimeMs,(unsigned long)r.unixSeconds,r.message);
+    if(ready && file.printf("%lu\t%lu\t%s\n",
        (unsigned long)r.uptimeMs,(unsigned long)r.unixSeconds,r.message)<=0) {
       ++fileWriteErrors;
     }
   }
   const uint32_t now=millis();
-  if(now-lastFlush>=4000U) {file.flush();lastFlush=now;}
+  if(ready && now-lastFlush>=4000U) {file.flush();lastFlush=now;}
 }
 inline uint32_t dropped() {return __atomic_load_n(&failedEntries,__ATOMIC_RELAXED);}
 inline uint32_t errors() {return fileWriteErrors;}
