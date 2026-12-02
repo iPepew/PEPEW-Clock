@@ -1,5 +1,5 @@
 #pragma once
-// PEPEW Clock 1.5.4 experimental SD diagnostics.
+// PEPEW Clock 1.5.5 experimental SD diagnostics.
 // SD and TFT share SPI; only the Arduino loop calls drain(), so bus access
 // is serialized with display drawing. Producers enqueue without SD I/O.
 #include <Arduino.h>
@@ -52,18 +52,18 @@ inline bool begin() {
   }
   bool nameFound=false;
   for(unsigned n=0;n<1000;n++) {
-    snprintf(fileName,sizeof(fileName),"/P154_%03u.LOG",n);
+    snprintf(fileName,sizeof(fileName),"/P155_%03u.LOG",n);
     if(!SD.exists(fileName)) {nameFound=true;break;}
   }
   if(!nameFound) {Serial.println("[SD] no unused log filename");return false;}
   file=SD.open(fileName,FILE_WRITE);
   if(!file) {Serial.println("[SD] unable to open log");return false;}
-  file.println("# PEPEW Clock 1.5.4 SD diagnostic log");
+  file.println("# PEPEW Clock 1.5.5 SD diagnostic log");
   file.println("# columns: uptime_ms<TAB>unix_seconds<TAB>event");
   file.flush();
   ready=true;lastFlush=millis();
   Serial.printf("[SD] log ready %s\n",fileName);
-  event("BOOT\tfirmware=1.5.4\tSD_CS=%d\tSD_MISO=%d",kSdCs,kSdMiso);
+  event("BOOT\tfirmware=1.5.5\tSD_CS=%d\tSD_MISO=%d",kSdCs,kSdMiso);
   return true;
 }
 inline void drain() {
