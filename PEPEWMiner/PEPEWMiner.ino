@@ -1,4 +1,4 @@
-// PEPEW Clock 1.5.2 controlled Stratum recovery experiment — ESP32-S3 N16R8 + 2.8" ILI9341 320x240
+// PEPEW Clock 1.5.3 signed OTA release candidate — ESP32-S3 N16R8 + 2.8" ILI9341 320x240
 // Based on the PEPEW Miner v1.2 working Stratum/HooHash experimental source.
 // GPL-3.0-or-later. This is a TEST BUILD; do not mass distribute before validation.
 #include <Arduino.h>
@@ -26,7 +26,7 @@
 #include "pepew_icons.h"
 #include "clock_ota.h"
 
-#define FW_VERSION "1.5.2"
+#define FW_VERSION "1.5.3"
 // The WORKING wiring verified with v1.4.x. DO NOT use the old v1.2 ZIP pin order.
 #define TFT_CS   10
 #define TFT_RST  11
@@ -344,7 +344,7 @@ void startSetup() {
   Serial.printf("Setup AP PEPEW-Setup password=%s, URL http://192.168.4.1\n",setupKey.c_str());
   if(!webStarted) {
     web.on("/",HTTP_GET,[](){
-      String h=R"HTML(<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PEPEW Clock Setup</title><style>*{box-sizing:border-box}body{margin:0;background:#0c1420;color:#edf4ff;font:16px system-ui,sans-serif;padding:22px}main{max-width:480px;margin:auto;background:#172438;border:1px solid #34465e;border-radius:22px;padding:26px;box-shadow:0 14px 38px #0005}.logo{text-align:center;font-size:38px;font-weight:900;letter-spacing:3px;color:#b9fa57}.sub{text-align:center;color:#afc1d5;margin:4px 0 24px}label{display:block;margin:15px 0 6px;font-weight:600}input,select{width:100%;padding:13px;border-radius:10px;border:1px solid #536a81;background:#0e192a;color:white;font:inherit}small{display:block;color:#b6c8d9;margin-top:6px}button{width:100%;margin-top:25px;border:0;border-radius:12px;padding:15px;background:#b9fa57;color:#17230b;font-size:17px;font-weight:800}</style></head><body><main><div class="logo">PEPEW</div><p class="sub">CLOCK v1.5.2 · Wi-Fi 2.4 GHz</p><form method="POST" action="/save"><label>Wi-Fi SSID</label><input name="s" maxlength="32" required value=")HTML";
+      String h=R"HTML(<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PEPEW Clock Setup</title><style>*{box-sizing:border-box}body{margin:0;background:#0c1420;color:#edf4ff;font:16px system-ui,sans-serif;padding:22px}main{max-width:480px;margin:auto;background:#172438;border:1px solid #34465e;border-radius:22px;padding:26px;box-shadow:0 14px 38px #0005}.logo{text-align:center;font-size:38px;font-weight:900;letter-spacing:3px;color:#b9fa57}.sub{text-align:center;color:#afc1d5;margin:4px 0 24px}label{display:block;margin:15px 0 6px;font-weight:600}input,select{width:100%;padding:13px;border-radius:10px;border:1px solid #536a81;background:#0e192a;color:white;font:inherit}small{display:block;color:#b6c8d9;margin-top:6px}button{width:100%;margin-top:25px;border:0;border-radius:12px;padding:15px;background:#b9fa57;color:#17230b;font-size:17px;font-weight:800}</style></head><body><main><div class="logo">PEPEW</div><p class="sub">CLOCK v1.5.3 · Wi-Fi 2.4 GHz</p><form method="POST" action="/save"><label>Wi-Fi SSID</label><input name="s" maxlength="32" required value=")HTML";
       h+=htmlEscape(ssid);
       h+=R"HTML("><label>Wi-Fi password</label><input name="p" type="password" maxlength="63" autocomplete="new-password"><small>Leave blank to keep the existing password</small><label>PEPEW wallet</label><input name="w" maxlength="80" required value=")HTML";
       h+=htmlEscape(wallet);
@@ -558,7 +558,7 @@ void runPool() {
     if(!pool.connect(poolHost.c_str(),poolPort,2500)) {drop("Pool unreachable");return;}
     online=true;lastRx=millis();sessionConnectedAt=lastRx;note("Subscribing");
     Serial.printf("[POOL] connected to %s:%u worker=%s\n",poolHost.c_str(),(unsigned)poolPort,worker.c_str());
-    if(!request(1,"mining.subscribe",{"PEPEW-Clock/1.5.2"}))drop("Stratum subscribe TX failed");return;
+    if(!request(1,"mining.subscribe",{"PEPEW-Clock/1.5.3"}))drop("Stratum subscribe TX failed");return;
   }
   // A connected TCP socket may remain half-open with no Stratum handshake/job.
   // Avoid the 180-second "Subscribing" stall observed in v1.5.1 logs.
@@ -678,7 +678,7 @@ bool requestMarketPrice(const char *url, bool edison) {
   if(!priceLock || xSemaphoreTake(priceLock,pdMS_TO_TICKS(500))!=pdTRUE)return false;
   priceUsd=value;priceFetchedMillis=millis();priceGood=true;
   xSemaphoreGive(priceLock);
-  Serial.printf("[PRICE] %.10f USDT source=%s\\n",value,edison?"Edison":"CoinPaprika");
+  Serial.printf("[PRICE] %.10f USDT source=%s\n",value,edison?"Edison":"CoinPaprika");
   return true;
 }
 void fetchPrice() {
@@ -709,8 +709,8 @@ bool stratumHashCheck() {
 
 void setup() {
   Serial.begin(115200);delay(150);
-  Serial.println("PEPEW Clock v" FW_VERSION " — controlled Stratum recovery EXPERIMENT (PoW unchanged)");
-  Serial.println("[HASH-AUDIT] boot v1.5.2; one inflight, 9s ACK timeout, 20s handshake timeout, 1.8-3s pacing");
+  Serial.println("PEPEW Clock v" FW_VERSION " — signed OTA release candidate (PoW unchanged)");
+  Serial.println("[HASH-AUDIT] boot v1.5.3; one inflight, 9s ACK timeout, 20s handshake timeout, 1.8-3s pacing");
   Serial.printf("Reset reason: %d; flash=%u\n",(int)esp_reset_reason(),ESP.getFlashChipSize());
   clockOtaEarlyBoot(FW_VERSION);
   pinMode(0,INPUT_PULLUP);
@@ -809,7 +809,7 @@ void loop() {
       (unsigned long)ms.found,(unsigned)pendingCount,(unsigned long)droppedShares,
       (unsigned long)ms.queueDropped,(unsigned long)staleCandidates,(unsigned long)shareReplyTimeouts,
       (unsigned long)shareTxFailures,(unsigned long)shareAckCount,(unsigned long)submittedShares,(unsigned long)submitMinGapMs,
-      jobDiff,acceptedWireDiffSum,(unsigned long)(now-ms.lastHashAt),
+      jobDiff,acceptedWireDiffSum,(unsigned long)(ms.lastHashAt && (int32_t)(now-ms.lastHashAt)>=0 ? now-ms.lastHashAt : 0),
       (unsigned long)(now-lastJobAt),(int)active,(int)authorized,
       (int)(WiFi.status()==WL_CONNECTED),(int)online,ESP.getFreeHeap());
     acceptedAtLastDiag=accepted;rejectedAtLastDiag=rejected;
