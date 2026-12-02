@@ -48,7 +48,7 @@ jobs:
       - name: Preserve build outputs
         uses: actions/upload-artifact@v4
         with:
-          name: PEPEW-Clock-v1.5.4-ESP32S3-OTA-CANDIDATE
+          name: PEPEW-Clock-v1.5.4-sd.1-ESP32S3-OTA-CANDIDATE
           path: dist/*
           if-no-files-found: error
       - name: Publish diagnostic prerelease binary (stable manifest remains unchanged)
@@ -56,7 +56,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          tag="v1.5.4"
+          tag="v1.5.4-sd.1"
           asset="PEPEW-Clock-ESP32S3.bin"
           if gh release view "$tag" >/dev/null 2>&1; then
             echo "::error::Release $tag already exists; refusing to overwrite the signed-OTA binary"
