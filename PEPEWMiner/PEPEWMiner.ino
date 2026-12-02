@@ -51,11 +51,13 @@ uint16_t poolPort=39333;
 uint8_t target[32];
 uint32_t accepted=0, rejected=0, sequence=3;
 uint32_t retryAt=0, lastRx=0, sessionConnectedAt=0;
-// Controlled experiment: at most one inflight submit. With successful pool ACKs
-// normally below 3.5 s, a single 9 s no-ACK indicates an unhealthy session.
+// Diagnostic experiment: allow two independent inflight submits so a single
+// missing ACK does not block all useful work. Reconnect only after three
+// consecutive ACK timeouts; ordinary server replies normally arrive < 5s.
 // Mining still continues independently while the network session is active.
 struct OutstandingShare { uint32_t id; uint32_t sentAt; double wireDiff; };
-static const uint8_t MAX_OUTSTANDING_SHARES = 1;
+static const uint8_t MAX_OUTSTANDING_SHARES = 2;
+static const uint8_t MAX_CONSECUTIVE_ACK_TIMEOUTS = 3;
 static const uint32_t SHARE_ACK_TIMEOUT_MS=9000U;
 static const uint32_t SHARE_MIN_GAP_FLOOR_MS=1800U;
 static const uint32_t SHARE_MIN_GAP_CEIL_MS=3000U;
@@ -462,9 +464,9 @@ void drop(const char *reason) {
     reason,(unsigned long)accepted,(unsigned long)rejected,(unsigned long)submittedShares);
   pool.stop();online=authorized=subscribed=active=false;pauseMining();
   for(auto &slot:outstanding) slot.id=0;pendingCount=0;consecutiveReplyTimeouts=0;
-  // Do not keep the previous session's saturated 10-second backoff forever.
-  // On reconnect, try one controlled request at a time with fresh pacing.
-  replySuccessStreak=0;submitMinGapMs=SHARE_MIN_GAP_FLOOR_MS;
+  // Preserve adaptive pacing through reconnects. Previous versions reset it
+  // immediately, cancelling every backoff adjustment after an ACK timeout.
+  replySuccessStreak=0;
   lastSubmitAt=0;sessionConnectedAt=0;
   // Do NOT zero the hashrate meter on a network event. Its real-hash
   // 30s window naturally decays while the mining worker is paused.
@@ -574,6 +576,12 @@ void message(cJSON *root) {
       if(submitMinGapMs>SHARE_MIN_GAP_FLOOR_MS)
         submitMinGapMs=std::max(SHARE_MIN_GAP_FLOOR_MS,submitMinGapMs-500U);
     }
+  } else if(id>=3 && id<=2000000000.0 && id==floor(id)) {
+    // An ACK that arrives after its 9s timeout used to disappear silently.
+    Serial.printf("[RX] unmatched submit response id=%lu result=%s\n",
+      (unsigned long)id,(ok&&cJSON_IsTrue(res))?"accepted":(!ok?"error":"rejected"));
+    SdTrace::event("UNMATCHED_ACK\tid=%lu\tok=%u",
+      (unsigned long)id,(unsigned)(ok&&cJSON_IsTrue(res)));
   }
 }
 void runPool() {
@@ -598,23 +606,6 @@ void runPool() {
     drop("Stratum handshake/job timeout");return;
   }
   if(!pool.connected()||millis()-lastRx>180000) {drop("Pool reconnect");return;}
-  // A single late reply must NOT disconnect the entire pool session.
-  for(int i=0;i<MAX_OUTSTANDING_SHARES;i++) {
-    if(outstanding[i].id!=0 && millis()-outstanding[i].sentAt>SHARE_ACK_TIMEOUT_MS) {
-      Serial.printf("[SHARE] timeout id=%lu age=%lums\n",
-        (unsigned long)outstanding[i].id,(unsigned long)(millis()-outstanding[i].sentAt));
-      SdTrace::event("ACK_TIMEOUT\tid=%lu\tage_ms=%lu",
-        (unsigned long)outstanding[i].id,(unsigned long)(millis()-outstanding[i].sentAt));
-      shareReplyTimeouts++;consecutiveReplyTimeouts++;replySuccessStreak=0;
-      submitMinGapMs=std::min(SHARE_MIN_GAP_CEIL_MS,submitMinGapMs+500U);
-      clearOutstanding(i);
-    }
-  }
-  if(consecutiveReplyTimeouts>=1) {
-    Serial.printf("[POOL] %lu unanswered shares; reconnect; next gap=%lums\n",
-      (unsigned long)consecutiveReplyTimeouts,(unsigned long)submitMinGapMs);
-    drop("Stratum share ACK timeout; reconnect");return;
-  }
   // Avoid starving draw loop due to a burst of network packets.
   int readCount=0;
   while(pool.available()&&readCount++<1024) {
@@ -627,6 +618,24 @@ void runPool() {
     } else if(ch!='\r') {
       if(line.length()>=16384||!line.concat((char)ch)) {drop("Job too large");return;}
     }
+  }
+  // Drain any buffered Stratum replies before evaluating 9s deadlines.
+  // This avoids expiring an ACK that is already waiting in the socket buffer.
+  for(int i=0;i<MAX_OUTSTANDING_SHARES;i++) {
+    if(outstanding[i].id!=0 && millis()-outstanding[i].sentAt>SHARE_ACK_TIMEOUT_MS) {
+      Serial.printf("[SHARE] timeout id=%lu age=%lums\n",
+        (unsigned long)outstanding[i].id,(unsigned long)(millis()-outstanding[i].sentAt));
+      SdTrace::event("ACK_TIMEOUT\tid=%lu\tage_ms=%lu",
+        (unsigned long)outstanding[i].id,(unsigned long)(millis()-outstanding[i].sentAt));
+      shareReplyTimeouts++;consecutiveReplyTimeouts++;replySuccessStreak=0;
+      submitMinGapMs=std::min(SHARE_MIN_GAP_CEIL_MS,submitMinGapMs+500U);
+      clearOutstanding(i);
+    }
+  }
+  if(consecutiveReplyTimeouts>=MAX_CONSECUTIVE_ACK_TIMEOUTS) {
+    Serial.printf("[POOL] %lu consecutive unanswered shares; reconnect; gap=%lums\n",
+      (unsigned long)consecutiveReplyTimeouts,(unsigned long)submitMinGapMs);
+    drop("Repeated Stratum share ACK timeouts; reconnect");return;
   }
 }
 void flushFoundShares() {
@@ -691,7 +700,8 @@ void updateRate() {
 // one wireDiff unit = 65536 credited hashes. Compare units before concluding
 // that this is a physical H/s measurement. A pool can use different windows.
 void logWindowComparison(uint32_t requestedMs) {
-  if(!SdTrace::active())return;
+  // Serial diagnostics are available even if no microSD card is installed.
+  // SdTrace::event() is safe when its queue could not be allocated.
   uint64_t elapsed=0, hashes=0;
   double acceptedWire=0;
   for(uint16_t j=0;j<auditFilled && elapsed<requestedMs;j++) {
