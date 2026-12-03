@@ -55,7 +55,7 @@ checks.update({
  'OTA quiescence handshake': 'clockOtaSetTransferHook(otaTransferHook)' in s and 'if(otaTransferRequested)' in s and 'gTransferHook(true)' in ota and 'gTransferHook(false)' in ota,
  'No parallel market quote during OTA': 'priceFetching=true;' in s and 'if(!otaTransferRequested) fetchPrice();' in s,
  'Measured and share-derived TFT display modes': 'showPoolEstimate=!showPoolEstimate;' in s and 'P share-derived MH/s' in s and 'poolRateMhs=' in s,
- 'OTA detailed heap diagnostics': '[OTA-DIAG] firmware GET status=' in ota and 'requiredFree=50000' in ota,
+ 'OTA detailed heap diagnostics': 'OTA_HTTP\\tstage=firmware' in ota and 'OTA_MEMORY\\tphase=manifest_released' in ota and 'requiredFree=50000' in ota,
  'No SD heap allocation': 'SD.begin' not in s and 'SdTrace::begin' not in s,
  'Device profiles stored in NVS': 'prefs.putUChar("devtype"' in s and 'prefs.getUChar("devtype"' in s and 'DEVICE_HEADLESS' in s,
  'USB console commands': all(x in s for x in ('LOG VERBOSE','LOG NORMAL','DEVICE TFT','DEVICE HEADLESS','STATUS')),
