@@ -186,7 +186,15 @@ bool downloadAndApply(const Manifest &m) {
         status,https.getSize(),(unsigned long)m.size);
     https.end();return false;
   }
-  if(ESP.getFreeHeap()<50000) {Serial.println("[OTA] insufficient free heap");https.end();return false;}
+  const uint32_t freeBeforeUpdate=ESP.getFreeHeap();
+  const uint32_t largestBeforeUpdate=ESP.getMaxAllocHeap();
+  Serial.printf("[OTA-DIAG] firmware GET status=%d length=%d heap=%u maxAlloc=%u expected=%lu\n",
+    status,https.getSize(),freeBeforeUpdate,largestBeforeUpdate,(unsigned long)m.size);
+  if(freeBeforeUpdate<50000) {
+    Serial.printf("[OTA] insufficient free heap: free=%u maxAlloc=%u requiredFree=50000\n",
+      freeBeforeUpdate,largestBeforeUpdate);
+    https.end();return false;
+  }
   if(!Update.begin(m.size,U_FLASH)) {
     Serial.printf("[OTA] Update.begin failed: %s\n",Update.errorString());
     https.end();return false;
