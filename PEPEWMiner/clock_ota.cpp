@@ -192,7 +192,6 @@ bool downloadAndApply(const Manifest &m) {
   net.useBuiltinCACertBundle();
   // Retain full-size RX TLS records for GitHub/CDN compatibility, but avoid
   // reserving a second 16 KiB TLS TX buffer for tiny HTTP GET requests.
-  net.setBufferSizes(16384,2048); // TLS CERTIFICATE VALIDATION IS REQUIRED
   HTTPClient https;
   https.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
   https.setRedirectLimit(5);
