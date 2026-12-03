@@ -1,0 +1,41 @@
+name: PEPEW Clock v1.5.9 - complete GitHub Release notes
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/v159-complete-release-notes.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  update-release-description:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Confirm published signed OTA and update release description
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test -s docs/GITHUB_RELEASE_V159_RU.md
+          python3 - <<'PY'
+          import json, pathlib
+          m=json.loads(pathlib.Path("ota/stable.json").read_text())
+          assert m["version"] == "1.5.9" and m["enabled"] is True
+          assert m["size"] == 1248624
+          assert m["sha256"] == "10f148920c80cb21c2c0e7795043b69a5916282d48fa0e85eda7cc1c869867bb"
+          text=pathlib.Path("docs/GITHUB_RELEASE_V159_RU.md").read_text()
+          assert "65536" in text and "65535" in text
+          assert not any(word in text.lower() for word in ("foztor", "mattf42"))
+          PY
+          gh release view v1.5.9 --repo "$GITHUB_REPOSITORY" --json assets \
+            --jq '.assets[].name' | grep -Fxq 'PEPEW-Clock-ESP32S3.bin'
+          gh release edit v1.5.9 --repo "$GITHUB_REPOSITORY" \
+            --notes-file docs/GITHUB_RELEASE_V159_RU.md
+          gh release view v1.5.9 --repo "$GITHUB_REPOSITORY" --json body \
+            --jq '.body' | grep -q "65536"
+          echo "GitHub Release v1.5.9 body updated and verified"
