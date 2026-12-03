@@ -265,19 +265,42 @@ bool downloadAndApply(const Manifest &m) {
   delay(300);ESP.restart();return true;
 }
 
-bool checkOnce() {
-  if(gSuspended || WiFi.status()!=WL_CONNECTED || !otaPartitionsReady())return false;
-  if(time(nullptr)<1700000000) {Serial.println("[OTA] clock not synchronized, skipping TLS");return false;}
+// Destroy the manifest TLS client before allocating the firmware TLS client.
+// In v1.5.4/1.5.5 both objects were in checkOnce()'s scope during the
+// download; https.end() does not guarantee complete mbedTLS object release.
+bool fetchManifestJson(String &json) {
   WiFiClientSecure net;
   net.useBuiltinCACertBundle();
   HTTPClient https;
   https.setConnectTimeout(8000);https.setTimeout(10000);
-  if(!https.begin(net,kManifestUrl))return false;
-  int status=https.GET();
-  String json;
-  if(status==HTTP_CODE_OK && https.getSize()<=2048)json=https.getString();
+  if(!https.begin(net,kManifestUrl)) {
+    Serial.println("[OTA] manifest HTTPS begin failed");
+    return false;
+  }
+  const uint32_t started=millis();
+  const int status=https.GET();
+  const int length=https.getSize();
+  if(status==HTTP_CODE_OK && length>=0 && length<=2048) json=https.getString();
+  char tlsError[160]={};
+  if(status!=HTTP_CODE_OK)net.lastError(tlsError,sizeof(tlsError));
+  Serial.printf("[OTA-DIAG] manifest GET status=%d length=%d received=%u elapsed=%lums heap=%u maxAlloc=%u tls=%s\n",
+    status,length,(unsigned)json.length(),(unsigned long)(millis()-started),
+    ESP.getFreeHeap(),ESP.getMaxAllocHeap(),tlsError);
   https.end();
-  if(status!=HTTP_CODE_OK || json.isEmpty()) {Serial.printf("[OTA] manifest unavailable HTTP=%d\n",status);return false;}
+  if(status!=HTTP_CODE_OK || json.isEmpty()) {
+    Serial.printf("[OTA] manifest unavailable HTTP=%d\n",status);
+    return false;
+  }
+  return true;
+}
+bool checkOnce() {
+  if(gSuspended || WiFi.status()!=WL_CONNECTED || !otaPartitionsReady())return false;
+  if(time(nullptr)<1700000000) {Serial.println("[OTA] clock not synchronized, skipping TLS");return false;}
+  String json;
+  if(!fetchManifestJson(json))return false;
+  // fetchManifestJson's local TLS/HTTP objects have been destructed here.
+  Serial.printf("[OTA-DIAG] post-manifest heap=%u maxAlloc=%u\n",
+    ESP.getFreeHeap(),ESP.getMaxAllocHeap());
   Manifest m;
   if(!parseManifest(json,m)) {Serial.println("[OTA] invalid manifest schema/board");return false;}
   if(!m.enabled) {Serial.println("[OTA] channel ready; no update published");return true;}
