@@ -1,4 +1,4 @@
-// PEPEW Clock 1.5.8 signed OTA release candidate — ESP32-S3 N16R8 + 2.8" ILI9341 320x240
+// PEPEW Clock 1.5.9 original Stratum diagnostics candidate — ESP32-S3 N16R8 + 2.8" ILI9341 320x240
 // Based on the PEPEW Miner v1.2 working Stratum/HooHash experimental source.
 // GPL-3.0-or-later. This is a TEST BUILD; do not mass distribute before validation.
 #include <Arduino.h>
@@ -31,7 +31,7 @@
 #include <esp_heap_caps.h>
 #include <ctype.h>
 
-#define FW_VERSION "1.5.8"
+#define FW_VERSION "1.5.9"
 // The WORKING wiring verified with v1.4.x. DO NOT use the old v1.2 ZIP pin order.
 #define TFT_CS   10
 #define TFT_RST  11
@@ -81,6 +81,9 @@ static const uint8_t MAX_CONSECUTIVE_ACK_TIMEOUTS = 3;
 static const uint32_t SHARE_ACK_TIMEOUT_MS=9000U;
 static const uint32_t SHARE_MIN_GAP_FLOOR_MS=2500U;
 static const uint32_t SHARE_MIN_GAP_CEIL_MS=5000U;
+// Optional USB-only experiment; SAFE preserves the original 1.5.8 pacing.
+uint32_t pacingFloorMs=SHARE_MIN_GAP_FLOOR_MS, pacingCeilMs=SHARE_MIN_GAP_CEIL_MS;
+bool pacingFast=false;
 uint32_t submitMinGapMs=SHARE_MIN_GAP_FLOOR_MS;
 uint32_t shareTxFailures=0, shareAckCount=0, totalAckLagMs=0;
 uint8_t replySuccessStreak=0;
@@ -89,6 +92,9 @@ uint8_t pendingCount = 0;
 uint32_t lastSubmitAt=0, lastReplyAt=0, lastJobAt=0;
 uint32_t shareReplyTimeouts=0, consecutiveReplyTimeouts=0, staleCandidates=0;
 uint32_t submittedShares=0;
+// Counters never imply pool credit: only a matching positive ACK does.
+uint32_t discardedInflight=0, unmatchedAcks=0, rxByteCount=0, rxFrameCount=0;
+uint32_t lastRxByteAt=0, lastRxFrameAt=0, notifyClean=0, notifyKeep=0;
 uint32_t lastRateDiag=0;
 uint32_t lastTftRecovery=0, lastUiTick=0, lastWifiTick=0;
 bool authorized=false, subscribed=false, active=false, online=false, configure=false, healthy=false;
@@ -261,11 +267,49 @@ void logSystemStatus(const char *why) {
     stratumWorker.length()?stratumWorker.c_str():"not_configured");
 }
 
+void logShareFlow() {
+  const MinerSnapshot snapshot=readMinerSnapshot();
+  const uint32_t queueDepth=shareQueue?(uint32_t)uxQueueMessagesWaiting(shareQueue):0U;
+  const int64_t unknownFound=(int64_t)snapshot.found-(int64_t)submittedShares
+      -(int64_t)staleCandidates-(int64_t)snapshot.queueDropped-(int64_t)queueDepth;
+  const int64_t unknownSent=(int64_t)submittedShares-(int64_t)accepted
+      -(int64_t)rejected-(int64_t)shareReplyTimeouts
+      -(int64_t)discardedInflight-(int64_t)pendingCount;
+  const uint32_t now=millis();
+  SerialTrace::event("FLOW_FOUND\tfound=%lu sent=%lu stale=%lu queue=%lu queueDropped=%lu unknown=%lld",
+      (unsigned long)snapshot.found,(unsigned long)submittedShares,
+      (unsigned long)staleCandidates,(unsigned long)queueDepth,
+      (unsigned long)snapshot.queueDropped,(long long)unknownFound);
+  SerialTrace::event("FLOW_NET\tsent=%lu accepted=%lu rejected=%lu ackTimeout=%lu abandoned=%lu inflight=%u unmatchedAck=%lu unknown=%lld",
+      (unsigned long)submittedShares,(unsigned long)accepted,(unsigned long)rejected,
+      (unsigned long)shareReplyTimeouts,(unsigned long)discardedInflight,
+      (unsigned)pendingCount,(unsigned long)unmatchedAcks,(long long)unknownSent);
+  SerialTrace::event("FLOW_RX\tbytes=%lu frames=%lu byteAgeMs=%lu frameAgeMs=%lu wifi=%u socket=%u gapMs=%lu pace=%s clean=%lu keep=%lu",
+      (unsigned long)rxByteCount,(unsigned long)rxFrameCount,
+      (unsigned long)(lastRxByteAt?now-lastRxByteAt:0U),
+      (unsigned long)(lastRxFrameAt?now-lastRxFrameAt:0U),
+      (unsigned)(WiFi.status()==WL_CONNECTED),(unsigned)pool.connected(),
+      (unsigned long)submitMinGapMs,pacingFast?"FAST":"SAFE",
+      (unsigned long)notifyClean,(unsigned long)notifyKeep);
+}
+
 void serialCommand(const char *cmd) {
   if(!strcmp(cmd,"HELP")) {
-    SerialTrace::event("COMMAND\thelp=HELP|STATUS|DEVICE TFT|DEVICE HEADLESS|DEVICE STATUS|LOG NORMAL|LOG VERBOSE");
+    SerialTrace::event("COMMAND\thelp=HELP|STATUS|FLOW|PACE SAFE|PACE FAST|DEVICE TFT|DEVICE HEADLESS|DEVICE STATUS|LOG NORMAL|LOG VERBOSE");
   } else if(!strcmp(cmd,"STATUS") || !strcmp(cmd,"DEVICE STATUS")) {
     logSystemStatus("usb_command");
+  } else if(!strcmp(cmd,"FLOW")) {
+    logShareFlow();
+  } else if(!strcmp(cmd,"PACE FAST")) {
+    pacingFloorMs=1200U;pacingCeilMs=3000U;submitMinGapMs=pacingFloorMs;
+    pacingFast=true;replySuccessStreak=0;
+    SerialTrace::event("PACE\tmode=FAST gapMs=%lu capMs=%lu usbOnly=1",
+        (unsigned long)submitMinGapMs,(unsigned long)pacingCeilMs);
+  } else if(!strcmp(cmd,"PACE SAFE")) {
+    pacingFloorMs=SHARE_MIN_GAP_FLOOR_MS;pacingCeilMs=SHARE_MIN_GAP_CEIL_MS;
+    submitMinGapMs=pacingFloorMs;pacingFast=false;replySuccessStreak=0;
+    SerialTrace::event("PACE\tmode=SAFE gapMs=%lu capMs=%lu usbOnly=1",
+        (unsigned long)submitMinGapMs,(unsigned long)pacingCeilMs);
   } else if(!strcmp(cmd,"LOG VERBOSE")) {
     SerialTrace::setVerbose(true);
     SerialTrace::event("COMMAND\tloglevel=VERBOSE; full work headers, 1s samples and comparisons");
@@ -481,7 +525,7 @@ void startSetup() {
   Serial.printf("Setup AP PEPEW-Setup password=%s, URL http://192.168.4.1\n",setupKey.c_str());
   if(!webStarted) {
     web.on("/",HTTP_GET,[](){
-      String h=R"HTML(<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PEPEW Clock Setup</title><style>*{box-sizing:border-box}body{margin:0;background:#0c1420;color:#edf4ff;font:16px system-ui,sans-serif;padding:22px}main{max-width:480px;margin:auto;background:#172438;border:1px solid #34465e;border-radius:22px;padding:26px;box-shadow:0 14px 38px #0005}.logo{text-align:center;font-size:38px;font-weight:900;letter-spacing:3px;color:#b9fa57}.sub{text-align:center;color:#afc1d5;margin:4px 0 24px}label{display:block;margin:15px 0 6px;font-weight:600}input,select{width:100%;padding:13px;border-radius:10px;border:1px solid #536a81;background:#0e192a;color:white;font:inherit}small{display:block;color:#b6c8d9;margin-top:6px}button{width:100%;margin-top:25px;border:0;border-radius:12px;padding:15px;background:#b9fa57;color:#17230b;font-size:17px;font-weight:800}</style></head><body><main><div class="logo">PEPEW</div><p class="sub">CLOCK v1.5.8 · Wi-Fi 2.4 GHz</p><form method="POST" action="/save"><label>Wi-Fi SSID</label><input name="s" maxlength="32" required value=")HTML";
+      String h=R"HTML(<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PEPEW Clock Setup</title><style>*{box-sizing:border-box}body{margin:0;background:#0c1420;color:#edf4ff;font:16px system-ui,sans-serif;padding:22px}main{max-width:480px;margin:auto;background:#172438;border:1px solid #34465e;border-radius:22px;padding:26px;box-shadow:0 14px 38px #0005}.logo{text-align:center;font-size:38px;font-weight:900;letter-spacing:3px;color:#b9fa57}.sub{text-align:center;color:#afc1d5;margin:4px 0 24px}label{display:block;margin:15px 0 6px;font-weight:600}input,select{width:100%;padding:13px;border-radius:10px;border:1px solid #536a81;background:#0e192a;color:white;font:inherit}small{display:block;color:#b6c8d9;margin-top:6px}button{width:100%;margin-top:25px;border:0;border-radius:12px;padding:15px;background:#b9fa57;color:#17230b;font-size:17px;font-weight:800}</style></head><body><main><div class="logo">PEPEW</div><p class="sub">CLOCK v1.5.9 · Wi-Fi 2.4 GHz</p><form method="POST" action="/save"><label>Wi-Fi SSID</label><input name="s" maxlength="32" required value=")HTML";
       h+=htmlEscape(ssid);
       h+=R"HTML("><label>Wi-Fi password</label><input name="p" type="password" maxlength="63" autocomplete="new-password"><small>Leave blank to keep the existing password</small><label>PEPEW wallet</label><input name="w" maxlength="80" required value=")HTML";
       h+=htmlEscape(wallet);
@@ -590,6 +634,12 @@ bool newJob(cJSON *p) {
 void drop(const char *reason) {
   SerialTrace::event("DISCONNECT\treason=%s\tA=%lu\tR=%lu\tsent=%lu",
     reason,(unsigned long)accepted,(unsigned long)rejected,(unsigned long)submittedShares);
+  discardedInflight+=(uint32_t)pendingCount;
+  SerialTrace::event("LINK_DROP\tinflightAbandoned=%u totalAbandoned=%lu buffered=%u byteAgeMs=%lu frameAgeMs=%lu",
+    (unsigned)pendingCount,(unsigned long)discardedInflight,
+    (unsigned)(shareQueue?uxQueueMessagesWaiting(shareQueue):0U),
+    (unsigned long)(lastRxByteAt?millis()-lastRxByteAt:0U),
+    (unsigned long)(lastRxFrameAt?millis()-lastRxFrameAt:0U));
   pool.stop();online=authorized=subscribed=active=false;pauseMining();
   for(auto &slot:outstanding) slot.id=0;pendingCount=0;consecutiveReplyTimeouts=0;
   // Preserve adaptive pacing through reconnects. Previous versions reset it
@@ -657,7 +707,14 @@ void message(cJSON *root) {
         SerialTrace::event("DIFFICULTY\twire=%.12g",nextDiff);
       }
     } else if(!strcmp(method,"mining.notify")) {
+      // Observe clean_jobs; no change to job validity in the diagnostic build.
+      const cJSON *clean=cJSON_GetArrayItem(params,8);
+      if(cJSON_IsTrue(clean))notifyClean++;else notifyKeep++;
       active=newJob(params);if(!active)pauseMining();
+      SerialTrace::event("NOTIFY\tclean=%u totalClean=%lu totalKeep=%lu queue=%u",
+        (unsigned)cJSON_IsTrue(clean),(unsigned long)notifyClean,
+        (unsigned long)notifyKeep,
+        (unsigned)(shareQueue?uxQueueMessagesWaiting(shareQueue):0U));
       note(active?"Job received":"Unsupported job");
     } else if(!strcmp(method,"mining.set_extranonce")) drop("New subscription");
     return;
@@ -695,11 +752,12 @@ void message(cJSON *root) {
     clearOutstanding(index);consecutiveReplyTimeouts=0;
     if(++replySuccessStreak>=12) {
       replySuccessStreak=0;
-      if(submitMinGapMs>SHARE_MIN_GAP_FLOOR_MS)
-        submitMinGapMs=std::max(SHARE_MIN_GAP_FLOOR_MS,submitMinGapMs-250U);
+      if(submitMinGapMs>pacingFloorMs)
+        submitMinGapMs=std::max(pacingFloorMs,submitMinGapMs-250U);
     }
   } else if(id>=3 && id<=2000000000.0 && id==floor(id)) {
     // An ACK that arrives after its 9s timeout used to disappear silently.
+    unmatchedAcks++;
     SerialTrace::event("UNMATCHED_ACK\tid=%lu\tok=%u",
       (unsigned long)id,(unsigned)(ok&&cJSON_IsTrue(res)));
   }
@@ -714,7 +772,7 @@ void runPool() {
     if(!pool.connect(poolHost.c_str(),poolPort,2500)) {drop("Pool unreachable");return;}
     online=true;lastRx=millis();sessionConnectedAt=lastRx;note("Subscribing");
     SerialTrace::event("CONNECT\tworker=%s\thost=%s\tport=%u",stratumWorker.c_str(),poolHost.c_str(),(unsigned)poolPort);
-    if(!request(1,"mining.subscribe",{"PEPEW-Clock/1.5.8"}))drop("Stratum subscribe TX failed");return;
+    if(!request(1,"mining.subscribe",{"PEPEW-Clock/1.5.9"}))drop("Stratum subscribe TX failed");return;
   }
   // A connected TCP socket may remain half-open with no Stratum handshake/job.
   // Avoid the 180-second "Subscribing" stall observed in v1.5.1 logs.
@@ -729,10 +787,12 @@ void runPool() {
   int readCount=0;
   while(pool.available()&&readCount++<1024) {
     int ch=pool.read();if(ch<0)break;
+    ++rxByteCount;lastRxByteAt=millis();
     if(ch=='\n') {
       cJSON *doc=cJSON_Parse(line.c_str());line="";
       if(!doc){drop("Invalid JSON");return;}
-      lastRx=millis();message(doc);cJSON_Delete(doc);
+      lastRx=millis();lastRxFrameAt=lastRx;++rxFrameCount;
+      message(doc);cJSON_Delete(doc);
       if(!online)return;
     } else if(ch!='\r') {
       if(line.length()>=16384||!line.concat((char)ch)) {drop("Job too large");return;}
@@ -747,7 +807,7 @@ void runPool() {
         (unsigned long)(millis()-lastRx),(unsigned)pendingCount,
         (unsigned)pool.connected(),WiFi.RSSI());
       shareReplyTimeouts++;consecutiveReplyTimeouts++;replySuccessStreak=0;
-      submitMinGapMs=std::min(SHARE_MIN_GAP_CEIL_MS,submitMinGapMs+750U);
+      submitMinGapMs=std::min(pacingCeilMs,submitMinGapMs+750U);
       clearOutstanding(i);
     }
   }
@@ -1099,6 +1159,7 @@ void loop() {
     // Expensive multi-window summaries run once per minute in NORMAL mode.
     if(SerialTrace::verboseEnabled() || now-lastRateDiag>=60000UL) {
       lastRateDiag=now;
+      logShareFlow();
       logWindowComparison(60000UL);
       logWindowComparison(300000UL);
       logWindowComparison(600000UL);
