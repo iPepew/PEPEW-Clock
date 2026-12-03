@@ -1,4 +1,4 @@
-// PEPEW Clock 1.5.5 signed OTA release candidate — ESP32-S3 N16R8 + 2.8" ILI9341 320x240
+// PEPEW Clock 1.5.6 signed OTA release candidate — ESP32-S3 N16R8 + 2.8" ILI9341 320x240
 // Based on the PEPEW Miner v1.2 working Stratum/HooHash experimental source.
 // GPL-3.0-or-later. This is a TEST BUILD; do not mass distribute before validation.
 #include <Arduino.h>
@@ -25,9 +25,13 @@
 #include "check.h"
 #include "pepew_icons.h"
 #include "clock_ota.h"
-#include "sd_diag.h"
+#include "serial_trace.h"
+#include "miner_snapshot.h"
+#include <esp_ota_ops.h>
+#include <esp_heap_caps.h>
+#include <ctype.h>
 
-#define FW_VERSION "1.5.5"
+#define FW_VERSION "1.5.6"
 // The WORKING wiring verified with v1.4.x. DO NOT use the old v1.2 ZIP pin order.
 #define TFT_CS   10
 #define TFT_RST  11
@@ -45,6 +49,22 @@ static const uint16_t BROWN=0xAA20, METAL=0xC618, DARK_METAL=0x630C;
 Adafruit_ILI9341 tft(TFT_CS,TFT_DC,TFT_RST);
 WebServer web(80);
 Preferences prefs;
+// Both display and headless clocks run one binary. On initial upgrade, unknown
+// defaults to the old TFT behaviour; a one-time USB command stores the profile.
+enum DeviceType : uint8_t {DEVICE_UNKNOWN=0,DEVICE_TFT=1,DEVICE_HEADLESS=2};
+DeviceType deviceType=DEVICE_UNKNOWN;
+bool displayEnabled() {return deviceType!=DEVICE_HEADLESS;}
+const char *deviceTypeName() {
+  switch(deviceType) {
+    case DEVICE_TFT:return "TFT_ILI9341";
+    case DEVICE_HEADLESS:return "HEADLESS";
+    default:return "UNSPECIFIED_TFT_COMPAT";
+  }
+}
+// Signalled from the OTA worker on Core 0; the Arduino loop owns TCP shutdown.
+static volatile bool otaTransferRequested=false;
+static volatile bool otaTransferReady=false;
+static volatile bool priceFetching=false;
 WiFiClient pool;
 String ssid, password, wallet, worker, poolHost, poolPassword, line, extra1, extra2, job, jobTime, status, setupKey;
 uint16_t poolPort=39333;
@@ -83,7 +103,7 @@ static QueueHandle_t shareQueue=nullptr;
 static TaskHandle_t miningTaskHandle=nullptr;
 static uint64_t workerHashes=0;
 static uint32_t workerLastHashAt=0, workerFound=0, workerQueueDropped=0;
-struct MinerSnapshot { uint64_t hashes; uint32_t lastHashAt, found, queueDropped; };
+// MinerSnapshot is declared in miner_snapshot.h before Arduino-generated prototypes.
 MinerSnapshot readMinerSnapshot() {
   MinerSnapshot out={};
   portENTER_CRITICAL(&miningMux);
@@ -101,6 +121,25 @@ void pauseMining() {
   portENTER_CRITICAL(&miningMux);
   sharedWork.enabled=false;sharedWork.generation++;
   portEXIT_CRITICAL(&miningMux);
+}
+// Called by clock_ota.cpp on Core 0; only the main loop touches Stratum.
+bool otaTransferHook(bool start) {
+  if(!start) {
+    otaTransferRequested=false;
+    return true;
+  }
+  otaTransferRequested=true;
+  const uint32_t began=millis();
+  while(millis()-began<18000UL) {
+    if(otaTransferReady && !priceFetching) {
+      vTaskDelay(pdMS_TO_TICKS(250));
+      if(!priceFetching) return true;
+    }
+    vTaskDelay(pdMS_TO_TICKS(50));
+  }
+  Serial.printf("[OTA] preparation timeout ready=%d priceBusy=%d\n",
+    (int)otaTransferReady,(int)priceFetching);
+  return false;
 }
 void publishMiningWork(const uint8_t header[76],const uint8_t nextTarget[32]) {
   portENTER_CRITICAL(&miningMux);
@@ -131,9 +170,7 @@ void miningTask(void*) {
       uint32_t start=millis();
       pow_prepare(headerLocal); // NEVER called by the networking task after startup.
       seenGeneration=snapshot.generation;nextNonce=esp_random();
-      Serial.printf("[HASH] work generation=%lu matrix=%lums core=%d\n",
-         (unsigned long)seenGeneration,(unsigned long)(millis()-start),xPortGetCoreID());
-      SdTrace::event("WORK_START\tgen=%lu\tmatrix_ms=%lu\tcore=%d",
+      SerialTrace::event("WORK_START\tgen=%lu\tmatrix_ms=%lu\tcore=%d",
         (unsigned long)seenGeneration,(unsigned long)(millis()-start),xPortGetCoreID());
     }
     const uint32_t nonceToHash=nextNonce++;
@@ -169,6 +206,12 @@ uint32_t lastMinerStatus=0;
 uint32_t hashAuditBeganAt=0, lastHashAuditAt=0;
 double nextDiff=0, jobDiff=0, realRate=0, benchmarkRate=0;
 double acceptedWireDiffSum=0, rejectedWireDiffSum=0;
+// Local hashes are physical computations; pool H/s is an independent
+// share-difficulty estimate and may diverge due to luck and reporting windows.
+bool showPoolEstimate=false;
+double poolRateMhs=0;
+uint32_t poolRateWindowMs=0;
+
 // Per-sample counters. The pool estimate is based on accepted share difficulty,
 // NOT on completed nonce hashes. Compare at matching elapsed-time windows.
 struct AuditBucket {uint32_t elapsedMs;uint32_t hashes;double acceptedWire;};
@@ -197,11 +240,88 @@ String htmlEscape(String s) {
   return s;
 }
 void note(const char *s) {
-  if(status != s) {status=s; Serial.println(status);}
+  if(status != s) {
+    status=s;
+    SerialTrace::event("STATE\tmessage=%s",s);
+  }
+}
+
+// USB Serial at 115200 baud. No secrets, no dynamic string allocation.
+// Two physical boards may share one signed binary, but their display cannot
+// reliably be auto-detected over the TFT's write-only SPI connection.
+void logSystemStatus(const char *why) {
+  const esp_partition_t *running=esp_ota_get_running_partition();
+  const uint64_t chip=ESP.getEfuseMac();
+  const uint32_t intFree=heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT);
+  SerialTrace::event("STATUS\twhy=%s fw=%s board=%012llX device=%s otaSlot=%s heap=%u intHeap=%u maxAlloc=%u psramFree=%u wifi=%d rssi=%d pool=%d worker=%s",
+    why,FW_VERSION,(unsigned long long)chip,deviceTypeName(),
+    running?running->label:"unknown",ESP.getFreeHeap(),intFree,
+    ESP.getMaxAllocHeap(),ESP.getFreePsram(),(int)WiFi.status(),
+    (WiFi.status()==WL_CONNECTED)?WiFi.RSSI():0,(int)online,
+    worker.length()?worker.c_str():"not_configured");
+}
+
+void serialCommand(const char *cmd) {
+  if(!strcmp(cmd,"HELP")) {
+    SerialTrace::event("COMMAND\thelp=HELP|STATUS|DEVICE TFT|DEVICE HEADLESS|DEVICE STATUS|LOG NORMAL|LOG VERBOSE");
+  } else if(!strcmp(cmd,"STATUS") || !strcmp(cmd,"DEVICE STATUS")) {
+    logSystemStatus("usb_command");
+  } else if(!strcmp(cmd,"LOG VERBOSE")) {
+    SerialTrace::setVerbose(true);
+    SerialTrace::event("COMMAND\tloglevel=VERBOSE; full work headers, 1s samples and comparisons");
+  } else if(!strcmp(cmd,"LOG NORMAL")) {
+    SerialTrace::setVerbose(false);
+    SerialTrace::event("COMMAND\tloglevel=NORMAL; 10s samples and 60s comparisons");
+  } else if(!strcmp(cmd,"DEVICE TFT") || !strcmp(cmd,"DEVICE HEADLESS")) {
+    const DeviceType next=(!strcmp(cmd,"DEVICE TFT"))?DEVICE_TFT:DEVICE_HEADLESS;
+    if(next==deviceType) {
+      SerialTrace::event("DEVICE\tprofile=%s unchanged",deviceTypeName());
+    } else if(prefs.putUChar("devtype",(uint8_t)next)!=1) {
+      SerialTrace::event("ERROR\tdevice_profile_save_failed");
+    } else {
+      SerialTrace::event("DEVICE\tprofile_saved=%s rebooting_to_apply=1",
+        next==DEVICE_TFT?"TFT_ILI9341":"HEADLESS");
+      Serial.flush();delay(100);ESP.restart();
+    }
+  } else {
+    SerialTrace::event("COMMAND\tunknown=%s; send HELP",cmd);
+  }
+}
+void pollSerialConsole() {
+  static char cmd[48]={};
+  static uint8_t used=0;
+  // Bound console parsing so a burst never delays Stratum processing.
+  for(uint8_t n=0;n<24 && Serial.available()>0;n++) {
+    int ch=Serial.read();
+    if(ch=='\n' || ch=='\r') {
+      if(used) {
+        cmd[used]='\0';
+        for(uint8_t i=0;i<used;i++)cmd[i]=(char)toupper((unsigned char)cmd[i]);
+        serialCommand(cmd);used=0;
+      }
+    } else if(ch>=32 && ch<127) {
+      if(used<sizeof(cmd)-1)cmd[used++]=(char)ch;
+      else used=0;
+    }
+  }
+}
+void logWifiTransition() {
+  static int lastState=-100;
+  const int now=(int)WiFi.status();
+  if(now==lastState)return;
+  lastState=now;
+  if(now==WL_CONNECTED) {
+    SerialTrace::event("WIFI\tconnected=1 ip=%s rssi=%d dBm gateway=%s mac=%s",
+      WiFi.localIP().toString().c_str(),WiFi.RSSI(),
+      WiFi.gatewayIP().toString().c_str(),WiFi.macAddress().c_str());
+  } else {
+    SerialTrace::event("WIFI\tconnected=0 status=%d reconnect=automatic",now);
+  }
 }
 
 // -------------------------- TFT: fixed layout, NO full-screen repaint per second.
 void showSetupScreen() {
+  if(!displayEnabled())return;
   tft.fillScreen(BLACK);
   tft.setTextWrap(false);
   tft.setTextSize(3); tft.setTextColor(YELLOW);tft.setCursor(7,6);tft.print("PEPEW");
@@ -263,20 +383,25 @@ void drawClock(bool force=false) {
   tft.fillCircle(157,105,4,PURPLE_EDGE);
 }
 void drawPick(int frame,bool moving) {
+  if(!displayEnabled())return;
   if(!moving)frame=1; // Stable natural pose when mining is paused.
   if(frame<0 || frame>2)frame=1;
   // Three refined metal/wood pickaxe frames; the rest of the status bar stays intact.
   tft.drawRGBBitmap(3,153,PEPEW_PICKS[frame],PEPEW_PICK_W,PEPEW_PICK_H);
 }
 void drawRate(bool force=false) {
-  int value=(int)lround(realRate*100);
+  // A short BOOT-button press toggles the two explicitly different units.
+  const double displayed=showPoolEstimate?poolRateMhs:realRate;
+  const int value=(int)lround(displayed*100);
   if(!force && value==prevRateHundredths) return;
   prevRateHundredths=value;
   tft.fillRect(45,156,113,29,BLACK);
-  tft.setTextSize(2); tft.setTextColor(CYAN); tft.setCursor(45,160);
-  if(realRate>=1000) tft.print(realRate,0);
-  else tft.print(realRate,2);
-  tft.setTextSize(1);tft.print(" H/s");
+  tft.setTextSize(2);tft.setTextColor(CYAN);tft.setCursor(45,160);
+  tft.print(showPoolEstimate?"P ":"L ");
+  if(showPoolEstimate && poolRateWindowMs<60000UL) tft.print("--");
+  else if(displayed>=1000) tft.print(displayed,0);
+  else tft.print(displayed,2);
+  tft.setTextSize(1);tft.print(showPoolEstimate?" MH/s":" H/s");
 }
 void drawShares(bool force=false) {
   if(force || lastDisplayA!=accepted) {
@@ -318,6 +443,7 @@ void drawPrice(bool force=false) {
   tft.print(out);
 }
 void drawHeader() {
+  if(!displayEnabled())return;
   tft.fillScreen(BLACK);tft.setTextWrap(false);
   tft.setTextSize(3);tft.setTextColor(YELLOW);tft.setCursor(7,4);tft.print("PEPEW");
   // Thin kinked top border like chosen concept.
@@ -333,7 +459,7 @@ void drawHeader() {
   lastDisplayA=lastDisplayR=UINT32_MAX;prevRateHundredths=-1;currentPickFrame=255;
 }
 void paintDisplay(bool all=false) {
-  if(configure) return;
+  if(configure || !displayEnabled()) return;
   if(all) drawHeader();
   int level=wifiLevel();
   if(all || prevWifiLevel!=level) {
@@ -355,7 +481,7 @@ void startSetup() {
   Serial.printf("Setup AP PEPEW-Setup password=%s, URL http://192.168.4.1\n",setupKey.c_str());
   if(!webStarted) {
     web.on("/",HTTP_GET,[](){
-      String h=R"HTML(<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PEPEW Clock Setup</title><style>*{box-sizing:border-box}body{margin:0;background:#0c1420;color:#edf4ff;font:16px system-ui,sans-serif;padding:22px}main{max-width:480px;margin:auto;background:#172438;border:1px solid #34465e;border-radius:22px;padding:26px;box-shadow:0 14px 38px #0005}.logo{text-align:center;font-size:38px;font-weight:900;letter-spacing:3px;color:#b9fa57}.sub{text-align:center;color:#afc1d5;margin:4px 0 24px}label{display:block;margin:15px 0 6px;font-weight:600}input,select{width:100%;padding:13px;border-radius:10px;border:1px solid #536a81;background:#0e192a;color:white;font:inherit}small{display:block;color:#b6c8d9;margin-top:6px}button{width:100%;margin-top:25px;border:0;border-radius:12px;padding:15px;background:#b9fa57;color:#17230b;font-size:17px;font-weight:800}</style></head><body><main><div class="logo">PEPEW</div><p class="sub">CLOCK v1.5.5 · Wi-Fi 2.4 GHz</p><form method="POST" action="/save"><label>Wi-Fi SSID</label><input name="s" maxlength="32" required value=")HTML";
+      String h=R"HTML(<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PEPEW Clock Setup</title><style>*{box-sizing:border-box}body{margin:0;background:#0c1420;color:#edf4ff;font:16px system-ui,sans-serif;padding:22px}main{max-width:480px;margin:auto;background:#172438;border:1px solid #34465e;border-radius:22px;padding:26px;box-shadow:0 14px 38px #0005}.logo{text-align:center;font-size:38px;font-weight:900;letter-spacing:3px;color:#b9fa57}.sub{text-align:center;color:#afc1d5;margin:4px 0 24px}label{display:block;margin:15px 0 6px;font-weight:600}input,select{width:100%;padding:13px;border-radius:10px;border:1px solid #536a81;background:#0e192a;color:white;font:inherit}small{display:block;color:#b6c8d9;margin-top:6px}button{width:100%;margin-top:25px;border:0;border-radius:12px;padding:15px;background:#b9fa57;color:#17230b;font-size:17px;font-weight:800}</style></head><body><main><div class="logo">PEPEW</div><p class="sub">CLOCK v1.5.6 · Wi-Fi 2.4 GHz</p><form method="POST" action="/save"><label>Wi-Fi SSID</label><input name="s" maxlength="32" required value=")HTML";
       h+=htmlEscape(ssid);
       h+=R"HTML("><label>Wi-Fi password</label><input name="p" type="password" maxlength="63" autocomplete="new-password"><small>Leave blank to keep the existing password</small><label>PEPEW wallet</label><input name="w" maxlength="80" required value=")HTML";
       h+=htmlEscape(wallet);
@@ -443,24 +569,26 @@ bool newJob(cJSON *p) {
   for(int i=0;i<36;i+=4) std::reverse(h+i,h+i+4);
   std::reverse(h+68,h+72);std::reverse(h+72,h+76);
   setTarget(nextDiff);jobDiff=nextDiff;
-  Serial.printf("[JOB] new work, pool wire-diff=%.8g, worker=%s\n",
-      nextDiff,worker.c_str());
   job=id;jobTime=tm;
   lastJobAt=millis();
   publishMiningWork(h,target);
   const uint32_t generation=activeGeneration();
-  SdTrace::event("JOB\tgen=%lu\tjob=%s\twireDiff=%.9g\tntime=%s",
+  SerialTrace::event("JOB\tgen=%lu\tjob=%s\twireDiff=%.9g\tntime=%s",
      (unsigned long)generation,job.c_str(),jobDiff,jobTime.c_str());
-  char headerHex[153]={},targetHex[65]={};
-  const char alphabet[]="0123456789abcdef";
-  for(int i=0;i<76;i++) {headerHex[2*i]=alphabet[h[i]>>4];headerHex[2*i+1]=alphabet[h[i]&15];}
-  for(int i=0;i<32;i++) {targetHex[2*i]=alphabet[target[i]>>4];targetHex[2*i+1]=alphabet[target[i]&15];}
-  SdTrace::event("WORK_HEADER\tgen=%lu\thex=%s",(unsigned long)generation,headerHex);
-  SdTrace::event("WORK_TARGET\tgen=%lu\thex=%s",(unsigned long)generation,targetHex);
+  // Detailed headers (150+ hex chars) are useful only during PoW debugging;
+  // formatting them on every job wastes time and serial bandwidth.
+  if(SerialTrace::verboseEnabled()) {
+    char headerHex[153]={},targetHex[65]={};
+    const char alphabet[]="0123456789abcdef";
+    for(int i=0;i<76;i++) {headerHex[2*i]=alphabet[h[i]>>4];headerHex[2*i+1]=alphabet[h[i]&15];}
+    for(int i=0;i<32;i++) {targetHex[2*i]=alphabet[target[i]>>4];targetHex[2*i+1]=alphabet[target[i]&15];}
+    SerialTrace::event("WORK_HEADER\tgen=%lu\thex=%s",(unsigned long)generation,headerHex);
+    SerialTrace::event("WORK_TARGET\tgen=%lu\thex=%s",(unsigned long)generation,targetHex);
+  }
   return true;
 }
 void drop(const char *reason) {
-  SdTrace::event("DISCONNECT\treason=%s\tA=%lu\tR=%lu\tsent=%lu",
+  SerialTrace::event("DISCONNECT\treason=%s\tA=%lu\tR=%lu\tsent=%lu",
     reason,(unsigned long)accepted,(unsigned long)rejected,(unsigned long)submittedShares);
   pool.stop();online=authorized=subscribed=active=false;pauseMining();
   for(auto &slot:outstanding) slot.id=0;pendingCount=0;consecutiveReplyTimeouts=0;
@@ -495,9 +623,6 @@ bool request(uint32_t id,const char *method,std::initializer_list<String> args) 
        method,(unsigned long)id,(unsigned)written,(unsigned)packet.length());
     return false;
   }
-  if(!strcmp(method,"mining.submit"))
-    Serial.printf("[TX] submit id=%lu bytes=%u pending=%u gap=%lums\n",
-       (unsigned long)id,(unsigned)written,(unsigned)pendingCount,(unsigned long)submitMinGapMs);
   return true;
 }
 // Match asynchronous share responses to the correct mining.submit ID.
@@ -529,8 +654,7 @@ void message(cJSON *root) {
       nextDiff=cJSON_GetNumberValue(cJSON_GetArrayItem(params,0));
       if(!isfinite(nextDiff)||nextDiff<=0) drop("Bad difficulty");
       else {
-        Serial.printf("[POOL] set_difficulty wire=%.9g\n", nextDiff);
-        SdTrace::event("DIFFICULTY\twire=%.12g",nextDiff);
+        SerialTrace::event("DIFFICULTY\twire=%.12g",nextDiff);
       }
     } else if(!strcmp(method,"mining.notify")) {
       active=newJob(params);if(!active)pauseMining();
@@ -561,14 +685,12 @@ void message(cJSON *root) {
       Serial.printf("[SHARE] rejected id=%lu reason=%s wireDiff=%.9g\n",
         (unsigned long)id,cJSON_IsArray(err)?item(err,1).c_str():"unknown",outstanding[index].wireDiff);
     }
-    SdTrace::event("ACK\tid=%lu\tok=%u\twireDiff=%.12g\tA=%lu\tR=%lu",
+    SerialTrace::event("ACK\tid=%lu\tok=%u\twireDiff=%.12g\tA=%lu\tR=%lu",
       (unsigned long)id,(unsigned)(ok&&cJSON_IsTrue(res)),
       outstanding[index].wireDiff,(unsigned long)accepted,(unsigned long)rejected);
     uint32_t elapsed=millis()-outstanding[index].sentAt;
     totalAckLagMs+=elapsed;shareAckCount++;
-    Serial.printf("[RX] submit id=%lu ok=%d latency=%lums pending=%u\n",
-      (unsigned long)id,(int)(ok&&cJSON_IsTrue(res)),(unsigned long)elapsed,(unsigned)pendingCount);
-    SdTrace::event("ACK_LATENCY\tid=%lu\tms=%lu",
+    SerialTrace::event("ACK_LATENCY\tid=%lu\tms=%lu",
       (unsigned long)id,(unsigned long)elapsed);
     clearOutstanding(index);consecutiveReplyTimeouts=0;
     if(++replySuccessStreak>=12) {
@@ -578,9 +700,7 @@ void message(cJSON *root) {
     }
   } else if(id>=3 && id<=2000000000.0 && id==floor(id)) {
     // An ACK that arrives after its 9s timeout used to disappear silently.
-    Serial.printf("[RX] unmatched submit response id=%lu result=%s\n",
-      (unsigned long)id,(ok&&cJSON_IsTrue(res))?"accepted":(!ok?"error":"rejected"));
-    SdTrace::event("UNMATCHED_ACK\tid=%lu\tok=%u",
+    SerialTrace::event("UNMATCHED_ACK\tid=%lu\tok=%u",
       (unsigned long)id,(unsigned)(ok&&cJSON_IsTrue(res)));
   }
 }
@@ -593,9 +713,8 @@ void runPool() {
     if((int32_t)(millis()-retryAt)<0) return;
     if(!pool.connect(poolHost.c_str(),poolPort,2500)) {drop("Pool unreachable");return;}
     online=true;lastRx=millis();sessionConnectedAt=lastRx;note("Subscribing");
-    SdTrace::event("CONNECT\tworker=%s\thost=%s\tport=%u",worker.c_str(),poolHost.c_str(),(unsigned)poolPort);
-    Serial.printf("[POOL] connected to %s:%u worker=%s\n",poolHost.c_str(),(unsigned)poolPort,worker.c_str());
-    if(!request(1,"mining.subscribe",{"PEPEW-Clock/1.5.5"}))drop("Stratum subscribe TX failed");return;
+    SerialTrace::event("CONNECT\tworker=%s\thost=%s\tport=%u",worker.c_str(),poolHost.c_str(),(unsigned)poolPort);
+    if(!request(1,"mining.subscribe",{"PEPEW-Clock/1.5.6"}))drop("Stratum subscribe TX failed");return;
   }
   // A connected TCP socket may remain half-open with no Stratum handshake/job.
   // Avoid the 180-second "Subscribing" stall observed in v1.5.1 logs.
@@ -623,9 +742,7 @@ void runPool() {
   // This avoids expiring an ACK that is already waiting in the socket buffer.
   for(int i=0;i<MAX_OUTSTANDING_SHARES;i++) {
     if(outstanding[i].id!=0 && millis()-outstanding[i].sentAt>SHARE_ACK_TIMEOUT_MS) {
-      Serial.printf("[SHARE] timeout id=%lu age=%lums\n",
-        (unsigned long)outstanding[i].id,(unsigned long)(millis()-outstanding[i].sentAt));
-      SdTrace::event("ACK_TIMEOUT\tid=%lu\tage_ms=%lu",
+      SerialTrace::event("ACK_TIMEOUT\tid=%lu\tage_ms=%lu",
         (unsigned long)outstanding[i].id,(unsigned long)(millis()-outstanding[i].sentAt));
       shareReplyTimeouts++;consecutiveReplyTimeouts++;replySuccessStreak=0;
       submitMinGapMs=std::min(SHARE_MIN_GAP_CEIL_MS,submitMinGapMs+500U);
@@ -655,7 +772,7 @@ void flushFoundShares() {
     if(!request(id,"mining.submit",{wallet+"."+worker,job,extra2,jobTime,hex})){
       drop("Stratum submit TX failed");return;
     }
-    SdTrace::event("SUBMIT\tid=%lu\tjob=%s\tgen=%lu\tnonce=%s\twireDiff=%.12g\tqueued=%u",
+    SerialTrace::event("SUBMIT\tid=%lu\tjob=%s\tgen=%lu\tnonce=%s\twireDiff=%.12g\tqueued=%u",
        (unsigned long)id,job.c_str(),(unsigned long)candidate.generation,
        hex,jobDiff,(unsigned)uxQueueMessagesWaiting(shareQueue));
     lastSubmitAt=now;submittedShares++;return;
@@ -690,9 +807,27 @@ void updateRate() {
   auditBuckets[auditPos]={dt,hashes,credited};
   auditPos=(auditPos+1)%600;
   if(auditFilled<600)++auditFilled;
-  SdTrace::event("SAMPLE\tdt_ms=%lu\thashes=%lu\tlocal_hps=%.4f\taccepted_wire_delta=%.12g\ttotal_hashes=%llu\tA=%lu\tR=%lu",
-    (unsigned long)dt,(unsigned long)hashes,oneSecondRate,credited,
-    (unsigned long long)completed,(unsigned long)accepted,(unsigned long)rejected);
+  // 5-minute difficulty-weighted moving estimate; do not make it equal
+  // to the measured hashrate with a cosmetic scaling factor.
+  uint64_t windowMs=0;
+  double windowAcceptedDiff=0;
+  for(uint16_t j=0;j<auditFilled && windowMs<300000ULL;j++) {
+    const AuditBucket &b=auditBuckets[(auditPos+600-1-j)%600];
+    windowMs+=b.elapsedMs;
+    windowAcceptedDiff+=b.acceptedWire;
+  }
+  poolRateWindowMs=(uint32_t)windowMs;
+  poolRateMhs=(windowMs>=60000ULL)?
+    windowAcceptedDiff*65536.0*1000.0/((double)windowMs*1000000.0):0.0;
+  // The mining worker still samples once per second; USB normally prints
+  // a 10-second snapshot. LOG VERBOSE enables individual 1-second buckets.
+  static uint32_t lastSampleTrace=0;
+  if(SerialTrace::verboseEnabled() || now-lastSampleTrace>=10000UL) {
+    lastSampleTrace=now;
+    SerialTrace::event("HASHRATE\twindow=1s local=%.3f H/s local30=%.3f H/s pool5=%.5f MH/s elapsedPoolMs=%lu totalHashes=%llu A=%lu R=%lu",
+      oneSecondRate,realRate,poolRateMhs,(unsigned long)poolRateWindowMs,
+      (unsigned long long)completed,(unsigned long)accepted,(unsigned long)rejected);
+  }
   // The 30-second rate is not masked; the pick stops if hashes stop.
 }
 
@@ -700,8 +835,7 @@ void updateRate() {
 // one wireDiff unit = 65536 credited hashes. Compare units before concluding
 // that this is a physical H/s measurement. A pool can use different windows.
 void logWindowComparison(uint32_t requestedMs) {
-  // Serial diagnostics are available even if no microSD card is installed.
-  // SdTrace::event() is safe when its queue could not be allocated.
+  // Compare local and difficulty-weighted pool rates using USB Serial.
   uint64_t elapsed=0, hashes=0;
   double acceptedWire=0;
   for(uint16_t j=0;j<auditFilled && elapsed<requestedMs;j++) {
@@ -712,10 +846,16 @@ void logWindowComparison(uint32_t requestedMs) {
   if(!elapsed)return;
   const double localHps=(double)hashes*1000.0/(double)elapsed;
   const double poolEstimateHps=acceptedWire*65536.0*1000.0/(double)elapsed;
-  SdTrace::event("COMPARE\trequested_ms=%lu\tactual_ms=%llu\thashes=%llu\taccepted_wire=%.12g\tlocal_hps=%.5f\tpool_est_hps=%.5f\tratio=%.5f",
+  // The Lab Pool accounting model credits ~65535x more work per accepted
+  // share than this miner's 0xFFFF target convention. Preserve both units:
+  // pool_est_hps matches the pool display; pool_target_hps is directly
+  // comparable with the local nonce-computation counter. Even the latter
+  // varies with luck, lost ACKs, stale jobs and rejected shares.
+  const double poolTargetHps=poolEstimateHps/65535.0;
+  SerialTrace::event("COMPARE\trequested_ms=%lu\tactual_ms=%llu\thashes=%llu\taccepted_wire=%.12g\tlocal_hps=%.5f\tpool_est_hps=%.5f\tpool_target_hps=%.5f\tnormalized_ratio=%.5f\tmodel_scale=65535",
       (unsigned long)requestedMs,(unsigned long long)elapsed,
       (unsigned long long)hashes,acceptedWire,localHps,poolEstimateHps,
-      localHps>0?poolEstimateHps/localHps:0);
+      poolTargetHps,localHps>0?poolTargetHps/localHps:0.0);
 }
 
 // -------------------------- Live PEPEW market data from CoinPaprika
@@ -765,8 +905,11 @@ void priceTask(void*) {
   uint32_t lastCheck=millis()-900000UL;
   for(;;) {
     uint32_t now=millis();
-    if(WiFi.status()==WL_CONNECTED && now-lastCheck>=900000UL) {
-      lastCheck=now;fetchPrice();
+    if(!otaTransferRequested && WiFi.status()==WL_CONNECTED && now-lastCheck>=900000UL) {
+      lastCheck=now;
+      priceFetching=true;
+      if(!otaTransferRequested) fetchPrice();
+      priceFetching=false;
     }
     vTaskDelay(pdMS_TO_TICKS(1000));
   }
@@ -784,29 +927,46 @@ bool stratumHashCheck() {
 
 void setup() {
   Serial.begin(115200);delay(150);
-  Serial.println("PEPEW Clock v" FW_VERSION " — signed OTA release candidate (PoW unchanged)");
-  Serial.println("[HASH-AUDIT] boot v1.5.5; two inflight, three consecutive 9s ACK timeouts, 20s handshake timeout, adaptive 1.8-3s pacing");
-  Serial.printf("Reset reason: %d; flash=%u\n",(int)esp_reset_reason(),ESP.getFlashChipSize());
+  SerialTrace::event("BOOT\tproduct=PEPEW_CLOCK firmware=%s serial=USB_CDC baud=115200",FW_VERSION);
+  SerialTrace::event("HARDWARE\tchip=ESP32-S3 flashBytes=%u psramBytes=%u resetReason=%d cpuMhz=%u",
+    ESP.getFlashChipSize(),ESP.getPsramSize(),(int)esp_reset_reason(),ESP.getCpuFreqMHz());
+  SerialTrace::event("MINING\tmethod=HooHash workerCore=1 ackTimeoutMs=9000 maxInflight=2 pacingMs=1800..3000");
+  if(!prefs.begin("pepew",false)) {
+    SerialTrace::event("ERROR\tpreferences_open_failed; profile defaults to TFT compatible");
+  }
+  deviceType=(DeviceType)prefs.getUChar("devtype",DEVICE_UNKNOWN);
+  if(deviceType!=DEVICE_TFT && deviceType!=DEVICE_HEADLESS)deviceType=DEVICE_UNKNOWN;
+  SerialTrace::event("DEVICE\tprofile=%s configured=%u command=DEVICE_TFT_or_DEVICE_HEADLESS",
+    deviceTypeName(),(unsigned)(deviceType!=DEVICE_UNKNOWN));
+  if(deviceType==DEVICE_UNKNOWN)SerialTrace::event("DEVICE\tnote=write_only_SPI_cannot_detect_TFT; use_USB_command_once");
   clockOtaEarlyBoot(FW_VERSION);
   pinMode(0,INPUT_PULLUP);
-  SPI.begin(TFT_SCK,SdTrace::kSdMiso,TFT_MOSI,TFT_CS);
-  tft.begin(10000000);tft.setRotation(1);drawHeader();
-  SdTrace::begin();
+  if(displayEnabled()) {
+    SPI.begin(TFT_SCK,15,TFT_MOSI,TFT_CS);
+    tft.begin(10000000);tft.setRotation(1);drawHeader();
+    SerialTrace::event("DISPLAY\ttype=ILI9341 resolution=320x240 SPI_SCK=%d SPI_MOSI=%d CS=%d DC=%d RST=%d",TFT_SCK,TFT_MOSI,TFT_CS,TFT_DC,TFT_RST);
+  } else {
+    SerialTrace::event("DISPLAY\tstatus=disabled device=HEADLESS no_SPI_graphics");
+  }
   healthy=chainCheck();
-  note(healthy?"HooHash self-test OK":"HooHash self-test FAILED");
+  SerialTrace::event("SELFTEST\talgorithm=HooHash result=%s",healthy?"PASS":"FAIL");
   bool shaOk=stratumHashCheck();
-  Serial.println(shaOk?"Stratum SHA256 self-test OK":"Stratum SHA256 self-test FAILED");
+  SerialTrace::event("SELFTEST\talgorithm=Stratum_SHA256 result=%s",shaOk?"PASS":"FAIL");
   healthy=healthy && shaOk;
   if(!healthy) {
-    tft.setCursor(10,155);tft.setTextSize(2);tft.setTextColor(RED);
-    tft.print("HASH TEST FAILED");clockOtaFatalBootFailure();return;
+    if(displayEnabled()) {
+      tft.setCursor(10,155);tft.setTextSize(2);tft.setTextColor(RED);
+      tft.print("HASH TEST FAILED");
+    }
+    SerialTrace::event("FATAL\tselftest_failed=1");
+    clockOtaFatalBootFailure();return;
   }
   // Offline reference benchmark (does not imply pool acceptance).
   uint8_t sample[32];uint32_t count=0;
   int64_t start=esp_timer_get_time();
   do {pow_nonce(count++,sample);delay(1);} while(esp_timer_get_time()-start<1200000);
   benchmarkRate=count*1000000.0/(esp_timer_get_time()-start);
-  Serial.printf("HooHash offline bench: %.2f H/s\n",benchmarkRate);
+  SerialTrace::event("BENCHMARK\talgorithm=HooHash offlineRate=%.2f H/s note=not_pool_hashrate",benchmarkRate);
   line.reserve(4096); // avoid per-character heap churn on repeated Stratum messages
   shareQueue=xQueueCreate(96,sizeof(ShareCandidate));
   hashAuditBeganAt=millis();
@@ -816,7 +976,7 @@ void setup() {
   if(xTaskCreatePinnedToCore(miningTask,"hoohash",12288,nullptr,1,&miningTaskHandle,1)!=pdPASS) {
     healthy=false;note("Mining worker start failed");return;
   }
-  prefs.begin("pepew",false);
+  // Preferences were opened before display initialization to load profile.
   ssid=prefs.getString("ssid","");password=prefs.getString("pass","");
   wallet=prefs.getString("wallet","");
   worker=prefs.getString("worker","esp32");if(!worker.length())worker="esp32";
@@ -834,20 +994,51 @@ void setup() {
   } else startSetup();
   if(xTaskCreatePinnedToCore(priceTask,"price",12288,nullptr,1,nullptr,0)!=pdPASS)
     Serial.println("Price background task creation failed");
+  clockOtaSetTransferHook(otaTransferHook);
   clockOtaStart();
+  logSystemStatus("startup");
+  SerialTrace::event("COMMAND\thelp=type_HELP_in_serial_monitor; newline_required=1");
   lastTftRecovery=millis();bucketSince=millis();
   if(!configure) paintDisplay(true);
 }
 void loop() {
+  pollSerialConsole();
+  logWifiTransition();
   static uint32_t pressed=0;static bool setupTriggered=false;
   if(digitalRead(0)==LOW) {
     if(!pressed)pressed=millis();
     if(!setupTriggered && !configure && millis()-pressed>3000) {
       setupTriggered=true;drop("Setup button");startSetup();
     }
-  } else {pressed=0;setupTriggered=false;}
+  } else {
+    if(pressed && !setupTriggered && !configure && displayEnabled() &&
+       millis()-pressed>=80UL && millis()-pressed<=2200UL) {
+      showPoolEstimate=!showPoolEstimate;
+      prevRateHundredths=-1;
+      Serial.printf("[HASHRATE] TFT mode=%s (L measured H/s, P share-derived MH/s)\n",
+        showPoolEstimate?"POOL":"LOCAL");
+    }
+    pressed=0;setupTriggered=false;
+  }
   if(!healthy) {delay(500);return;}
   if(configure) {web.handleClient();delay(2);return;}
+  if(otaTransferRequested) {
+    if(!otaTransferReady) {
+      drop("OTA firmware transfer");
+      otaTransferReady=true;
+      Serial.printf("[OTA-DIAG] Stratum quiesced heap=%u maxAlloc=%u\n",
+        ESP.getFreeHeap(),ESP.getMaxAllocHeap());
+    }
+    updateRate();
+    if(millis()-lastUiTick>=1000UL) {lastUiTick=millis();paintDisplay();}
+    delay(10);
+    return;
+  }
+  if(otaTransferReady) {
+    otaTransferReady=false;
+    retryAt=millis()+1000UL;
+    Serial.println("[OTA] transfer finished/aborted; resuming Stratum reconnect");
+  }
   runPool();
   flushFoundShares();
   uint32_t now=millis();
@@ -867,7 +1058,7 @@ void loop() {
     lastWifiTick=now;WiFi.reconnect();
   }
   // Preventative TFT reinitialization; not a proven fix for hardware SPI failures.
-  if(now-lastTftRecovery>=21600000UL) {
+  if(displayEnabled() && now-lastTftRecovery>=21600000UL) {
     lastTftRecovery=now;tft.begin(10000000);tft.setRotation(1);
     paintDisplay(true);Serial.println("TFT periodic reinit (6h)");
   }
@@ -875,28 +1066,30 @@ void loop() {
   // With these fields a 0 H/s reading can be traced to the actual cause.
   if(now-lastMinerStatus>=10000UL) {
     lastMinerStatus=now;
-    Serial.printf("[MINER] %s 30s=%.2f H/s 1s=%.2f H/s hashes=%llu "
-      "A=%lu(+%lu) R=%lu(+%lu) found=%lu pending=%u dropped=%lu "
-       "queueDropped=%lu stale=%lu timeouts=%lu txFail=%lu ack=%lu submitted=%lu gapMs=%lu wireDiff=%.9g acceptedWork=%.6g "
-      "lastHash=%lums lastJob=%lums active=%d auth=%d wifi=%d pool=%d heap=%u\n",
+    // One concise multi-line diagnostic snapshot every 10 seconds.
+    SerialTrace::event("MINER\tstatus=%s local30=%.2f H/s local1=%.2f H/s hashes=%llu found=%lu A=%lu(+%lu) R=%lu(+%lu)",
       status.c_str(),realRate,oneSecondRate,(unsigned long long)ms.hashes,
-      (unsigned long)accepted,(unsigned long)(accepted-acceptedAtLastDiag),
-      (unsigned long)rejected,(unsigned long)(rejected-rejectedAtLastDiag),
-      (unsigned long)ms.found,(unsigned)pendingCount,(unsigned long)droppedShares,
-      (unsigned long)ms.queueDropped,(unsigned long)staleCandidates,(unsigned long)shareReplyTimeouts,
-      (unsigned long)shareTxFailures,(unsigned long)shareAckCount,(unsigned long)submittedShares,(unsigned long)submitMinGapMs,
-      jobDiff,acceptedWireDiffSum,(unsigned long)(ms.lastHashAt && (int32_t)(now-ms.lastHashAt)>=0 ? now-ms.lastHashAt : 0),
-      (unsigned long)(now-lastJobAt),(int)active,(int)authorized,
-      (int)(WiFi.status()==WL_CONNECTED),(int)online,ESP.getFreeHeap());
-    SdTrace::event("MINER\tstatus=%s\tfound=%lu\tsubmitted=%lu\tA=%lu\tR=%lu\tstale=%lu\tqueue_dropped=%lu\ttimeouts=%lu\ttx_fail=%lu\theap=%u\tlog_dropped=%lu\tlog_errors=%lu",
-      status.c_str(),(unsigned long)ms.found,(unsigned long)submittedShares,
-      (unsigned long)accepted,(unsigned long)rejected,(unsigned long)staleCandidates,
+      (unsigned long)ms.found,(unsigned long)accepted,
+      (unsigned long)(accepted-acceptedAtLastDiag),(unsigned long)rejected,
+      (unsigned long)(rejected-rejectedAtLastDiag));
+    SerialTrace::event("SHARES\tsubmitted=%lu pending=%u stale=%lu dropped=%lu queueDropped=%lu timeouts=%lu txFail=%lu ack=%lu gapMs=%lu diff=%.9g",
+      (unsigned long)submittedShares,(unsigned)pendingCount,
+      (unsigned long)staleCandidates,(unsigned long)droppedShares,
       (unsigned long)ms.queueDropped,(unsigned long)shareReplyTimeouts,
-      (unsigned long)shareTxFailures,ESP.getFreeHeap(),
-      (unsigned long)SdTrace::dropped(),(unsigned long)SdTrace::errors());
-    logWindowComparison(60000UL);
-    logWindowComparison(300000UL);
-    logWindowComparison(600000UL);
+      (unsigned long)shareTxFailures,(unsigned long)shareAckCount,
+      (unsigned long)submitMinGapMs,jobDiff);
+    SerialTrace::event("HEALTH\theap=%u maxAlloc=%u lastHashMs=%lu lastJobMs=%lu active=%u auth=%u wifi=%u pool=%u",
+      ESP.getFreeHeap(),ESP.getMaxAllocHeap(),
+      (unsigned long)(ms.lastHashAt && (int32_t)(now-ms.lastHashAt)>=0 ? now-ms.lastHashAt : 0),
+      (unsigned long)(now-lastJobAt),(unsigned)active,(unsigned)authorized,
+      (unsigned)(WiFi.status()==WL_CONNECTED),(unsigned)online);
+    // Expensive multi-window summaries run once per minute in NORMAL mode.
+    if(SerialTrace::verboseEnabled() || now-lastRateDiag>=60000UL) {
+      lastRateDiag=now;
+      logWindowComparison(60000UL);
+      logWindowComparison(300000UL);
+      logWindowComparison(600000UL);
+    }
     acceptedAtLastDiag=accepted;rejectedAtLastDiag=rejected;
   }
   if(now-lastHashAuditAt>=60000UL) {
@@ -910,18 +1103,12 @@ void loop() {
       // than pool's 2^32-accounting convention. This is NOT validated real work.
       const double targetModelHps=(acceptedWireDiffSum*(65536.0/65535.0))/runningSeconds;
       const double acceptedPct=ms.found? (100.0*(double)accepted/(double)ms.found):0.0;
-      Serial.printf("[HASH-AUDIT] uptime=%.0fs lifetime=%.2f H/s recent=%.2f H/s "
-                    "hashes=%llu found=%lu submitted=%lu A=%lu R=%lu acceptedFound=%.2f%% "
-                    "pending=%u queueDropped=%lu stale=%lu timeouts=%lu txFail=%lu "
-                    "targetModel=%.2f H/s poolModel=%.2f KH/s modelScale=65535\n",
-        runningSeconds,lifetimeHashesHps,realRate,(unsigned long long)ms.hashes,
-        (unsigned long)ms.found,(unsigned long)submittedShares,
-        (unsigned long)accepted,(unsigned long)rejected,acceptedPct,
-        (unsigned)pendingCount,(unsigned long)ms.queueDropped,
-        (unsigned long)staleCandidates,(unsigned long)shareReplyTimeouts,
-        (unsigned long)shareTxFailures,targetModelHps,poolModelKhs);
+      SerialTrace::event("HASH_AUDIT\tuptimeS=%.0f lifetime=%.2f H/s current30=%.2f H/s acceptedFoundPct=%.2f found=%lu A=%lu R=%lu",
+        runningSeconds,lifetimeHashesHps,realRate,acceptedPct,
+        (unsigned long)ms.found,(unsigned long)accepted,(unsigned long)rejected);
+      SerialTrace::event("POOL_MODEL\taccounting=%.2f KH/s targetNormalized=%.2f H/s modelScale=65535 stochastic=1",
+        poolModelKhs,targetModelHps);
     }
   }
-  SdTrace::drain();
   delay(1);
 }

@@ -19,6 +19,7 @@
   #error "PEPEW Clock: ESP32 Core < 3.3.12 lacks useBuiltinCACertBundle(). Install Espressif esp32 v3.3.13."
 #endif
 #include "clock_ota.h"
+#include "serial_trace.h"
 #include "ota_public_key.h"
 #include "sha256_compat.h"
 #include <WiFi.h>
@@ -54,6 +55,7 @@ bool gTrial = false;
 bool gReady = false;
 uint32_t gStartup = 0;
 TaskHandle_t gTask = nullptr;
+ClockOtaTransferHook gTransferHook = nullptr;
 
 struct Manifest {
   String board, channel, version, sha, url, signature;
@@ -172,6 +174,19 @@ bool otaPartitionsReady() {
 
 bool downloadAndApply(const Manifest &m) {
   if(gSuspended || WiFi.status()!=WL_CONNECTED || !otaPartitionsReady())return false;
+  // Release the Stratum socket and wait until the independent market-price
+  // HTTPS fetch has stopped. A second simultaneous TLS session can exhaust
+  // internal heap even when ordinary mining has ~140 KB free.
+  if(gTransferHook && !gTransferHook(true)) {
+    Serial.println("[OTA] transfer deferred: network workers not quiescent");
+    gTransferHook(false);
+    return false;
+  }
+  struct TransferGuard {
+    ~TransferGuard() { if(gTransferHook)gTransferHook(false); }
+  } transferGuard;
+  SerialTrace::event("OTA_MEMORY\tphase=transfer_prepared freeHeap=%u maxAlloc=%u",
+    ESP.getFreeHeap(),ESP.getMaxAllocHeap());
   const esp_partition_t *running=esp_ota_get_running_partition();
   WiFiClientSecure net;
   net.useBuiltinCACertBundle(); // TLS CERTIFICATE VALIDATION IS REQUIRED
@@ -180,20 +195,35 @@ bool downloadAndApply(const Manifest &m) {
   https.setRedirectLimit(5);
   https.setConnectTimeout(7000);https.setTimeout(10000);
   if(!https.begin(net,m.url)) {Serial.println("[OTA] firmware HTTPS begin failed");return false;}
-  int status=https.GET();
-  if(status!=HTTP_CODE_OK || https.getSize()!=(int)m.size) {
-    Serial.printf("[OTA] download rejected HTTP=%d length=%d expected=%lu\n",
-        status,https.getSize(),(unsigned long)m.size);
+  const uint32_t started=millis();
+  const int status=https.GET();
+  const int receivedLength=https.getSize();
+  const uint32_t remaining=ESP.getFreeHeap();
+  const uint32_t maxAlloc=ESP.getMaxAllocHeap();
+  SerialTrace::event("OTA_HTTP\tstage=firmware http=%d length=%d expected=%lu elapsedMs=%lu freeHeap=%u maxAlloc=%u",
+    status,receivedLength,(unsigned long)m.size,
+    (unsigned long)(millis()-started),remaining,maxAlloc);
+  if(status!=HTTP_CODE_OK || receivedLength!=(int)m.size) {
+    char tlsError[160]={};
+    net.lastError(tlsError,sizeof(tlsError));
+    Serial.printf("[OTA] download rejected HTTP=%d length=%d expected=%lu tls=%s\n",
+      status,receivedLength,(unsigned long)m.size,tlsError);
     https.end();return false;
   }
-  if(ESP.getFreeHeap()<50000) {Serial.println("[OTA] insufficient free heap");https.end();return false;}
+  // Keep the existing safety margin. Lowering it masked the actual source
+  // of the 1.5.4 failure and risks a partial update on 1.5.6.
+  if(remaining<50000) {
+    Serial.printf("[OTA] insufficient free heap: free=%u maxAlloc=%u requiredFree=50000\n",
+      remaining,maxAlloc);
+    https.end();return false;
+  }
   if(!Update.begin(m.size,U_FLASH)) {
     Serial.printf("[OTA] Update.begin failed: %s\n",Update.errorString());
     https.end();return false;
   }
   NetworkClient *stream=https.getStreamPtr();
   pepew_sha256_ctx hash;pepew_sha256_init(&hash);
-  uint8_t buf[2048];uint32_t done=0;
+  uint8_t buf[2048];uint32_t done=0;uint32_t lastProgress=0;
   uint32_t lastGood=millis();bool good=true;
   while(done<m.size) {
     if(gSuspended || WiFi.status()!=WL_CONNECTED) {good=false;break;}
@@ -207,6 +237,14 @@ bool downloadAndApply(const Manifest &m) {
         pepew_sha256_update(&hash,buf,nr);
         if(Update.write(buf,nr)!=(size_t)nr) {good=false;break;}
         done+=(uint32_t)nr;lastGood=millis();
+        // Five reports per megabyte: enough for a diagnostic without
+        // making the hash worker or Serial transport a bottleneck.
+        if(done-lastProgress>=262144U || done==m.size) {
+          lastProgress=done;
+          SerialTrace::event("OTA_PROGRESS\treceived=%lu total=%lu percent=%u freeHeap=%u",
+            (unsigned long)done,(unsigned long)m.size,
+            (unsigned)(done*100UL/m.size),ESP.getFreeHeap());
+        }
       }
     } else if(!stream->connected() || millis()-lastGood>12000) {good=false;break;}
     vTaskDelay(pdMS_TO_TICKS(1));
@@ -231,36 +269,62 @@ bool downloadAndApply(const Manifest &m) {
     Preferences q;if(q.begin("pepew-ota",false)){q.putBool("trial",false);q.end();}
     return false;
   }
-  Serial.printf("[OTA] verified %s (%lu bytes), restarting into new slot\n",
-                m.version.c_str(),(unsigned long)m.size);
+  SerialTrace::event("OTA\tstate=VERIFIED version=%s bytes=%lu sha256=OK signature=OK action=RESTART",
+    m.version.c_str(),(unsigned long)m.size);
   delay(300);ESP.restart();return true;
 }
 
-bool checkOnce() {
-  if(gSuspended || WiFi.status()!=WL_CONNECTED || !otaPartitionsReady())return false;
-  if(time(nullptr)<1700000000) {Serial.println("[OTA] clock not synchronized, skipping TLS");return false;}
+// Destroy the manifest TLS client before allocating the firmware TLS client.
+// In v1.5.4/1.5.5 both objects were in checkOnce()'s scope during the
+// download; https.end() does not guarantee complete mbedTLS object release.
+bool fetchManifestJson(String &json) {
   WiFiClientSecure net;
   net.useBuiltinCACertBundle();
   HTTPClient https;
-  https.setConnectTimeout(5000);https.setTimeout(6000);
-  if(!https.begin(net,kManifestUrl))return false;
-  int status=https.GET();
-  String json;
-  if(status==HTTP_CODE_OK && https.getSize()<=2048)json=https.getString();
+  https.setConnectTimeout(8000);https.setTimeout(10000);
+  if(!https.begin(net,kManifestUrl)) {
+    Serial.println("[OTA] manifest HTTPS begin failed");
+    return false;
+  }
+  const uint32_t started=millis();
+  const int status=https.GET();
+  const int length=https.getSize();
+  if(status==HTTP_CODE_OK && length>=0 && length<=2048) json=https.getString();
+  char tlsError[160]={};
+  if(status!=HTTP_CODE_OK)net.lastError(tlsError,sizeof(tlsError));
+  SerialTrace::event("OTA_HTTP\tstage=manifest http=%d length=%d received=%u elapsedMs=%lu freeHeap=%u maxAlloc=%u tls=%s",
+    status,length,(unsigned)json.length(),(unsigned long)(millis()-started),
+    ESP.getFreeHeap(),ESP.getMaxAllocHeap(),tlsError);
   https.end();
-  if(status!=HTTP_CODE_OK || json.isEmpty()) {Serial.printf("[OTA] manifest unavailable HTTP=%d\n",status);return false;}
+  if(status!=HTTP_CODE_OK || json.isEmpty()) {
+    Serial.printf("[OTA] manifest unavailable HTTP=%d\n",status);
+    return false;
+  }
+  return true;
+}
+bool checkOnce() {
+  SerialTrace::event("OTA_CHECK\tversion=%s wifi=%d suspended=%u partitionsReady=%u epoch=%ld heap=%u maxAlloc=%u",
+    gVersion,(int)WiFi.status(),(unsigned)gSuspended,
+    (unsigned)otaPartitionsReady(),(long)time(nullptr),ESP.getFreeHeap(),ESP.getMaxAllocHeap());
+  if(gSuspended || WiFi.status()!=WL_CONNECTED || !otaPartitionsReady())return false;
+  if(time(nullptr)<1700000000) {Serial.println("[OTA] clock not synchronized, skipping TLS");return false;}
+  String json;
+  if(!fetchManifestJson(json))return false;
+  // fetchManifestJson's local TLS/HTTP objects have been destructed here.
+  SerialTrace::event("OTA_MEMORY\tphase=manifest_released freeHeap=%u maxAlloc=%u",
+    ESP.getFreeHeap(),ESP.getMaxAllocHeap());
   Manifest m;
   if(!parseManifest(json,m)) {Serial.println("[OTA] invalid manifest schema/board");return false;}
-  if(!m.enabled) {Serial.println("[OTA] channel ready; no update published");return true;}
-  if(!newerVersion(m.version)) {Serial.println("[OTA] no newer stable version");return true;}
+  if(!m.enabled) {SerialTrace::event("OTA_CHECK\tresult=CHANNEL_DISABLED");return true;}
+  if(!newerVersion(m.version)) {SerialTrace::event("OTA_CHECK\tresult=UP_TO_DATE current=%s remote=%s",gVersion,m.version.c_str());return true;}
   if(m.size<100000 || m.size>kMaxImageSize || !validHex(m.sha,64) ||
      !m.url.startsWith(kReleasePrefix) || !m.url.endsWith(".bin") ||
      m.url.indexOf('@')>=0 || m.url.indexOf('?')>=0) {
     Serial.println("[OTA] unsafe/incompatible update fields");return false;
   }
   if(!signedManifest(m)) {Serial.println("[OTA] MANIFEST SIGNATURE INVALID");return false;}
-  Serial.printf("[OTA] signed update v%s available (%lu bytes)\n",
-                m.version.c_str(),(unsigned long)m.size);
+  SerialTrace::event("OTA_CHECK\tresult=SIGNED_UPDATE_AVAILABLE current=%s remote=%s bytes=%lu signature=ECDSA_P256_VALID",
+    gVersion,m.version.c_str(),(unsigned long)m.size);
   return downloadAndApply(m);
 }
 void otaTask(void *) {
@@ -275,6 +339,7 @@ void otaTask(void *) {
 } // namespace
 
 void clockOtaSuspend(bool suspended) {gSuspended=suspended;}
+void clockOtaSetTransferHook(ClockOtaTransferHook hook) {gTransferHook=hook;}
 
 void clockOtaEarlyBoot(const char *version) {
   gVersion=version;
@@ -327,7 +392,8 @@ void clockOtaStart() {
   }
   if(!gTask && xTaskCreatePinnedToCore(otaTask,"pepew_ota",20480,nullptr,1,&gTask,0)!=pdPASS)
     Serial.println("[OTA] background task creation failed");
-  else Serial.printf("[OTA] watching %s on GitHub; first check in 3 minutes\n",kChannel);
+  else SerialTrace::event("OTA\tstate=WATCHING channel=%s firstCheckMs=%lu successIntervalMs=%lu failureRetryMs=%lu",
+    kChannel,(unsigned long)kFirstCheckMs,(unsigned long)kCheckIntervalMs,(unsigned long)kRetryIntervalMs);
 }
 
 void clockOtaFatalBootFailure() {

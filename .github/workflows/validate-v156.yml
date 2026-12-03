@@ -1,0 +1,48 @@
+name: PEPEW Clock - candidate ESP32-S3 validation (no publication)
+
+on:
+  push:
+    branches:
+      - feature/v1.5.6-ota-hashrate
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  compile-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - uses: arduino/setup-arduino-cli@v2
+      - name: Install pinned ESP32 platform and graphics libraries
+        run: |
+          set -euo pipefail
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32@3.3.13
+          arduino-cli lib install "Adafruit GFX Library" "Adafruit ILI9341" "Adafruit BusIO"
+      - name: Compile firmware safely without OTA activation
+        run: |
+          set -euo pipefail
+          grep -Eq '^#define FW_VERSION "[0-9]+\.[0-9]+\.[0-9]+"' PEPEWMiner/PEPEWMiner.ino
+          mkdir -p dist
+          arduino-cli compile --fqbn esp32:esp32:esp32s3:CDCOnBoot=cdc,FlashSize=16M,PartitionScheme=custom,PSRAM=opi --output-dir dist PEPEWMiner
+          test -s dist/PEPEWMiner.ino.bin
+          bytes="$(stat -c%s dist/PEPEWMiner.ino.bin)"
+          test "$bytes" -ge 100000 && test "$bytes" -le 3145728
+          sha256sum dist/PEPEWMiner.ino.bin
+      - name: Verify partition layout and algorithm/accounting tests
+        run: |
+          set -euo pipefail
+          python3 tests/verify_partitions.py
+          sh tests/run.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PEPEW-Clock-ESP32S3-UNSIGNED-CANDIDATE
+          path: dist/PEPEWMiner.ino.bin
+          if-no-files-found: error
+          retention-days: 7
