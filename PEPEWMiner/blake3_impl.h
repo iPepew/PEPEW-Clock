@@ -48,7 +48,7 @@ enum blake3_flags {
 #endif
 #endif
 
-#define BLAKE3_NO_AVX512 // Foztor - until we can get this to compile...
+#define BLAKE3_NO_AVX512 // Disable unsupported AVX512 path for this build target.
 
 #if !defined(__AVX2__)
 #define BLAKE3_NO_AVX2
