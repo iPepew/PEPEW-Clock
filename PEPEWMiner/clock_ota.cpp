@@ -185,11 +185,14 @@ bool downloadAndApply(const Manifest &m) {
   struct TransferGuard {
     ~TransferGuard() { if(gTransferHook)gTransferHook(false); }
   } transferGuard;
-  SerialTrace::event("OTA_MEMORY\tphase=transfer_prepared freeHeap=%u maxAlloc=%u",
+  SerialTrace::event("OTA_MEMORY\tphase=transfer_prepared freeHeap=%u maxAlloc=%u rxTls=16384 txTls=2048",
     ESP.getFreeHeap(),ESP.getMaxAllocHeap());
   const esp_partition_t *running=esp_ota_get_running_partition();
   WiFiClientSecure net;
-  net.useBuiltinCACertBundle(); // TLS CERTIFICATE VALIDATION IS REQUIRED
+  net.useBuiltinCACertBundle();
+  // Retain full-size RX TLS records for GitHub/CDN compatibility, but avoid
+  // reserving a second 16 KiB TLS TX buffer for tiny HTTP GET requests.
+  net.setBufferSizes(16384,2048); // TLS CERTIFICATE VALIDATION IS REQUIRED
   HTTPClient https;
   https.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
   https.setRedirectLimit(5);
@@ -213,7 +216,7 @@ bool downloadAndApply(const Manifest &m) {
   // Keep the existing safety margin. Lowering it masked the actual source
   // of the 1.5.4 failure and risks a partial update on 1.5.6.
   if(remaining<50000) {
-    Serial.printf("[OTA] insufficient free heap: free=%u maxAlloc=%u requiredFree=50000\n",
+    SerialTrace::event("OTA_MEMORY\tresult=INSUFFICIENT freeHeap=%u maxAlloc=%u requiredFree=50000 rxTls=16384 txTls=2048",
       remaining,maxAlloc);
     https.end();return false;
   }
@@ -280,6 +283,9 @@ bool downloadAndApply(const Manifest &m) {
 bool fetchManifestJson(String &json) {
   WiFiClientSecure net;
   net.useBuiltinCACertBundle();
+  // Retain full-size RX TLS records for GitHub/CDN compatibility, but avoid
+  // reserving a second 16 KiB TLS TX buffer for tiny HTTP GET requests.
+  net.setBufferSizes(16384,2048);
   HTTPClient https;
   https.setConnectTimeout(8000);https.setTimeout(10000);
   if(!https.begin(net,kManifestUrl)) {
