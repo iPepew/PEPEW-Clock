@@ -185,8 +185,8 @@ bool downloadAndApply(const Manifest &m) {
   struct TransferGuard {
     ~TransferGuard() { if(gTransferHook)gTransferHook(false); }
   } transferGuard;
-  SerialTrace::event("OTA_MEMORY\tphase=transfer_prepared freeHeap=%u maxAlloc=%u rxTls=16384 txTls=2048",
-    ESP.getFreeHeap(),ESP.getMaxAllocHeap());
+  SerialTrace::event("OTA_MEMORY\tphase=transfer_prepared freeHeap=%u maxAlloc=%u taskStackFree=%u",
+    ESP.getFreeHeap(),ESP.getMaxAllocHeap(),(unsigned)uxTaskGetStackHighWaterMark(nullptr));
   const esp_partition_t *running=esp_ota_get_running_partition();
   WiFiClientSecure net;
   net.useBuiltinCACertBundle();
@@ -216,7 +216,7 @@ bool downloadAndApply(const Manifest &m) {
   // Keep the existing safety margin. Lowering it masked the actual source
   // of the 1.5.4 failure and risks a partial update on 1.5.6.
   if(remaining<50000) {
-    SerialTrace::event("OTA_MEMORY\tresult=INSUFFICIENT freeHeap=%u maxAlloc=%u requiredFree=50000 rxTls=16384 txTls=2048",
+    SerialTrace::event("OTA_MEMORY\tresult=INSUFFICIENT freeHeap=%u maxAlloc=%u requiredFree=50000",
       remaining,maxAlloc);
     https.end();return false;
   }
@@ -283,9 +283,6 @@ bool downloadAndApply(const Manifest &m) {
 bool fetchManifestJson(String &json) {
   WiFiClientSecure net;
   net.useBuiltinCACertBundle();
-  // Retain full-size RX TLS records for GitHub/CDN compatibility, but avoid
-  // reserving a second 16 KiB TLS TX buffer for tiny HTTP GET requests.
-  net.setBufferSizes(16384,2048);
   HTTPClient https;
   https.setConnectTimeout(8000);https.setTimeout(10000);
   if(!https.begin(net,kManifestUrl)) {
@@ -396,7 +393,9 @@ void clockOtaStart() {
     Serial.println("[OTA] DISABLED: two 3MB OTA slots and running ota_0/ota_1 required");
     return;
   }
-  if(!gTask && xTaskCreatePinnedToCore(otaTask,"pepew_ota",20480,nullptr,1,&gTask,0)!=pdPASS)
+  // TLS allocations are heap-backed; reserve a leaner OTA task stack to
+  // reclaim 8 KiB internal RAM. Validate stack headroom on device.
+  if(!gTask && xTaskCreatePinnedToCore(otaTask,"pepew_ota",12288,nullptr,1,&gTask,0)!=pdPASS)
     Serial.println("[OTA] background task creation failed");
   else SerialTrace::event("OTA\tstate=WATCHING channel=%s firstCheckMs=%lu successIntervalMs=%lu failureRetryMs=%lu",
     kChannel,(unsigned long)kFirstCheckMs,(unsigned long)kCheckIntervalMs,(unsigned long)kRetryIntervalMs);
