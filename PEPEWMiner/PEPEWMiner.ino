@@ -487,13 +487,13 @@ void startSetup() {
       h+=htmlEscape(wallet);
       h+=R"HTML("><label>Worker</label><input name="worker" maxlength="24" value=")HTML";
       h+=htmlEscape(worker);
-      h+=R"HTML("><label>Mining pool</label><select id="preset" onchange="choosePool()"><option value="custom">Custom Stratum</option><option value="lab">Edison Lab</option><option value="foztor">Foztor</option><option value="bowser">Bowserlab</option><option value="zpool">Zpool</option></select><label>Pool host</label><input id="host" name="host" maxlength="80" required value=")HTML";
+      h+=R"HTML("><label>Mining pool</label><select id="preset" onchange="choosePool()"><option value="custom">Custom Stratum</option><option value="lab">Edison Lab</option><option value="bowser">Bowserlab</option><option value="zpool">Zpool</option></select><label>Pool host</label><input id="host" name="host" maxlength="80" required value=")HTML";
       h+=htmlEscape(poolHost);
       h+=R"HTML("><label>Pool port</label><input id="port" name="port" type="number" min="1" max="65535" required value=")HTML";
       h+=String(poolPort);
       h+=R"HTML("><label>Stratum password</label><input id="poolpass" name="poolpass" maxlength="128" value=")HTML";
       h+=htmlEscape(poolPassword);
-      h+=R"HTML("><small>Four pool presets; custom endpoint supported. SOLO is not configured.</small><button type="submit">Save and restart</button></form></main><script>function choosePool(){const p={lab:['pool.pepepow.net',39333,'x'],foztor:['stratum-eu.pepepow.foztor.net',13232,'x'],bowser:['bowserlab.ddns.net',9912,'x'],zpool:['hoohash-pepew.sea.mine.zpool.ca',8335,'c=PEPEW,zap=PEPEW']}[document.getElementById('preset').value];if(p){document.getElementById('host').value=p[0];document.getElementById('port').value=p[1];document.getElementById('poolpass').value=p[2]}}if(document.getElementById('host').value==='pool.pepepow.net'&&document.getElementById('port').value==='39333')document.getElementById('preset').value='lab';</script></body></html>)HTML";
+      h+=R"HTML("><small>Three pool presets; custom endpoint supported. SOLO is not configured.</small><button type="submit">Save and restart</button></form></main><script>function choosePool(){const p={lab:['pool.pepepow.net',39333,'x'],bowser:['bowserlab.ddns.net',9912,'x'],zpool:['hoohash-pepew.sea.mine.zpool.ca',8335,'c=PEPEW,zap=PEPEW']}[document.getElementById('preset').value];if(p){document.getElementById('host').value=p[0];document.getElementById('port').value=p[1];document.getElementById('poolpass').value=p[2]}}if(document.getElementById('host').value==='pool.pepepow.net'&&document.getElementById('port').value==='39333')document.getElementById('preset').value='lab';</script></body></html>)HTML";
       web.send(200,"text/html; charset=utf-8",h);
     });
     web.on("/save",HTTP_POST,[](){
