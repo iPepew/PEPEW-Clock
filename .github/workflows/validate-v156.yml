@@ -1,4 +1,4 @@
-name: PEPEW Clock v1.5.6 - candidate validation (no publication)
+name: PEPEW Clock - candidate ESP32-S3 validation (no publication)
 
 on:
   push:
@@ -25,10 +25,10 @@ jobs:
           arduino-cli core update-index
           arduino-cli core install esp32:esp32@3.3.13
           arduino-cli lib install "Adafruit GFX Library" "Adafruit ILI9341" "Adafruit BusIO"
-      - name: Compile v1.5.6 safely without OTA activation
+      - name: Compile firmware safely without OTA activation
         run: |
           set -euo pipefail
-          grep -Fq '#define FW_VERSION "1.5.6"' PEPEWMiner/PEPEWMiner.ino
+          grep -Eq '^#define FW_VERSION "[0-9]+\.[0-9]+\.[0-9]+"' PEPEWMiner/PEPEWMiner.ino
           mkdir -p dist
           arduino-cli compile --fqbn esp32:esp32:esp32s3:CDCOnBoot=cdc,FlashSize=16M,PartitionScheme=custom,PSRAM=opi --output-dir dist PEPEWMiner
           test -s dist/PEPEWMiner.ino.bin
@@ -42,7 +42,7 @@ jobs:
           sh tests/run.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: PEPEW-Clock-v1.5.6-ESP32S3-UNSIGNED-CANDIDATE
+          name: PEPEW-Clock-ESP32S3-UNSIGNED-CANDIDATE
           path: dist/PEPEWMiner.ino.bin
           if-no-files-found: error
           retention-days: 7
