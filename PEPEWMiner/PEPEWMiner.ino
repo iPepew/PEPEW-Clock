@@ -577,12 +577,16 @@ bool newJob(cJSON *p) {
   const uint32_t generation=activeGeneration();
   SerialTrace::event("JOB\tgen=%lu\tjob=%s\twireDiff=%.9g\tntime=%s",
      (unsigned long)generation,job.c_str(),jobDiff,jobTime.c_str());
-  char headerHex[153]={},targetHex[65]={};
-  const char alphabet[]="0123456789abcdef";
-  for(int i=0;i<76;i++) {headerHex[2*i]=alphabet[h[i]>>4];headerHex[2*i+1]=alphabet[h[i]&15];}
-  for(int i=0;i<32;i++) {targetHex[2*i]=alphabet[target[i]>>4];targetHex[2*i+1]=alphabet[target[i]&15];}
-  SerialTrace::event("WORK_HEADER\tgen=%lu\thex=%s",(unsigned long)generation,headerHex);
-  SerialTrace::event("WORK_TARGET\tgen=%lu\thex=%s",(unsigned long)generation,targetHex);
+  // Detailed headers (150+ hex chars) are useful only during PoW debugging;
+  // formatting them on every job wastes time and serial bandwidth.
+  if(SerialTrace::verboseEnabled()) {
+    char headerHex[153]={},targetHex[65]={};
+    const char alphabet[]="0123456789abcdef";
+    for(int i=0;i<76;i++) {headerHex[2*i]=alphabet[h[i]>>4];headerHex[2*i+1]=alphabet[h[i]&15];}
+    for(int i=0;i<32;i++) {targetHex[2*i]=alphabet[target[i]>>4];targetHex[2*i+1]=alphabet[target[i]&15];}
+    SerialTrace::event("WORK_HEADER\tgen=%lu\thex=%s",(unsigned long)generation,headerHex);
+    SerialTrace::event("WORK_TARGET\tgen=%lu\thex=%s",(unsigned long)generation,targetHex);
+  }
   return true;
 }
 void drop(const char *reason) {
@@ -828,9 +832,15 @@ void updateRate() {
   poolRateWindowMs=(uint32_t)windowMs;
   poolRateMhs=(windowMs>=60000ULL)?
     windowAcceptedDiff*65536.0*1000.0/((double)windowMs*1000000.0):0.0;
-  SerialTrace::event("SAMPLE\tdt_ms=%lu\thashes=%lu\tlocal_hps=%.4f\taccepted_wire_delta=%.12g\ttotal_hashes=%llu\tA=%lu\tR=%lu",
-    (unsigned long)dt,(unsigned long)hashes,oneSecondRate,credited,
-    (unsigned long long)completed,(unsigned long)accepted,(unsigned long)rejected);
+  // The mining worker still samples once per second; USB normally prints
+  // a 10-second snapshot. LOG VERBOSE enables individual 1-second buckets.
+  static uint32_t lastSampleTrace=0;
+  if(SerialTrace::verboseEnabled() || now-lastSampleTrace>=10000UL) {
+    lastSampleTrace=now;
+    SerialTrace::event("HASHRATE\twindow=1s local=%.3f H/s local30=%.3f H/s pool5=%.5f MH/s elapsedPoolMs=%lu totalHashes=%llu A=%lu R=%lu",
+      oneSecondRate,realRate,poolRateMhs,(unsigned long)poolRateWindowMs,
+      (unsigned long long)completed,(unsigned long)accepted,(unsigned long)rejected);
+  }
   // The 30-second rate is not masked; the pick stops if hashes stop.
 }
 
@@ -1069,27 +1079,30 @@ void loop() {
   // With these fields a 0 H/s reading can be traced to the actual cause.
   if(now-lastMinerStatus>=10000UL) {
     lastMinerStatus=now;
-    Serial.printf("[MINER] %s 30s=%.2f H/s 1s=%.2f H/s hashes=%llu "
-      "A=%lu(+%lu) R=%lu(+%lu) found=%lu pending=%u dropped=%lu "
-       "queueDropped=%lu stale=%lu timeouts=%lu txFail=%lu ack=%lu submitted=%lu gapMs=%lu wireDiff=%.9g acceptedWork=%.6g "
-      "lastHash=%lums lastJob=%lums active=%d auth=%d wifi=%d pool=%d heap=%u\n",
+    // One concise multi-line diagnostic snapshot every 10 seconds.
+    SerialTrace::event("MINER\tstatus=%s local30=%.2f H/s local1=%.2f H/s hashes=%llu found=%lu A=%lu(+%lu) R=%lu(+%lu)",
       status.c_str(),realRate,oneSecondRate,(unsigned long long)ms.hashes,
-      (unsigned long)accepted,(unsigned long)(accepted-acceptedAtLastDiag),
-      (unsigned long)rejected,(unsigned long)(rejected-rejectedAtLastDiag),
-      (unsigned long)ms.found,(unsigned)pendingCount,(unsigned long)droppedShares,
-      (unsigned long)ms.queueDropped,(unsigned long)staleCandidates,(unsigned long)shareReplyTimeouts,
-      (unsigned long)shareTxFailures,(unsigned long)shareAckCount,(unsigned long)submittedShares,(unsigned long)submitMinGapMs,
-      jobDiff,acceptedWireDiffSum,(unsigned long)(ms.lastHashAt && (int32_t)(now-ms.lastHashAt)>=0 ? now-ms.lastHashAt : 0),
-      (unsigned long)(now-lastJobAt),(int)active,(int)authorized,
-      (int)(WiFi.status()==WL_CONNECTED),(int)online,ESP.getFreeHeap());
-    SerialTrace::event("MINER\tstatus=%s\tfound=%lu\tsubmitted=%lu\tA=%lu\tR=%lu\tstale=%lu\tqueue_dropped=%lu\ttimeouts=%lu\ttx_fail=%lu\theap=%u",
-      status.c_str(),(unsigned long)ms.found,(unsigned long)submittedShares,
-      (unsigned long)accepted,(unsigned long)rejected,(unsigned long)staleCandidates,
+      (unsigned long)ms.found,(unsigned long)accepted,
+      (unsigned long)(accepted-acceptedAtLastDiag),(unsigned long)rejected,
+      (unsigned long)(rejected-rejectedAtLastDiag));
+    SerialTrace::event("SHARES\tsubmitted=%lu pending=%u stale=%lu dropped=%lu queueDropped=%lu timeouts=%lu txFail=%lu ack=%lu gapMs=%lu diff=%.9g",
+      (unsigned long)submittedShares,(unsigned)pendingCount,
+      (unsigned long)staleCandidates,(unsigned long)droppedShares,
       (unsigned long)ms.queueDropped,(unsigned long)shareReplyTimeouts,
-      (unsigned long)shareTxFailures,ESP.getFreeHeap());
-    logWindowComparison(60000UL);
-    logWindowComparison(300000UL);
-    logWindowComparison(600000UL);
+      (unsigned long)shareTxFailures,(unsigned long)shareAckCount,
+      (unsigned long)submitMinGapMs,jobDiff);
+    SerialTrace::event("HEALTH\theap=%u maxAlloc=%u lastHashMs=%lu lastJobMs=%lu active=%u auth=%u wifi=%u pool=%u",
+      ESP.getFreeHeap(),ESP.getMaxAllocHeap(),
+      (unsigned long)(ms.lastHashAt && (int32_t)(now-ms.lastHashAt)>=0 ? now-ms.lastHashAt : 0),
+      (unsigned long)(now-lastJobAt),(unsigned)active,(unsigned)authorized,
+      (unsigned)(WiFi.status()==WL_CONNECTED),(unsigned)online);
+    // Expensive multi-window summaries run once per minute in NORMAL mode.
+    if(SerialTrace::verboseEnabled() || now-lastRateDiag>=60000UL) {
+      lastRateDiag=now;
+      logWindowComparison(60000UL);
+      logWindowComparison(300000UL);
+      logWindowComparison(600000UL);
+    }
     acceptedAtLastDiag=accepted;rejectedAtLastDiag=rejected;
   }
   if(now-lastHashAuditAt>=60000UL) {
@@ -1103,16 +1116,11 @@ void loop() {
       // than pool's 2^32-accounting convention. This is NOT validated real work.
       const double targetModelHps=(acceptedWireDiffSum*(65536.0/65535.0))/runningSeconds;
       const double acceptedPct=ms.found? (100.0*(double)accepted/(double)ms.found):0.0;
-      Serial.printf("[HASH-AUDIT] uptime=%.0fs lifetime=%.2f H/s recent=%.2f H/s "
-                    "hashes=%llu found=%lu submitted=%lu A=%lu R=%lu acceptedFound=%.2f%% "
-                    "pending=%u queueDropped=%lu stale=%lu timeouts=%lu txFail=%lu "
-                    "targetModel=%.2f H/s poolModel=%.2f KH/s modelScale=65535\n",
-        runningSeconds,lifetimeHashesHps,realRate,(unsigned long long)ms.hashes,
-        (unsigned long)ms.found,(unsigned long)submittedShares,
-        (unsigned long)accepted,(unsigned long)rejected,acceptedPct,
-        (unsigned)pendingCount,(unsigned long)ms.queueDropped,
-        (unsigned long)staleCandidates,(unsigned long)shareReplyTimeouts,
-        (unsigned long)shareTxFailures,targetModelHps,poolModelKhs);
+      SerialTrace::event("HASH_AUDIT\tuptimeS=%.0f lifetime=%.2f H/s current30=%.2f H/s acceptedFoundPct=%.2f found=%lu A=%lu R=%lu",
+        runningSeconds,lifetimeHashesHps,realRate,acceptedPct,
+        (unsigned long)ms.found,(unsigned long)accepted,(unsigned long)rejected);
+      SerialTrace::event("POOL_MODEL\taccounting=%.2f KH/s targetNormalized=%.2f H/s modelScale=65535 stochastic=1",
+        poolModelKhs,targetModelHps);
     }
   }
   delay(1);
