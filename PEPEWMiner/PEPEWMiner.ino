@@ -60,6 +60,10 @@ const char *deviceTypeName() {
     default:return "UNSPECIFIED_TFT_COMPAT";
   }
 }
+// Signalled from the OTA worker on Core 0; the Arduino loop owns TCP shutdown.
+static volatile bool otaTransferRequested=false;
+static volatile bool otaTransferReady=false;
+static volatile bool priceFetching=false;
 WiFiClient pool;
 String ssid, password, wallet, worker, poolHost, poolPassword, line, extra1, extra2, job, jobTime, status, setupKey;
 uint16_t poolPort=39333;
@@ -208,10 +212,7 @@ double acceptedWireDiffSum=0, rejectedWireDiffSum=0;
 bool showPoolEstimate=false;
 double poolRateMhs=0;
 uint32_t poolRateWindowMs=0;
-// Signalled from the OTA worker on Core 0; the Arduino loop owns TCP shutdown.
-static volatile bool otaTransferRequested=false;
-static volatile bool otaTransferReady=false;
-static volatile bool priceFetching=false;
+
 // Per-sample counters. The pool estimate is based on accepted share difficulty,
 // NOT on completed nonce hashes. Compare at matching elapsed-time windows.
 struct AuditBucket {uint32_t elapsedMs;uint32_t hashes;double acceptedWire;};
