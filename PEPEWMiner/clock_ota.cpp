@@ -54,6 +54,7 @@ bool gTrial = false;
 bool gReady = false;
 uint32_t gStartup = 0;
 TaskHandle_t gTask = nullptr;
+ClockOtaTransferHook gTransferHook = nullptr;
 
 struct Manifest {
   String board, channel, version, sha, url, signature;
@@ -172,6 +173,19 @@ bool otaPartitionsReady() {
 
 bool downloadAndApply(const Manifest &m) {
   if(gSuspended || WiFi.status()!=WL_CONNECTED || !otaPartitionsReady())return false;
+  // Release the Stratum socket and wait until the independent market-price
+  // HTTPS fetch has stopped. A second simultaneous TLS session can exhaust
+  // internal heap even when ordinary mining has ~140 KB free.
+  if(gTransferHook && !gTransferHook(true)) {
+    Serial.println("[OTA] transfer deferred: network workers not quiescent");
+    gTransferHook(false);
+    return false;
+  }
+  struct TransferGuard {
+    ~TransferGuard() { if(gTransferHook)gTransferHook(false); }
+  } transferGuard;
+  Serial.printf("[OTA-DIAG] transfer prepared heap=%u maxAlloc=%u\n",
+    ESP.getFreeHeap(),ESP.getMaxAllocHeap());
   const esp_partition_t *running=esp_ota_get_running_partition();
   WiFiClientSecure net;
   net.useBuiltinCACertBundle(); // TLS CERTIFICATE VALIDATION IS REQUIRED
@@ -180,13 +194,28 @@ bool downloadAndApply(const Manifest &m) {
   https.setRedirectLimit(5);
   https.setConnectTimeout(7000);https.setTimeout(10000);
   if(!https.begin(net,m.url)) {Serial.println("[OTA] firmware HTTPS begin failed");return false;}
-  int status=https.GET();
-  if(status!=HTTP_CODE_OK || https.getSize()!=(int)m.size) {
-    Serial.printf("[OTA] download rejected HTTP=%d length=%d expected=%lu\n",
-        status,https.getSize(),(unsigned long)m.size);
+  const uint32_t started=millis();
+  const int status=https.GET();
+  const int receivedLength=https.getSize();
+  const uint32_t remaining=ESP.getFreeHeap();
+  const uint32_t maxAlloc=ESP.getMaxAllocHeap();
+  Serial.printf("[OTA-DIAG] firmware GET status=%d length=%d expected=%lu elapsed=%lums heap=%u maxAlloc=%u\n",
+    status,receivedLength,(unsigned long)m.size,
+    (unsigned long)(millis()-started),remaining,maxAlloc);
+  if(status!=HTTP_CODE_OK || receivedLength!=(int)m.size) {
+    char tlsError[160]={};
+    net.lastError(tlsError,sizeof(tlsError));
+    Serial.printf("[OTA] download rejected HTTP=%d length=%d expected=%lu tls=%s\n",
+      status,receivedLength,(unsigned long)m.size,tlsError);
     https.end();return false;
   }
-  if(ESP.getFreeHeap()<50000) {Serial.println("[OTA] insufficient free heap");https.end();return false;}
+  // Keep the existing safety margin. Lowering it masked the actual source
+  // of the 1.5.4 failure and risks a partial update on 1.5.6.
+  if(remaining<50000) {
+    Serial.printf("[OTA] insufficient free heap: free=%u maxAlloc=%u requiredFree=50000\n",
+      remaining,maxAlloc);
+    https.end();return false;
+  }
   if(!Update.begin(m.size,U_FLASH)) {
     Serial.printf("[OTA] Update.begin failed: %s\n",Update.errorString());
     https.end();return false;
@@ -242,7 +271,7 @@ bool checkOnce() {
   WiFiClientSecure net;
   net.useBuiltinCACertBundle();
   HTTPClient https;
-  https.setConnectTimeout(5000);https.setTimeout(6000);
+  https.setConnectTimeout(8000);https.setTimeout(10000);
   if(!https.begin(net,kManifestUrl))return false;
   int status=https.GET();
   String json;
@@ -275,6 +304,7 @@ void otaTask(void *) {
 } // namespace
 
 void clockOtaSuspend(bool suspended) {gSuspended=suspended;}
+void clockOtaSetTransferHook(ClockOtaTransferHook hook) {gTransferHook=hook;}
 
 void clockOtaEarlyBoot(const char *version) {
   gVersion=version;
