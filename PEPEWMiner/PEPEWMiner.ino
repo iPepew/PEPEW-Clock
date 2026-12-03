@@ -756,10 +756,16 @@ void logWindowComparison(uint32_t requestedMs) {
   if(!elapsed)return;
   const double localHps=(double)hashes*1000.0/(double)elapsed;
   const double poolEstimateHps=acceptedWire*65536.0*1000.0/(double)elapsed;
-  SdTrace::event("COMPARE\trequested_ms=%lu\tactual_ms=%llu\thashes=%llu\taccepted_wire=%.12g\tlocal_hps=%.5f\tpool_est_hps=%.5f\tratio=%.5f",
+  // The Lab Pool accounting model credits ~65535x more work per accepted
+  // share than this miner's 0xFFFF target convention. Preserve both units:
+  // pool_est_hps matches the pool display; pool_target_hps is directly
+  // comparable with the local nonce-computation counter. Even the latter
+  // varies with luck, lost ACKs, stale jobs and rejected shares.
+  const double poolTargetHps=poolEstimateHps/65535.0;
+  SdTrace::event("COMPARE\trequested_ms=%lu\tactual_ms=%llu\thashes=%llu\taccepted_wire=%.12g\tlocal_hps=%.5f\tpool_est_hps=%.5f\tpool_target_hps=%.5f\tnormalized_ratio=%.5f\tmodel_scale=65535",
       (unsigned long)requestedMs,(unsigned long long)elapsed,
       (unsigned long long)hashes,acceptedWire,localHps,poolEstimateHps,
-      localHps>0?poolEstimateHps/localHps:0);
+      poolTargetHps,localHps>0?poolTargetHps/localHps:0.0);
 }
 
 // -------------------------- Live PEPEW market data from CoinPaprika
