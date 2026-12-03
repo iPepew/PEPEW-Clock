@@ -170,8 +170,6 @@ void miningTask(void*) {
       uint32_t start=millis();
       pow_prepare(headerLocal); // NEVER called by the networking task after startup.
       seenGeneration=snapshot.generation;nextNonce=esp_random();
-      Serial.printf("[HASH] work generation=%lu matrix=%lums core=%d\n",
-         (unsigned long)seenGeneration,(unsigned long)(millis()-start),xPortGetCoreID());
       SerialTrace::event("WORK_START\tgen=%lu\tmatrix_ms=%lu\tcore=%d",
         (unsigned long)seenGeneration,(unsigned long)(millis()-start),xPortGetCoreID());
     }
@@ -571,8 +569,6 @@ bool newJob(cJSON *p) {
   for(int i=0;i<36;i+=4) std::reverse(h+i,h+i+4);
   std::reverse(h+68,h+72);std::reverse(h+72,h+76);
   setTarget(nextDiff);jobDiff=nextDiff;
-  Serial.printf("[JOB] new work, pool wire-diff=%.8g, worker=%s\n",
-      nextDiff,worker.c_str());
   job=id;jobTime=tm;
   lastJobAt=millis();
   publishMiningWork(h,target);
@@ -627,9 +623,6 @@ bool request(uint32_t id,const char *method,std::initializer_list<String> args) 
        method,(unsigned long)id,(unsigned)written,(unsigned)packet.length());
     return false;
   }
-  if(!strcmp(method,"mining.submit"))
-    Serial.printf("[TX] submit id=%lu bytes=%u pending=%u gap=%lums\n",
-       (unsigned long)id,(unsigned)written,(unsigned)pendingCount,(unsigned long)submitMinGapMs);
   return true;
 }
 // Match asynchronous share responses to the correct mining.submit ID.
@@ -661,7 +654,6 @@ void message(cJSON *root) {
       nextDiff=cJSON_GetNumberValue(cJSON_GetArrayItem(params,0));
       if(!isfinite(nextDiff)||nextDiff<=0) drop("Bad difficulty");
       else {
-        Serial.printf("[POOL] set_difficulty wire=%.9g\n", nextDiff);
         SerialTrace::event("DIFFICULTY\twire=%.12g",nextDiff);
       }
     } else if(!strcmp(method,"mining.notify")) {
@@ -698,8 +690,6 @@ void message(cJSON *root) {
       outstanding[index].wireDiff,(unsigned long)accepted,(unsigned long)rejected);
     uint32_t elapsed=millis()-outstanding[index].sentAt;
     totalAckLagMs+=elapsed;shareAckCount++;
-    Serial.printf("[RX] submit id=%lu ok=%d latency=%lums pending=%u\n",
-      (unsigned long)id,(int)(ok&&cJSON_IsTrue(res)),(unsigned long)elapsed,(unsigned)pendingCount);
     SerialTrace::event("ACK_LATENCY\tid=%lu\tms=%lu",
       (unsigned long)id,(unsigned long)elapsed);
     clearOutstanding(index);consecutiveReplyTimeouts=0;
@@ -710,8 +700,6 @@ void message(cJSON *root) {
     }
   } else if(id>=3 && id<=2000000000.0 && id==floor(id)) {
     // An ACK that arrives after its 9s timeout used to disappear silently.
-    Serial.printf("[RX] unmatched submit response id=%lu result=%s\n",
-      (unsigned long)id,(ok&&cJSON_IsTrue(res))?"accepted":(!ok?"error":"rejected"));
     SerialTrace::event("UNMATCHED_ACK\tid=%lu\tok=%u",
       (unsigned long)id,(unsigned)(ok&&cJSON_IsTrue(res)));
   }
@@ -726,7 +714,6 @@ void runPool() {
     if(!pool.connect(poolHost.c_str(),poolPort,2500)) {drop("Pool unreachable");return;}
     online=true;lastRx=millis();sessionConnectedAt=lastRx;note("Subscribing");
     SerialTrace::event("CONNECT\tworker=%s\thost=%s\tport=%u",worker.c_str(),poolHost.c_str(),(unsigned)poolPort);
-    Serial.printf("[POOL] connected to %s:%u worker=%s\n",poolHost.c_str(),(unsigned)poolPort,worker.c_str());
     if(!request(1,"mining.subscribe",{"PEPEW-Clock/1.5.6"}))drop("Stratum subscribe TX failed");return;
   }
   // A connected TCP socket may remain half-open with no Stratum handshake/job.
@@ -755,8 +742,6 @@ void runPool() {
   // This avoids expiring an ACK that is already waiting in the socket buffer.
   for(int i=0;i<MAX_OUTSTANDING_SHARES;i++) {
     if(outstanding[i].id!=0 && millis()-outstanding[i].sentAt>SHARE_ACK_TIMEOUT_MS) {
-      Serial.printf("[SHARE] timeout id=%lu age=%lums\n",
-        (unsigned long)outstanding[i].id,(unsigned long)(millis()-outstanding[i].sentAt));
       SerialTrace::event("ACK_TIMEOUT\tid=%lu\tage_ms=%lu",
         (unsigned long)outstanding[i].id,(unsigned long)(millis()-outstanding[i].sentAt));
       shareReplyTimeouts++;consecutiveReplyTimeouts++;replySuccessStreak=0;
