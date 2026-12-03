@@ -19,6 +19,7 @@
   #error "PEPEW Clock: ESP32 Core < 3.3.12 lacks useBuiltinCACertBundle(). Install Espressif esp32 v3.3.13."
 #endif
 #include "clock_ota.h"
+#include "serial_trace.h"
 #include "ota_public_key.h"
 #include "sha256_compat.h"
 #include <WiFi.h>
@@ -184,7 +185,7 @@ bool downloadAndApply(const Manifest &m) {
   struct TransferGuard {
     ~TransferGuard() { if(gTransferHook)gTransferHook(false); }
   } transferGuard;
-  Serial.printf("[OTA-DIAG] transfer prepared heap=%u maxAlloc=%u\n",
+  SerialTrace::event("OTA_MEMORY\tphase=transfer_prepared freeHeap=%u maxAlloc=%u",
     ESP.getFreeHeap(),ESP.getMaxAllocHeap());
   const esp_partition_t *running=esp_ota_get_running_partition();
   WiFiClientSecure net;
@@ -199,7 +200,7 @@ bool downloadAndApply(const Manifest &m) {
   const int receivedLength=https.getSize();
   const uint32_t remaining=ESP.getFreeHeap();
   const uint32_t maxAlloc=ESP.getMaxAllocHeap();
-  Serial.printf("[OTA-DIAG] firmware GET status=%d length=%d expected=%lu elapsed=%lums heap=%u maxAlloc=%u\n",
+  SerialTrace::event("OTA_HTTP\tstage=firmware http=%d length=%d expected=%lu elapsedMs=%lu freeHeap=%u maxAlloc=%u",
     status,receivedLength,(unsigned long)m.size,
     (unsigned long)(millis()-started),remaining,maxAlloc);
   if(status!=HTTP_CODE_OK || receivedLength!=(int)m.size) {
@@ -222,7 +223,7 @@ bool downloadAndApply(const Manifest &m) {
   }
   NetworkClient *stream=https.getStreamPtr();
   pepew_sha256_ctx hash;pepew_sha256_init(&hash);
-  uint8_t buf[2048];uint32_t done=0;
+  uint8_t buf[2048];uint32_t done=0;uint32_t lastProgress=0;
   uint32_t lastGood=millis();bool good=true;
   while(done<m.size) {
     if(gSuspended || WiFi.status()!=WL_CONNECTED) {good=false;break;}
@@ -236,6 +237,14 @@ bool downloadAndApply(const Manifest &m) {
         pepew_sha256_update(&hash,buf,nr);
         if(Update.write(buf,nr)!=(size_t)nr) {good=false;break;}
         done+=(uint32_t)nr;lastGood=millis();
+        // Five reports per megabyte: enough for a diagnostic without
+        // making the hash worker or Serial transport a bottleneck.
+        if(done-lastProgress>=262144U || done==m.size) {
+          lastProgress=done;
+          SerialTrace::event("OTA_PROGRESS\treceived=%lu total=%lu percent=%u freeHeap=%u",
+            (unsigned long)done,(unsigned long)m.size,
+            (unsigned)(done*100UL/m.size),ESP.getFreeHeap());
+        }
       }
     } else if(!stream->connected() || millis()-lastGood>12000) {good=false;break;}
     vTaskDelay(pdMS_TO_TICKS(1));
@@ -260,8 +269,8 @@ bool downloadAndApply(const Manifest &m) {
     Preferences q;if(q.begin("pepew-ota",false)){q.putBool("trial",false);q.end();}
     return false;
   }
-  Serial.printf("[OTA] verified %s (%lu bytes), restarting into new slot\n",
-                m.version.c_str(),(unsigned long)m.size);
+  SerialTrace::event("OTA\tstate=VERIFIED version=%s bytes=%lu sha256=OK signature=OK action=RESTART",
+    m.version.c_str(),(unsigned long)m.size);
   delay(300);ESP.restart();return true;
 }
 
@@ -283,7 +292,7 @@ bool fetchManifestJson(String &json) {
   if(status==HTTP_CODE_OK && length>=0 && length<=2048) json=https.getString();
   char tlsError[160]={};
   if(status!=HTTP_CODE_OK)net.lastError(tlsError,sizeof(tlsError));
-  Serial.printf("[OTA-DIAG] manifest GET status=%d length=%d received=%u elapsed=%lums heap=%u maxAlloc=%u tls=%s\n",
+  SerialTrace::event("OTA_HTTP\tstage=manifest http=%d length=%d received=%u elapsedMs=%lu freeHeap=%u maxAlloc=%u tls=%s",
     status,length,(unsigned)json.length(),(unsigned long)(millis()-started),
     ESP.getFreeHeap(),ESP.getMaxAllocHeap(),tlsError);
   https.end();
@@ -294,25 +303,28 @@ bool fetchManifestJson(String &json) {
   return true;
 }
 bool checkOnce() {
+  SerialTrace::event("OTA_CHECK\tversion=%s wifi=%d suspended=%u partitionsReady=%u epoch=%ld heap=%u maxAlloc=%u",
+    gVersion,(int)WiFi.status(),(unsigned)gSuspended,
+    (unsigned)otaPartitionsReady(),(long)time(nullptr),ESP.getFreeHeap(),ESP.getMaxAllocHeap());
   if(gSuspended || WiFi.status()!=WL_CONNECTED || !otaPartitionsReady())return false;
   if(time(nullptr)<1700000000) {Serial.println("[OTA] clock not synchronized, skipping TLS");return false;}
   String json;
   if(!fetchManifestJson(json))return false;
   // fetchManifestJson's local TLS/HTTP objects have been destructed here.
-  Serial.printf("[OTA-DIAG] post-manifest heap=%u maxAlloc=%u\n",
+  SerialTrace::event("OTA_MEMORY\tphase=manifest_released freeHeap=%u maxAlloc=%u",
     ESP.getFreeHeap(),ESP.getMaxAllocHeap());
   Manifest m;
   if(!parseManifest(json,m)) {Serial.println("[OTA] invalid manifest schema/board");return false;}
-  if(!m.enabled) {Serial.println("[OTA] channel ready; no update published");return true;}
-  if(!newerVersion(m.version)) {Serial.println("[OTA] no newer stable version");return true;}
+  if(!m.enabled) {SerialTrace::event("OTA_CHECK\tresult=CHANNEL_DISABLED");return true;}
+  if(!newerVersion(m.version)) {SerialTrace::event("OTA_CHECK\tresult=UP_TO_DATE current=%s remote=%s",gVersion,m.version.c_str());return true;}
   if(m.size<100000 || m.size>kMaxImageSize || !validHex(m.sha,64) ||
      !m.url.startsWith(kReleasePrefix) || !m.url.endsWith(".bin") ||
      m.url.indexOf('@')>=0 || m.url.indexOf('?')>=0) {
     Serial.println("[OTA] unsafe/incompatible update fields");return false;
   }
   if(!signedManifest(m)) {Serial.println("[OTA] MANIFEST SIGNATURE INVALID");return false;}
-  Serial.printf("[OTA] signed update v%s available (%lu bytes)\n",
-                m.version.c_str(),(unsigned long)m.size);
+  SerialTrace::event("OTA_CHECK\tresult=SIGNED_UPDATE_AVAILABLE current=%s remote=%s bytes=%lu signature=ECDSA_P256_VALID",
+    gVersion,m.version.c_str(),(unsigned long)m.size);
   return downloadAndApply(m);
 }
 void otaTask(void *) {
@@ -380,7 +392,8 @@ void clockOtaStart() {
   }
   if(!gTask && xTaskCreatePinnedToCore(otaTask,"pepew_ota",20480,nullptr,1,&gTask,0)!=pdPASS)
     Serial.println("[OTA] background task creation failed");
-  else Serial.printf("[OTA] watching %s on GitHub; first check in 3 minutes\n",kChannel);
+  else SerialTrace::event("OTA\tstate=WATCHING channel=%s firstCheckMs=%lu successIntervalMs=%lu failureRetryMs=%lu",
+    kChannel,(unsigned long)kFirstCheckMs,(unsigned long)kCheckIntervalMs,(unsigned long)kRetryIntervalMs);
 }
 
 void clockOtaFatalBootFailure() {
