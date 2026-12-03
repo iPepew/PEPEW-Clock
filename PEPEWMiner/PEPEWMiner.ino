@@ -26,6 +26,7 @@
 #include "pepew_icons.h"
 #include "clock_ota.h"
 #include "serial_trace.h"
+#include "miner_snapshot.h"
 #include <esp_ota_ops.h>
 #include <esp_heap_caps.h>
 #include <ctype.h>
@@ -102,7 +103,7 @@ static QueueHandle_t shareQueue=nullptr;
 static TaskHandle_t miningTaskHandle=nullptr;
 static uint64_t workerHashes=0;
 static uint32_t workerLastHashAt=0, workerFound=0, workerQueueDropped=0;
-struct MinerSnapshot { uint64_t hashes; uint32_t lastHashAt, found, queueDropped; };
+// MinerSnapshot is declared in miner_snapshot.h before Arduino-generated prototypes.
 MinerSnapshot readMinerSnapshot() {
   MinerSnapshot out={};
   portENTER_CRITICAL(&miningMux);
