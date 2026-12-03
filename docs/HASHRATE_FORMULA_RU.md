@@ -24,7 +24,7 @@ D_wire = D_effective × 65536
 D_effective = D_wire / 65536
 ```
 
-**655536 из истории изменений Foztor v1.4.8 следует считать опечаткой:** воспроизводимые формулы пула и фактическое `mining.set_difficulty` используют 65536. Это НЕ дополнительный множитель, который нужно применять к уже рассчитанному `H_pool`.
+**Для PEPEW Clock установлен множитель сложности 65536 = 2^16.** Значение `655536` не используется ни для Stratum-сложности, ни для оценки хешрейта. Не применяйте множитель второй раз к уже рассчитанному `H_pool`.
 
 Проверка по журналу PEPEW Clock v1.5.8:
 
@@ -125,7 +125,5 @@ v1.5.9 улучшает раздельную диагностику, а не и�
 - [Edison Pool — конфигурация масштаба сложности](https://github.com/edisontw/pool-pepepow/blob/main/apps/pool-core/config.py)
 - [Edison Pool — Stratum target](https://github.com/edisontw/pool-pepepow/blob/main/apps/pool-core/stratum_ingress.py)
 - [PEPEW Clock — собственный код и вычисление порога](../PEPEWMiner/PEPEWMiner.ino)
-- [PEPEW HooHash V110 — спецификация заголовка и кодировки](https://github.com/MattF42/PePe-core/blob/master/doc/hoohash_spec.md)
-- [Foztor — история релизов `hoo_cpu / hoo_gpu`](https://htn.foztor.net/)
 
 Другие проекты использовались **только для анализа протоколов и модели**, сторонний код в v1.5.9 не переносился.
