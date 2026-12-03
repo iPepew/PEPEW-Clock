@@ -17,7 +17,7 @@ inline void setVerbose(bool enabled) {verboseFlag()=enabled;}
 
 inline void event(const char *format, ...) {
   if(!format)return;
-  char message[256];
+  char message[384];
   va_list ap;va_start(ap,format);
   vsnprintf(message,sizeof(message),format,ap);
   va_end(ap);
