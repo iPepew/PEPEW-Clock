@@ -237,18 +237,36 @@ bool downloadAndApply(const Manifest &m) {
 }
 
 bool checkOnce() {
-  if(gSuspended || WiFi.status()!=WL_CONNECTED || !otaPartitionsReady())return false;
-  if(time(nullptr)<1700000000) {Serial.println("[OTA] clock not synchronized, skipping TLS");return false;}
+  const int wifi=(int)WiFi.status();
+  const time_t epoch=time(nullptr);
+  Serial.printf("[OTA-DIAG] begin uptime=%lu wifi=%d heap=%u maxAlloc=%u epoch=%ld suspended=%d partitions=%d\\n",
+    (unsigned long)millis(),wifi,ESP.getFreeHeap(),ESP.getMaxAllocHeap(),
+    (long)epoch,(int)gSuspended,(int)otaPartitionsReady());
+  if(gSuspended || wifi!=WL_CONNECTED || !otaPartitionsReady())return false;
+  if(epoch<1700000000) {Serial.println("[OTA] clock not synchronized, skipping TLS");return false;}
+  IPAddress resolved;
+  const uint32_t dnsStart=millis();
+  const bool dnsOk=WiFi.hostByName("raw.githubusercontent.com",resolved);
+  Serial.printf("[OTA-DIAG] DNS ok=%d ip=%s elapsed=%lu ms heap=%u\\n",
+    (int)dnsOk,resolved.toString().c_str(),(unsigned long)(millis()-dnsStart),ESP.getFreeHeap());
+  if(!dnsOk)return false;
   WiFiClientSecure net;
   net.useBuiltinCACertBundle();
   HTTPClient https;
-  https.setConnectTimeout(5000);https.setTimeout(6000);
-  if(!https.begin(net,kManifestUrl))return false;
+  https.setConnectTimeout(8000);https.setTimeout(10000);
+  if(!https.begin(net,kManifestUrl)) {Serial.println("[OTA-DIAG] HTTPS begin failed");return false;}
+  const uint32_t httpStart=millis();
   int status=https.GET();
+  const int contentLength=https.getSize();
   String json;
-  if(status==HTTP_CODE_OK && https.getSize()<=2048)json=https.getString();
+  if(status==HTTP_CODE_OK && contentLength>=0 && contentLength<=2048)json=https.getString();
+  char tlsError[256]={0};
+  if(status!=HTTP_CODE_OK)net.lastError(tlsError,sizeof(tlsError));
+  Serial.printf("[OTA-DIAG] GET status=%d length=%d received=%u elapsed=%lu ms heap=%u maxAlloc=%u tls=%s\\n",
+    status,contentLength,(unsigned)json.length(),(unsigned long)(millis()-httpStart),
+    ESP.getFreeHeap(),ESP.getMaxAllocHeap(),tlsError);
   https.end();
-  if(status!=HTTP_CODE_OK || json.isEmpty()) {Serial.printf("[OTA] manifest unavailable HTTP=%d\n",status);return false;}
+  if(status!=HTTP_CODE_OK || json.isEmpty()) {Serial.printf("[OTA] manifest unavailable HTTP=%d\\n",status);return false;}
   Manifest m;
   if(!parseManifest(json,m)) {Serial.println("[OTA] invalid manifest schema/board");return false;}
   if(!m.enabled) {Serial.println("[OTA] channel ready; no update published");return true;}
