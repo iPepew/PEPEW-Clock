@@ -295,9 +295,21 @@ void logShareFlow() {
 
 void serialCommand(const char *cmd) {
   if(!strcmp(cmd,"HELP")) {
-    SerialTrace::event("COMMAND\thelp=HELP|STATUS|DEVICE TFT|DEVICE HEADLESS|DEVICE STATUS|LOG NORMAL|LOG VERBOSE");
+    SerialTrace::event("COMMAND\thelp=HELP|STATUS|FLOW|PACE SAFE|PACE FAST|DEVICE TFT|DEVICE HEADLESS|DEVICE STATUS|LOG NORMAL|LOG VERBOSE");
   } else if(!strcmp(cmd,"STATUS") || !strcmp(cmd,"DEVICE STATUS")) {
     logSystemStatus("usb_command");
+  } else if(!strcmp(cmd,"FLOW")) {
+    logShareFlow();
+  } else if(!strcmp(cmd,"PACE FAST")) {
+    pacingFloorMs=1200U;pacingCeilMs=3000U;submitMinGapMs=pacingFloorMs;
+    pacingFast=true;replySuccessStreak=0;
+    SerialTrace::event("PACE\tmode=FAST gapMs=%lu capMs=%lu usbOnly=1",
+        (unsigned long)submitMinGapMs,(unsigned long)pacingCeilMs);
+  } else if(!strcmp(cmd,"PACE SAFE")) {
+    pacingFloorMs=SHARE_MIN_GAP_FLOOR_MS;pacingCeilMs=SHARE_MIN_GAP_CEIL_MS;
+    submitMinGapMs=pacingFloorMs;pacingFast=false;replySuccessStreak=0;
+    SerialTrace::event("PACE\tmode=SAFE gapMs=%lu capMs=%lu usbOnly=1",
+        (unsigned long)submitMinGapMs,(unsigned long)pacingCeilMs);
   } else if(!strcmp(cmd,"LOG VERBOSE")) {
     SerialTrace::setVerbose(true);
     SerialTrace::event("COMMAND\tloglevel=VERBOSE; full work headers, 1s samples and comparisons");
@@ -622,6 +634,12 @@ bool newJob(cJSON *p) {
 void drop(const char *reason) {
   SerialTrace::event("DISCONNECT\treason=%s\tA=%lu\tR=%lu\tsent=%lu",
     reason,(unsigned long)accepted,(unsigned long)rejected,(unsigned long)submittedShares);
+  discardedInflight+=(uint32_t)pendingCount;
+  SerialTrace::event("LINK_DROP\tinflightAbandoned=%u totalAbandoned=%lu buffered=%u byteAgeMs=%lu frameAgeMs=%lu",
+    (unsigned)pendingCount,(unsigned long)discardedInflight,
+    (unsigned)(shareQueue?uxQueueMessagesWaiting(shareQueue):0U),
+    (unsigned long)(lastRxByteAt?millis()-lastRxByteAt:0U),
+    (unsigned long)(lastRxFrameAt?millis()-lastRxFrameAt:0U));
   pool.stop();online=authorized=subscribed=active=false;pauseMining();
   for(auto &slot:outstanding) slot.id=0;pendingCount=0;consecutiveReplyTimeouts=0;
   // Preserve adaptive pacing through reconnects. Previous versions reset it
@@ -689,7 +707,14 @@ void message(cJSON *root) {
         SerialTrace::event("DIFFICULTY\twire=%.12g",nextDiff);
       }
     } else if(!strcmp(method,"mining.notify")) {
+      // Observe clean_jobs; no change to job validity in the diagnostic build.
+      const cJSON *clean=cJSON_GetArrayItem(params,8);
+      if(cJSON_IsTrue(clean))notifyClean++;else notifyKeep++;
       active=newJob(params);if(!active)pauseMining();
+      SerialTrace::event("NOTIFY\tclean=%u totalClean=%lu totalKeep=%lu queue=%u",
+        (unsigned)cJSON_IsTrue(clean),(unsigned long)notifyClean,
+        (unsigned long)notifyKeep,
+        (unsigned)(shareQueue?uxQueueMessagesWaiting(shareQueue):0U));
       note(active?"Job received":"Unsupported job");
     } else if(!strcmp(method,"mining.set_extranonce")) drop("New subscription");
     return;
@@ -727,11 +752,12 @@ void message(cJSON *root) {
     clearOutstanding(index);consecutiveReplyTimeouts=0;
     if(++replySuccessStreak>=12) {
       replySuccessStreak=0;
-      if(submitMinGapMs>SHARE_MIN_GAP_FLOOR_MS)
-        submitMinGapMs=std::max(SHARE_MIN_GAP_FLOOR_MS,submitMinGapMs-250U);
+      if(submitMinGapMs>pacingFloorMs)
+        submitMinGapMs=std::max(pacingFloorMs,submitMinGapMs-250U);
     }
   } else if(id>=3 && id<=2000000000.0 && id==floor(id)) {
     // An ACK that arrives after its 9s timeout used to disappear silently.
+    unmatchedAcks++;
     SerialTrace::event("UNMATCHED_ACK\tid=%lu\tok=%u",
       (unsigned long)id,(unsigned)(ok&&cJSON_IsTrue(res)));
   }
@@ -761,10 +787,12 @@ void runPool() {
   int readCount=0;
   while(pool.available()&&readCount++<1024) {
     int ch=pool.read();if(ch<0)break;
+    ++rxByteCount;lastRxByteAt=millis();
     if(ch=='\n') {
       cJSON *doc=cJSON_Parse(line.c_str());line="";
       if(!doc){drop("Invalid JSON");return;}
-      lastRx=millis();message(doc);cJSON_Delete(doc);
+      lastRx=millis();lastRxFrameAt=lastRx;++rxFrameCount;
+      message(doc);cJSON_Delete(doc);
       if(!online)return;
     } else if(ch!='\r') {
       if(line.length()>=16384||!line.concat((char)ch)) {drop("Job too large");return;}
@@ -779,7 +807,7 @@ void runPool() {
         (unsigned long)(millis()-lastRx),(unsigned)pendingCount,
         (unsigned)pool.connected(),WiFi.RSSI());
       shareReplyTimeouts++;consecutiveReplyTimeouts++;replySuccessStreak=0;
-      submitMinGapMs=std::min(SHARE_MIN_GAP_CEIL_MS,submitMinGapMs+750U);
+      submitMinGapMs=std::min(pacingCeilMs,submitMinGapMs+750U);
       clearOutstanding(i);
     }
   }
@@ -1131,6 +1159,7 @@ void loop() {
     // Expensive multi-window summaries run once per minute in NORMAL mode.
     if(SerialTrace::verboseEnabled() || now-lastRateDiag>=60000UL) {
       lastRateDiag=now;
+      logShareFlow();
       logWindowComparison(60000UL);
       logWindowComparison(300000UL);
       logWindowComparison(600000UL);
