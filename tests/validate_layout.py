@@ -25,8 +25,9 @@ checks={
  'Portable double SHA256': '#include "sha256_compat.h"' in s and 'pepew_sha256d(data,size,digest)' in s and 'mbedtls_sha256' not in s,
  'On-device SHA256 self-test': 'bool stratumHashCheck()' in s and 'shaOk=stratumHashCheck()' in s,
  'Firmware version': '#define FW_VERSION "1.5.6"' in s,
- 'SD diagnostic include': '#include "sd_diag.h"' in s and 'SdTrace::begin();' in s and 'SdTrace::drain();' in s,
- 'SD memory queue non-blocking': 'SdTrace::event(' in s and 'xQueueSend(queue,&r,0)' in (Path(__file__).resolve().parent.parent/'PEPEWMiner'/'sd_diag.h').read_text(),
+ 'Serial-only diagnostics': '#include "serial_trace.h"' in s and 'SerialTrace::event(' in s and 'SdTrace' not in s,
+ 'No SD logging code in firmware': '#include <SD.h>' not in s and 'sd_diag.h' not in s and 'SD.begin' not in s and not (Path(__file__).resolve().parent.parent/'PEPEWMiner'/'sd_diag.h').exists(),
+ 'Serial diagnostic no SD library': '#include <SD.h>' not in (Path(__file__).resolve().parent.parent/'PEPEWMiner'/'serial_trace.h').read_text(),
  'Pool comparison windows': all('logWindowComparison('+str(t)+'UL)' in s for t in (60000,300000,600000)),
  'Lifetime wall-clock audit': '[HASH-AUDIT] uptime=' in s and 'lifetimeHashesHps' in s,
  'Signed release candidate marker': 'signed OTA release candidate' in s,
@@ -47,7 +48,7 @@ checks.update({
  'Stratum paced sends': 'SHARE_MIN_GAP_FLOOR_MS=1800U' in s and 'SHARE_MIN_GAP_CEIL_MS=3000U' in s and 'if(pendingCount>=MAX_OUTSTANDING_SHARES)return;' in s,
  'Pace survives disconnect': 'replySuccessStreak=0;submitMinGapMs=SHARE_MIN_GAP_FLOOR_MS;' not in s and 'submitMinGapMs=std::min(SHARE_MIN_GAP_CEIL_MS,submitMinGapMs+500U)' in s,
  'Socket ACK parsed before timeout': s.index('while(pool.available()&&readCount++<1024)') < s.index('if(consecutiveReplyTimeouts>=MAX_CONSECUTIVE_ACK_TIMEOUTS)'),
- 'USB share comparisons without SD card': 'if(!SdTrace::active())return;' not in s and 'UNMATCHED_ACK' in s,
+ 'USB share comparisons with no SD subsystem': 'SerialTrace::event("COMPARE' in s and 'UNMATCHED_ACK' in s,
  'Handshake timeout avoids 3-minute stall': 'millis()-sessionConnectedAt>20000U' in s,
  'Stratum ACK telemetry': '[RX] submit id=' in s and '[TX] submit id=' in s,
  'OTA cautious software recovery': 'esp_ota_set_boot_partition(old)' in ota and 'clockOtaHealthTick' in ota,
@@ -55,7 +56,7 @@ checks.update({
  'No parallel market quote during OTA': 'priceFetching=true;' in s and 'if(!otaTransferRequested) fetchPrice();' in s,
  'Measured and share-derived TFT display modes': 'showPoolEstimate=!showPoolEstimate;' in s and 'P share-derived MH/s' in s and 'poolRateMhs=' in s,
  'OTA detailed heap diagnostics': '[OTA-DIAG] firmware GET status=' in ota and 'requiredFree=50000' in ota,
- 'SD queue shrinks without card': 'kSerialOnlyQueueLen=24' in (Path(__file__).resolve().parent.parent/'PEPEWMiner'/'sd_diag.h').read_text(),
+ 'No SD heap allocation': 'SD.begin' not in s and 'SdTrace::begin' not in s,
 })
 for k,v in checks.items():print(('PASS' if v else 'FAIL')+'  '+k)
 assert all(checks.values())
