@@ -1,4 +1,4 @@
-// PEPEW Clock 1.5.8 signed OTA release candidate — ESP32-S3 N16R8 + 2.8" ILI9341 320x240
+// PEPEW Clock 1.5.9 original Stratum diagnostics candidate — ESP32-S3 N16R8 + 2.8" ILI9341 320x240
 // Based on the PEPEW Miner v1.2 working Stratum/HooHash experimental source.
 // GPL-3.0-or-later. This is a TEST BUILD; do not mass distribute before validation.
 #include <Arduino.h>
@@ -31,7 +31,7 @@
 #include <esp_heap_caps.h>
 #include <ctype.h>
 
-#define FW_VERSION "1.5.8"
+#define FW_VERSION "1.5.9"
 // The WORKING wiring verified with v1.4.x. DO NOT use the old v1.2 ZIP pin order.
 #define TFT_CS   10
 #define TFT_RST  11
@@ -81,6 +81,9 @@ static const uint8_t MAX_CONSECUTIVE_ACK_TIMEOUTS = 3;
 static const uint32_t SHARE_ACK_TIMEOUT_MS=9000U;
 static const uint32_t SHARE_MIN_GAP_FLOOR_MS=2500U;
 static const uint32_t SHARE_MIN_GAP_CEIL_MS=5000U;
+// Optional USB-only experiment; SAFE preserves the original 1.5.8 pacing.
+uint32_t pacingFloorMs=SHARE_MIN_GAP_FLOOR_MS, pacingCeilMs=SHARE_MIN_GAP_CEIL_MS;
+bool pacingFast=false;
 uint32_t submitMinGapMs=SHARE_MIN_GAP_FLOOR_MS;
 uint32_t shareTxFailures=0, shareAckCount=0, totalAckLagMs=0;
 uint8_t replySuccessStreak=0;
@@ -89,6 +92,9 @@ uint8_t pendingCount = 0;
 uint32_t lastSubmitAt=0, lastReplyAt=0, lastJobAt=0;
 uint32_t shareReplyTimeouts=0, consecutiveReplyTimeouts=0, staleCandidates=0;
 uint32_t submittedShares=0;
+// Counters never imply pool credit: only a matching positive ACK does.
+uint32_t discardedInflight=0, unmatchedAcks=0, rxByteCount=0, rxFrameCount=0;
+uint32_t lastRxByteAt=0, lastRxFrameAt=0, notifyClean=0, notifyKeep=0;
 uint32_t lastRateDiag=0;
 uint32_t lastTftRecovery=0, lastUiTick=0, lastWifiTick=0;
 bool authorized=false, subscribed=false, active=false, online=false, configure=false, healthy=false;
@@ -259,6 +265,32 @@ void logSystemStatus(const char *why) {
     ESP.getMaxAllocHeap(),ESP.getFreePsram(),(int)WiFi.status(),
     (WiFi.status()==WL_CONNECTED)?WiFi.RSSI():0,(int)online,
     stratumWorker.length()?stratumWorker.c_str():"not_configured");
+}
+
+void logShareFlow() {
+  const MinerSnapshot snapshot=readMinerSnapshot();
+  const uint32_t queueDepth=shareQueue?(uint32_t)uxQueueMessagesWaiting(shareQueue):0U;
+  const int64_t unknownFound=(int64_t)snapshot.found-(int64_t)submittedShares
+      -(int64_t)staleCandidates-(int64_t)snapshot.queueDropped-(int64_t)queueDepth;
+  const int64_t unknownSent=(int64_t)submittedShares-(int64_t)accepted
+      -(int64_t)rejected-(int64_t)shareReplyTimeouts
+      -(int64_t)discardedInflight-(int64_t)pendingCount;
+  const uint32_t now=millis();
+  SerialTrace::event("FLOW_FOUND\tfound=%lu sent=%lu stale=%lu queue=%lu queueDropped=%lu unknown=%lld",
+      (unsigned long)snapshot.found,(unsigned long)submittedShares,
+      (unsigned long)staleCandidates,(unsigned long)queueDepth,
+      (unsigned long)snapshot.queueDropped,(long long)unknownFound);
+  SerialTrace::event("FLOW_NET\tsent=%lu accepted=%lu rejected=%lu ackTimeout=%lu abandoned=%lu inflight=%u unmatchedAck=%lu unknown=%lld",
+      (unsigned long)submittedShares,(unsigned long)accepted,(unsigned long)rejected,
+      (unsigned long)shareReplyTimeouts,(unsigned long)discardedInflight,
+      (unsigned)pendingCount,(unsigned long)unmatchedAcks,(long long)unknownSent);
+  SerialTrace::event("FLOW_RX\tbytes=%lu frames=%lu byteAgeMs=%lu frameAgeMs=%lu wifi=%u socket=%u gapMs=%lu pace=%s clean=%lu keep=%lu",
+      (unsigned long)rxByteCount,(unsigned long)rxFrameCount,
+      (unsigned long)(lastRxByteAt?now-lastRxByteAt:0U),
+      (unsigned long)(lastRxFrameAt?now-lastRxFrameAt:0U),
+      (unsigned)(WiFi.status()==WL_CONNECTED),(unsigned)pool.connected(),
+      (unsigned long)submitMinGapMs,pacingFast?"FAST":"SAFE",
+      (unsigned long)notifyClean,(unsigned long)notifyKeep);
 }
 
 void serialCommand(const char *cmd) {
@@ -714,7 +746,7 @@ void runPool() {
     if(!pool.connect(poolHost.c_str(),poolPort,2500)) {drop("Pool unreachable");return;}
     online=true;lastRx=millis();sessionConnectedAt=lastRx;note("Subscribing");
     SerialTrace::event("CONNECT\tworker=%s\thost=%s\tport=%u",stratumWorker.c_str(),poolHost.c_str(),(unsigned)poolPort);
-    if(!request(1,"mining.subscribe",{"PEPEW-Clock/1.5.8"}))drop("Stratum subscribe TX failed");return;
+    if(!request(1,"mining.subscribe",{"PEPEW-Clock/1.5.9"}))drop("Stratum subscribe TX failed");return;
   }
   // A connected TCP socket may remain half-open with no Stratum handshake/job.
   // Avoid the 180-second "Subscribing" stall observed in v1.5.1 logs.
