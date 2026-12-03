@@ -49,7 +49,7 @@ checks.update({
  'Pool displays versioned worker': 'stratumWorker=worker+"-v" FW_VERSION;' in s and 'wallet+"."+stratumWorker,poolPassword' in s and 'wallet+"."+stratumWorker,job,extra2,jobTime,hex' in s,
  'Silent Stratum session recovery': 'POOL_STALL\\t' in s and 'millis()-lastRx>=20000UL' in s and 'ACK_TIMEOUT_NO_RX' in s,
  'Adaptive pacing raises after missing ACK': 'submitMinGapMs+750U' in s and 'submitMinGapMs-250U' in s,
- 'Pace survives disconnect': 'replySuccessStreak=0;submitMinGapMs=SHARE_MIN_GAP_FLOOR_MS;' not in s and 'submitMinGapMs=std::min(SHARE_MIN_GAP_CEIL_MS,submitMinGapMs+500U)' in s,
+ 'Pace survives disconnect': 'replySuccessStreak=0;submitMinGapMs=SHARE_MIN_GAP_FLOOR_MS;' not in s and 'submitMinGapMs=std::min(SHARE_MIN_GAP_CEIL_MS,submitMinGapMs+750U)' in s,
  'Socket ACK parsed before timeout': s.index('while(pool.available()&&readCount++<1024)') < s.index('if(consecutiveReplyTimeouts>=MAX_CONSECUTIVE_ACK_TIMEOUTS)'),
  'USB share comparisons with no SD subsystem': 'SerialTrace::event("COMPARE' in s and 'UNMATCHED_ACK' in s,
  'Handshake timeout avoids 3-minute stall': 'millis()-sessionConnectedAt>20000U' in s,
