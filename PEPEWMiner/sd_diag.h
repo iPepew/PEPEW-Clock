@@ -1,5 +1,5 @@
 #pragma once
-// PEPEW Clock 1.5.5 experimental SD diagnostics.
+// PEPEW Clock 1.5.6 experimental SD diagnostics.
 // SD and TFT share SPI; only the Arduino loop calls drain(), so bus access
 // is serialized with display drawing. Producers enqueue without SD I/O.
 #include <Arduino.h>
@@ -15,6 +15,7 @@ constexpr int kSdCs=16;
 constexpr int kSdMiso=15;
 constexpr uint32_t kSdHz=8000000;
 constexpr size_t kQueueLen=96;
+constexpr size_t kSerialOnlyQueueLen=24; // Preserve ~17 KB heap without a microSD card.
 struct Record {
   uint32_t uptimeMs;
   uint32_t unixSeconds;
@@ -41,29 +42,33 @@ inline void event(const char *format, ...) {
     __atomic_fetch_add(&failedEntries,1U,__ATOMIC_RELAXED);
 }
 inline bool begin() {
-  queue=xQueueCreate(kQueueLen,sizeof(Record));
-  if(!queue) {Serial.println("[SD] queue allocation failed");return false;}
   // SPI.begin(SCK, MISO, MOSI, TFT_CS) has already run in setup().
   // Select lines for TFT and SD must be wired independently.
   pinMode(kSdCs,OUTPUT);digitalWrite(kSdCs,HIGH);
-  if(!SD.begin(kSdCs,SPI,kSdHz)) {
-    Serial.println("[SD] card mount failed; mining continues without logging");
+  const bool cardMounted=SD.begin(kSdCs,SPI,kSdHz);
+  // A 96-element queue consumed ~22 KB even when no microSD was mounted.
+  // Keep the Serial trace, but use a smaller queue on SD-less clocks.
+  queue=xQueueCreate(cardMounted?kQueueLen:kSerialOnlyQueueLen,sizeof(Record));
+  if(!queue) {Serial.println("[SD] queue allocation failed");return false;}
+  if(!cardMounted) {
+    Serial.printf("[SD] mount failed; USB serial logging active (%u entries)\n",
+                  (unsigned)kSerialOnlyQueueLen);
     return false;
   }
   bool nameFound=false;
   for(unsigned n=0;n<1000;n++) {
-    snprintf(fileName,sizeof(fileName),"/P155_%03u.LOG",n);
+    snprintf(fileName,sizeof(fileName),"/P156_%03u.LOG",n);
     if(!SD.exists(fileName)) {nameFound=true;break;}
   }
   if(!nameFound) {Serial.println("[SD] no unused log filename");return false;}
   file=SD.open(fileName,FILE_WRITE);
   if(!file) {Serial.println("[SD] unable to open log");return false;}
-  file.println("# PEPEW Clock 1.5.5 SD diagnostic log");
+  file.println("# PEPEW Clock 1.5.6 SD diagnostic log");
   file.println("# columns: uptime_ms<TAB>unix_seconds<TAB>event");
   file.flush();
   ready=true;lastFlush=millis();
   Serial.printf("[SD] log ready %s\n",fileName);
-  event("BOOT\tfirmware=1.5.5\tSD_CS=%d\tSD_MISO=%d",kSdCs,kSdMiso);
+  event("BOOT\tfirmware=1.5.6\tSD_CS=%d\tSD_MISO=%d",kSdCs,kSdMiso);
   return true;
 }
 inline void drain() {
