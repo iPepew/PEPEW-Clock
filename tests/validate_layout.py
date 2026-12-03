@@ -24,7 +24,7 @@ checks={
  'Refined animated pick': 'PEPEW_PICKS[frame]' in s and (Path(__file__).resolve().parent.parent/'assets'/'pick_1.png').exists(),
  'Portable double SHA256': '#include "sha256_compat.h"' in s and 'pepew_sha256d(data,size,digest)' in s and 'mbedtls_sha256' not in s,
  'On-device SHA256 self-test': 'bool stratumHashCheck()' in s and 'shaOk=stratumHashCheck()' in s,
- 'Firmware version': '#define FW_VERSION "1.5.5"' in s,
+ 'Firmware version': '#define FW_VERSION "1.5.6"' in s,
  'SD diagnostic include': '#include "sd_diag.h"' in s and 'SdTrace::begin();' in s and 'SdTrace::drain();' in s,
  'SD memory queue non-blocking': 'SdTrace::event(' in s and 'xQueueSend(queue,&r,0)' in (Path(__file__).resolve().parent.parent/'PEPEWMiner'/'sd_diag.h').read_text(),
  'Pool comparison windows': all('logWindowComparison('+str(t)+'UL)' in s for t in (60000,300000,600000)),
@@ -51,6 +51,11 @@ checks.update({
  'Handshake timeout avoids 3-minute stall': 'millis()-sessionConnectedAt>20000U' in s,
  'Stratum ACK telemetry': '[RX] submit id=' in s and '[TX] submit id=' in s,
  'OTA cautious software recovery': 'esp_ota_set_boot_partition(old)' in ota and 'clockOtaHealthTick' in ota,
+ 'OTA quiescence handshake': 'clockOtaSetTransferHook(otaTransferHook)' in s and 'if(otaTransferRequested)' in s and 'gTransferHook(true)' in ota and 'gTransferHook(false)' in ota,
+ 'No parallel market quote during OTA': 'priceFetching=true;' in s and 'if(!otaTransferRequested) fetchPrice();' in s,
+ 'Measured and share-derived TFT display modes': 'showPoolEstimate=!showPoolEstimate;' in s and 'P share-derived MH/s' in s and 'poolRateMhs=' in s,
+ 'OTA detailed heap diagnostics': '[OTA-DIAG] firmware GET status=' in ota and 'requiredFree=50000' in ota,
+ 'SD queue shrinks without card': 'kSerialOnlyQueueLen=24' in (Path(__file__).resolve().parent.parent/'PEPEWMiner'/'sd_diag.h').read_text(),
 })
 for k,v in checks.items():print(('PASS' if v else 'FAIL')+'  '+k)
 assert all(checks.values())
