@@ -18,7 +18,7 @@ checks={
  'Job generation matching': 'candidate.generation!=activeGeneration()' in s,
  'Three consecutive missing ACKs trigger recovery': 'MAX_CONSECUTIVE_ACK_TIMEOUTS = 3' in s and 'consecutiveReplyTimeouts>=MAX_CONSECUTIVE_ACK_TIMEOUTS' in s and 'SHARE_ACK_TIMEOUT_MS=9000U' in s,
  'No network reset of hash counter': 'realRate=0;oneSecondRate=0;' not in s,
- 'Wi-Fi diagnostics': '[POOL] set_difficulty wire=' in s and 'active=%d auth=%d wifi=%d pool=%d' in s,
+ 'Wi-Fi diagnostics': '[POOL] set_difficulty wire=' in s and 'active=%u auth=%u wifi=%u pool=%u' in s,
  'Two independent outstanding submits': 'MAX_OUTSTANDING_SHARES = 2' in s and 'findOutstanding((uint32_t)id)' in s,
  'Frog Price bottom panel': 'tft.drawRGBBitmap(13,206,PEPEW_FROG' in s and 'tft.print("Price")' in s and 'tft.print("PepePow")' not in s,
  'Refined animated pick': 'PEPEW_PICKS[frame]' in s and (Path(__file__).resolve().parent.parent/'assets'/'pick_1.png').exists(),
@@ -29,7 +29,7 @@ checks={
  'No SD logging code in firmware': '#include <SD.h>' not in s and 'sd_diag.h' not in s and 'SD.begin' not in s and not (Path(__file__).resolve().parent.parent/'PEPEWMiner'/'sd_diag.h').exists(),
  'Serial diagnostic no SD library': '#include <SD.h>' not in (Path(__file__).resolve().parent.parent/'PEPEWMiner'/'serial_trace.h').read_text(),
  'Pool comparison windows': all('logWindowComparison('+str(t)+'UL)' in s for t in (60000,300000,600000)),
- 'Lifetime wall-clock audit': '[HASH-AUDIT] uptime=' in s and 'lifetimeHashesHps' in s,
+ 'Lifetime wall-clock audit': 'SerialTrace::event("HASH_AUDIT' in s and 'lifetimeHashesHps' in s,
  'Signed release candidate marker': 'signed OTA release candidate' in s,
  'Independent pool/model estimate': 'poolModelKhs' in s and 'targetModelHps' in s,
  'Mining algorithm unchanged': 'pow_nonce(nonceToHash,digest)' in s,
@@ -57,6 +57,11 @@ checks.update({
  'Measured and share-derived TFT display modes': 'showPoolEstimate=!showPoolEstimate;' in s and 'P share-derived MH/s' in s and 'poolRateMhs=' in s,
  'OTA detailed heap diagnostics': '[OTA-DIAG] firmware GET status=' in ota and 'requiredFree=50000' in ota,
  'No SD heap allocation': 'SD.begin' not in s and 'SdTrace::begin' not in s,
+ 'Device profiles stored in NVS': 'prefs.putUChar("devtype"' in s and 'prefs.getUChar("devtype"' in s and 'DEVICE_HEADLESS' in s,
+ 'USB console commands': all(x in s for x in ('LOG VERBOSE','LOG NORMAL','DEVICE TFT','DEVICE HEADLESS','STATUS')),
+ 'TFT disabled on headless board': 'if(displayEnabled()) {' in s and 'if(configure || !displayEnabled()) return;' in s,
+ 'Normal logging is rate limited': 'now-lastSampleTrace>=10000UL' in s and 'now-lastRateDiag>=60000UL' in s,
+ 'Verbose work trace conditional': 'if(SerialTrace::verboseEnabled()) {' in s,
 })
 for k,v in checks.items():print(('PASS' if v else 'FAIL')+'  '+k)
 assert all(checks.values())
