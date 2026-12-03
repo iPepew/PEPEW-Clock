@@ -24,7 +24,7 @@ checks={
  'Refined animated pick': 'PEPEW_PICKS[frame]' in s and (Path(__file__).resolve().parent.parent/'assets'/'pick_1.png').exists(),
  'Portable double SHA256': '#include "sha256_compat.h"' in s and 'pepew_sha256d(data,size,digest)' in s and 'mbedtls_sha256' not in s,
  'On-device SHA256 self-test': 'bool stratumHashCheck()' in s and 'shaOk=stratumHashCheck()' in s,
- 'Firmware version': '#define FW_VERSION "1.5.6"' in s,
+ 'Firmware version': '#define FW_VERSION "1.5.7"' in s,
  'Serial-only diagnostics': '#include "serial_trace.h"' in s and 'SerialTrace::event(' in s and 'SdTrace' not in s,
  'No SD logging code in firmware': '#include <SD.h>' not in s and 'sd_diag.h' not in s and 'SD.begin' not in s and not (Path(__file__).resolve().parent.parent/'PEPEWMiner'/'sd_diag.h').exists(),
  'Serial diagnostic no SD library': '#include <SD.h>' not in (Path(__file__).resolve().parent.parent/'PEPEWMiner'/'serial_trace.h').read_text(),
