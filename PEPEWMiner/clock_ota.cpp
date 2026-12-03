@@ -1,5 +1,5 @@
 /*
- * PEPEW Clock v1.5.8: signed GitHub Releases OTA for ESP32-S3 N16R8.
+ * PEPEW Clock v1.5.9: signed GitHub Releases OTA for ESP32-S3 N16R8.
  * SHA-256 and signed manifest, HTTPS CA validation, two OTA app slots.
  * The bootloader in standard Arduino core may NOT have automatic crash rollback.
  * This module includes a limited application-level trial/rollback mechanism.
@@ -50,7 +50,7 @@ constexpr uint32_t kCheckIntervalMs = 6UL*60*60*1000; // then every six hours
 constexpr uint32_t kRetryIntervalMs = 30UL*60*1000;
 constexpr uint32_t kHealthWindowMs = 120000;
 constexpr uint32_t kMaxImageSize = 0x300000;     // 3MB per OTA slot
-const char *gVersion = "1.5.8";
+const char *gVersion = "1.5.9";
 volatile bool gSuspended = false;
 bool gTrial = false;
 bool gReady = false;
