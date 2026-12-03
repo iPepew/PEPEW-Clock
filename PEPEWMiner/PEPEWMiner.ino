@@ -26,6 +26,9 @@
 #include "pepew_icons.h"
 #include "clock_ota.h"
 #include "serial_trace.h"
+#include <esp_ota_ops.h>
+#include <esp_heap_caps.h>
+#include <ctype.h>
 
 #define FW_VERSION "1.5.6"
 // The WORKING wiring verified with v1.4.x. DO NOT use the old v1.2 ZIP pin order.
@@ -45,6 +48,18 @@ static const uint16_t BROWN=0xAA20, METAL=0xC618, DARK_METAL=0x630C;
 Adafruit_ILI9341 tft(TFT_CS,TFT_DC,TFT_RST);
 WebServer web(80);
 Preferences prefs;
+// Both display and headless clocks run one binary. On initial upgrade, unknown
+// defaults to the old TFT behaviour; a one-time USB command stores the profile.
+enum DeviceType : uint8_t {DEVICE_UNKNOWN=0,DEVICE_TFT=1,DEVICE_HEADLESS=2};
+DeviceType deviceType=DEVICE_UNKNOWN;
+bool displayEnabled() {return deviceType!=DEVICE_HEADLESS;}
+const char *deviceTypeName() {
+  switch(deviceType) {
+    case DEVICE_TFT:return "TFT_ILI9341";
+    case DEVICE_HEADLESS:return "HEADLESS";
+    default:return "UNSPECIFIED_TFT_COMPAT";
+  }
+}
 WiFiClient pool;
 String ssid, password, wallet, worker, poolHost, poolPassword, line, extra1, extra2, job, jobTime, status, setupKey;
 uint16_t poolPort=39333;
@@ -225,11 +240,88 @@ String htmlEscape(String s) {
   return s;
 }
 void note(const char *s) {
-  if(status != s) {status=s; Serial.println(status);}
+  if(status != s) {
+    status=s;
+    SerialTrace::event("STATE\tmessage=%s",s);
+  }
+}
+
+// USB Serial at 115200 baud. No secrets, no dynamic string allocation.
+// Two physical boards may share one signed binary, but their display cannot
+// reliably be auto-detected over the TFT's write-only SPI connection.
+void logSystemStatus(const char *why) {
+  const esp_partition_t *running=esp_ota_get_running_partition();
+  const uint64_t chip=ESP.getEfuseMac();
+  const uint32_t intFree=heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT);
+  SerialTrace::event("STATUS\twhy=%s fw=%s board=%012llX device=%s otaSlot=%s heap=%u intHeap=%u maxAlloc=%u psramFree=%u wifi=%d rssi=%d pool=%d worker=%s",
+    why,FW_VERSION,(unsigned long long)chip,deviceTypeName(),
+    running?running->label:"unknown",ESP.getFreeHeap(),intFree,
+    ESP.getMaxAllocHeap(),ESP.getFreePsram(),(int)WiFi.status(),
+    (WiFi.status()==WL_CONNECTED)?WiFi.RSSI():0,(int)online,
+    worker.length()?worker.c_str():"not_configured");
+}
+
+void serialCommand(const char *cmd) {
+  if(!strcmp(cmd,"HELP")) {
+    SerialTrace::event("COMMAND\thelp=HELP|STATUS|DEVICE TFT|DEVICE HEADLESS|DEVICE STATUS|LOG NORMAL|LOG VERBOSE");
+  } else if(!strcmp(cmd,"STATUS") || !strcmp(cmd,"DEVICE STATUS")) {
+    logSystemStatus("usb_command");
+  } else if(!strcmp(cmd,"LOG VERBOSE")) {
+    SerialTrace::setVerbose(true);
+    SerialTrace::event("COMMAND\tloglevel=VERBOSE; full work headers, 1s samples and comparisons");
+  } else if(!strcmp(cmd,"LOG NORMAL")) {
+    SerialTrace::setVerbose(false);
+    SerialTrace::event("COMMAND\tloglevel=NORMAL; 10s samples and 60s comparisons");
+  } else if(!strcmp(cmd,"DEVICE TFT") || !strcmp(cmd,"DEVICE HEADLESS")) {
+    const DeviceType next=(!strcmp(cmd,"DEVICE TFT"))?DEVICE_TFT:DEVICE_HEADLESS;
+    if(next==deviceType) {
+      SerialTrace::event("DEVICE\tprofile=%s unchanged",deviceTypeName());
+    } else if(prefs.putUChar("devtype",(uint8_t)next)!=1) {
+      SerialTrace::event("ERROR\tdevice_profile_save_failed");
+    } else {
+      SerialTrace::event("DEVICE\tprofile_saved=%s rebooting_to_apply=1",
+        next==DEVICE_TFT?"TFT_ILI9341":"HEADLESS");
+      Serial.flush();delay(100);ESP.restart();
+    }
+  } else {
+    SerialTrace::event("COMMAND\tunknown=%s; send HELP",cmd);
+  }
+}
+void pollSerialConsole() {
+  static char cmd[48]={};
+  static uint8_t used=0;
+  // Bound console parsing so a burst never delays Stratum processing.
+  for(uint8_t n=0;n<24 && Serial.available()>0;n++) {
+    int ch=Serial.read();
+    if(ch=='\n' || ch=='\r') {
+      if(used) {
+        cmd[used]='\0';
+        for(uint8_t i=0;i<used;i++)cmd[i]=(char)toupper((unsigned char)cmd[i]);
+        serialCommand(cmd);used=0;
+      }
+    } else if(ch>=32 && ch<127) {
+      if(used<sizeof(cmd)-1)cmd[used++]=(char)ch;
+      else used=0;
+    }
+  }
+}
+void logWifiTransition() {
+  static int lastState=-100;
+  const int now=(int)WiFi.status();
+  if(now==lastState)return;
+  lastState=now;
+  if(now==WL_CONNECTED) {
+    SerialTrace::event("WIFI\tconnected=1 ip=%s rssi=%d dBm gateway=%s mac=%s",
+      WiFi.localIP().toString().c_str(),WiFi.RSSI(),
+      WiFi.gatewayIP().toString().c_str(),WiFi.macAddress().c_str());
+  } else {
+    SerialTrace::event("WIFI\tconnected=0 status=%d reconnect=automatic",now);
+  }
 }
 
 // -------------------------- TFT: fixed layout, NO full-screen repaint per second.
 void showSetupScreen() {
+  if(!displayEnabled())return;
   tft.fillScreen(BLACK);
   tft.setTextWrap(false);
   tft.setTextSize(3); tft.setTextColor(YELLOW);tft.setCursor(7,6);tft.print("PEPEW");
@@ -291,6 +383,7 @@ void drawClock(bool force=false) {
   tft.fillCircle(157,105,4,PURPLE_EDGE);
 }
 void drawPick(int frame,bool moving) {
+  if(!displayEnabled())return;
   if(!moving)frame=1; // Stable natural pose when mining is paused.
   if(frame<0 || frame>2)frame=1;
   // Three refined metal/wood pickaxe frames; the rest of the status bar stays intact.
@@ -350,6 +443,7 @@ void drawPrice(bool force=false) {
   tft.print(out);
 }
 void drawHeader() {
+  if(!displayEnabled())return;
   tft.fillScreen(BLACK);tft.setTextWrap(false);
   tft.setTextSize(3);tft.setTextColor(YELLOW);tft.setCursor(7,4);tft.print("PEPEW");
   // Thin kinked top border like chosen concept.
@@ -365,7 +459,7 @@ void drawHeader() {
   lastDisplayA=lastDisplayR=UINT32_MAX;prevRateHundredths=-1;currentPickFrame=255;
 }
 void paintDisplay(bool all=false) {
-  if(configure) return;
+  if(configure || !displayEnabled()) return;
   if(all) drawHeader();
   int level=wifiLevel();
   if(all || prevWifiLevel!=level) {
@@ -836,29 +930,46 @@ bool stratumHashCheck() {
 
 void setup() {
   Serial.begin(115200);delay(150);
-  Serial.println("PEPEW Clock v" FW_VERSION " — signed OTA release candidate (PoW unchanged)");
-  Serial.println("[HASH-AUDIT] boot v1.5.6; two inflight, three consecutive 9s ACK timeouts, 20s handshake timeout, adaptive 1.8-3s pacing");
-  Serial.printf("Reset reason: %d; flash=%u\n",(int)esp_reset_reason(),ESP.getFlashChipSize());
+  SerialTrace::event("BOOT\tproduct=PEPEW_CLOCK firmware=%s serial=USB_CDC baud=115200",FW_VERSION);
+  SerialTrace::event("HARDWARE\tchip=ESP32-S3 flashBytes=%u psramBytes=%u resetReason=%d cpuMhz=%u",
+    ESP.getFlashChipSize(),ESP.getPsramSize(),(int)esp_reset_reason(),ESP.getCpuFreqMHz());
+  SerialTrace::event("MINING\tmethod=HooHash workerCore=1 ackTimeoutMs=9000 maxInflight=2 pacingMs=1800..3000");
+  if(!prefs.begin("pepew",false)) {
+    SerialTrace::event("ERROR\tpreferences_open_failed; profile defaults to TFT compatible");
+  }
+  deviceType=(DeviceType)prefs.getUChar("devtype",DEVICE_UNKNOWN);
+  if(deviceType!=DEVICE_TFT && deviceType!=DEVICE_HEADLESS)deviceType=DEVICE_UNKNOWN;
+  SerialTrace::event("DEVICE\tprofile=%s configured=%u command=DEVICE_TFT_or_DEVICE_HEADLESS",
+    deviceTypeName(),(unsigned)(deviceType!=DEVICE_UNKNOWN));
+  if(deviceType==DEVICE_UNKNOWN)SerialTrace::event("DEVICE\tnote=write_only_SPI_cannot_detect_TFT; use_USB_command_once");
   clockOtaEarlyBoot(FW_VERSION);
   pinMode(0,INPUT_PULLUP);
-  // Keep the validated SPI pin mapping for ILI9341; no SD-card I/O.
-  SPI.begin(TFT_SCK,15,TFT_MOSI,TFT_CS);
-  tft.begin(10000000);tft.setRotation(1);drawHeader();
+  if(displayEnabled()) {
+    SPI.begin(TFT_SCK,15,TFT_MOSI,TFT_CS);
+    tft.begin(10000000);tft.setRotation(1);drawHeader();
+    SerialTrace::event("DISPLAY\ttype=ILI9341 resolution=320x240 SPI_SCK=%d SPI_MOSI=%d CS=%d DC=%d RST=%d",TFT_SCK,TFT_MOSI,TFT_CS,TFT_DC,TFT_RST);
+  } else {
+    SerialTrace::event("DISPLAY\tstatus=disabled device=HEADLESS no_SPI_graphics");
+  }
   healthy=chainCheck();
-  note(healthy?"HooHash self-test OK":"HooHash self-test FAILED");
+  SerialTrace::event("SELFTEST\talgorithm=HooHash result=%s",healthy?"PASS":"FAIL");
   bool shaOk=stratumHashCheck();
-  Serial.println(shaOk?"Stratum SHA256 self-test OK":"Stratum SHA256 self-test FAILED");
+  SerialTrace::event("SELFTEST\talgorithm=Stratum_SHA256 result=%s",shaOk?"PASS":"FAIL");
   healthy=healthy && shaOk;
   if(!healthy) {
-    tft.setCursor(10,155);tft.setTextSize(2);tft.setTextColor(RED);
-    tft.print("HASH TEST FAILED");clockOtaFatalBootFailure();return;
+    if(displayEnabled()) {
+      tft.setCursor(10,155);tft.setTextSize(2);tft.setTextColor(RED);
+      tft.print("HASH TEST FAILED");
+    }
+    SerialTrace::event("FATAL\tselftest_failed=1");
+    clockOtaFatalBootFailure();return;
   }
   // Offline reference benchmark (does not imply pool acceptance).
   uint8_t sample[32];uint32_t count=0;
   int64_t start=esp_timer_get_time();
   do {pow_nonce(count++,sample);delay(1);} while(esp_timer_get_time()-start<1200000);
   benchmarkRate=count*1000000.0/(esp_timer_get_time()-start);
-  Serial.printf("HooHash offline bench: %.2f H/s\n",benchmarkRate);
+  SerialTrace::event("BENCHMARK\talgorithm=HooHash offlineRate=%.2f H/s note=not_pool_hashrate",benchmarkRate);
   line.reserve(4096); // avoid per-character heap churn on repeated Stratum messages
   shareQueue=xQueueCreate(96,sizeof(ShareCandidate));
   hashAuditBeganAt=millis();
@@ -868,7 +979,7 @@ void setup() {
   if(xTaskCreatePinnedToCore(miningTask,"hoohash",12288,nullptr,1,&miningTaskHandle,1)!=pdPASS) {
     healthy=false;note("Mining worker start failed");return;
   }
-  prefs.begin("pepew",false);
+  // Preferences were opened before display initialization to load profile.
   ssid=prefs.getString("ssid","");password=prefs.getString("pass","");
   wallet=prefs.getString("wallet","");
   worker=prefs.getString("worker","esp32");if(!worker.length())worker="esp32";
@@ -888,10 +999,14 @@ void setup() {
     Serial.println("Price background task creation failed");
   clockOtaSetTransferHook(otaTransferHook);
   clockOtaStart();
+  logSystemStatus("startup");
+  SerialTrace::event("COMMAND\thelp=type_HELP_in_serial_monitor; newline_required=1");
   lastTftRecovery=millis();bucketSince=millis();
   if(!configure) paintDisplay(true);
 }
 void loop() {
+  pollSerialConsole();
+  logWifiTransition();
   static uint32_t pressed=0;static bool setupTriggered=false;
   if(digitalRead(0)==LOW) {
     if(!pressed)pressed=millis();
@@ -899,7 +1014,7 @@ void loop() {
       setupTriggered=true;drop("Setup button");startSetup();
     }
   } else {
-    if(pressed && !setupTriggered && !configure &&
+    if(pressed && !setupTriggered && !configure && displayEnabled() &&
        millis()-pressed>=80UL && millis()-pressed<=2200UL) {
       showPoolEstimate=!showPoolEstimate;
       prevRateHundredths=-1;
@@ -946,7 +1061,7 @@ void loop() {
     lastWifiTick=now;WiFi.reconnect();
   }
   // Preventative TFT reinitialization; not a proven fix for hardware SPI failures.
-  if(now-lastTftRecovery>=21600000UL) {
+  if(displayEnabled() && now-lastTftRecovery>=21600000UL) {
     lastTftRecovery=now;tft.begin(10000000);tft.setRotation(1);
     paintDisplay(true);Serial.println("TFT periodic reinit (6h)");
   }
