@@ -1,4 +1,4 @@
-// PEPEW Clock 1.5.5 signed OTA release candidate — ESP32-S3 N16R8 + 2.8" ILI9341 320x240
+// PEPEW Clock 1.5.6 signed OTA release candidate — ESP32-S3 N16R8 + 2.8" ILI9341 320x240
 // Based on the PEPEW Miner v1.2 working Stratum/HooHash experimental source.
 // GPL-3.0-or-later. This is a TEST BUILD; do not mass distribute before validation.
 #include <Arduino.h>
@@ -27,7 +27,7 @@
 #include "clock_ota.h"
 #include "sd_diag.h"
 
-#define FW_VERSION "1.5.5"
+#define FW_VERSION "1.5.6"
 // The WORKING wiring verified with v1.4.x. DO NOT use the old v1.2 ZIP pin order.
 #define TFT_CS   10
 #define TFT_RST  11
@@ -102,6 +102,25 @@ void pauseMining() {
   sharedWork.enabled=false;sharedWork.generation++;
   portEXIT_CRITICAL(&miningMux);
 }
+// Called by clock_ota.cpp on Core 0; only the main loop touches Stratum.
+bool otaTransferHook(bool start) {
+  if(!start) {
+    otaTransferRequested=false;
+    return true;
+  }
+  otaTransferRequested=true;
+  const uint32_t began=millis();
+  while(millis()-began<18000UL) {
+    if(otaTransferReady && !priceFetching) {
+      vTaskDelay(pdMS_TO_TICKS(250));
+      if(!priceFetching) return true;
+    }
+    vTaskDelay(pdMS_TO_TICKS(50));
+  }
+  Serial.printf("[OTA] preparation timeout ready=%d priceBusy=%d\n",
+    (int)otaTransferReady,(int)priceFetching);
+  return false;
+}
 void publishMiningWork(const uint8_t header[76],const uint8_t nextTarget[32]) {
   portENTER_CRITICAL(&miningMux);
   memcpy(sharedWork.header,header,76);
@@ -169,6 +188,15 @@ uint32_t lastMinerStatus=0;
 uint32_t hashAuditBeganAt=0, lastHashAuditAt=0;
 double nextDiff=0, jobDiff=0, realRate=0, benchmarkRate=0;
 double acceptedWireDiffSum=0, rejectedWireDiffSum=0;
+// Local hashes are physical computations; pool H/s is an independent
+// share-difficulty estimate and may diverge due to luck and reporting windows.
+bool showPoolEstimate=false;
+double poolRateMhs=0;
+uint32_t poolRateWindowMs=0;
+// Signalled from the OTA worker on Core 0; the Arduino loop owns TCP shutdown.
+static volatile bool otaTransferRequested=false;
+static volatile bool otaTransferReady=false;
+static volatile bool priceFetching=false;
 // Per-sample counters. The pool estimate is based on accepted share difficulty,
 // NOT on completed nonce hashes. Compare at matching elapsed-time windows.
 struct AuditBucket {uint32_t elapsedMs;uint32_t hashes;double acceptedWire;};
@@ -269,14 +297,18 @@ void drawPick(int frame,bool moving) {
   tft.drawRGBBitmap(3,153,PEPEW_PICKS[frame],PEPEW_PICK_W,PEPEW_PICK_H);
 }
 void drawRate(bool force=false) {
-  int value=(int)lround(realRate*100);
+  // A short BOOT-button press toggles the two explicitly different units.
+  const double displayed=showPoolEstimate?poolRateMhs:realRate;
+  const int value=(int)lround(displayed*100);
   if(!force && value==prevRateHundredths) return;
   prevRateHundredths=value;
   tft.fillRect(45,156,113,29,BLACK);
-  tft.setTextSize(2); tft.setTextColor(CYAN); tft.setCursor(45,160);
-  if(realRate>=1000) tft.print(realRate,0);
-  else tft.print(realRate,2);
-  tft.setTextSize(1);tft.print(" H/s");
+  tft.setTextSize(2);tft.setTextColor(CYAN);tft.setCursor(45,160);
+  tft.print(showPoolEstimate?"P ":"L ");
+  if(showPoolEstimate && poolRateWindowMs<60000UL) tft.print("--");
+  else if(displayed>=1000) tft.print(displayed,0);
+  else tft.print(displayed,2);
+  tft.setTextSize(1);tft.print(showPoolEstimate?" MH/s":" H/s");
 }
 void drawShares(bool force=false) {
   if(force || lastDisplayA!=accepted) {
@@ -355,7 +387,7 @@ void startSetup() {
   Serial.printf("Setup AP PEPEW-Setup password=%s, URL http://192.168.4.1\n",setupKey.c_str());
   if(!webStarted) {
     web.on("/",HTTP_GET,[](){
-      String h=R"HTML(<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PEPEW Clock Setup</title><style>*{box-sizing:border-box}body{margin:0;background:#0c1420;color:#edf4ff;font:16px system-ui,sans-serif;padding:22px}main{max-width:480px;margin:auto;background:#172438;border:1px solid #34465e;border-radius:22px;padding:26px;box-shadow:0 14px 38px #0005}.logo{text-align:center;font-size:38px;font-weight:900;letter-spacing:3px;color:#b9fa57}.sub{text-align:center;color:#afc1d5;margin:4px 0 24px}label{display:block;margin:15px 0 6px;font-weight:600}input,select{width:100%;padding:13px;border-radius:10px;border:1px solid #536a81;background:#0e192a;color:white;font:inherit}small{display:block;color:#b6c8d9;margin-top:6px}button{width:100%;margin-top:25px;border:0;border-radius:12px;padding:15px;background:#b9fa57;color:#17230b;font-size:17px;font-weight:800}</style></head><body><main><div class="logo">PEPEW</div><p class="sub">CLOCK v1.5.5 · Wi-Fi 2.4 GHz</p><form method="POST" action="/save"><label>Wi-Fi SSID</label><input name="s" maxlength="32" required value=")HTML";
+      String h=R"HTML(<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PEPEW Clock Setup</title><style>*{box-sizing:border-box}body{margin:0;background:#0c1420;color:#edf4ff;font:16px system-ui,sans-serif;padding:22px}main{max-width:480px;margin:auto;background:#172438;border:1px solid #34465e;border-radius:22px;padding:26px;box-shadow:0 14px 38px #0005}.logo{text-align:center;font-size:38px;font-weight:900;letter-spacing:3px;color:#b9fa57}.sub{text-align:center;color:#afc1d5;margin:4px 0 24px}label{display:block;margin:15px 0 6px;font-weight:600}input,select{width:100%;padding:13px;border-radius:10px;border:1px solid #536a81;background:#0e192a;color:white;font:inherit}small{display:block;color:#b6c8d9;margin-top:6px}button{width:100%;margin-top:25px;border:0;border-radius:12px;padding:15px;background:#b9fa57;color:#17230b;font-size:17px;font-weight:800}</style></head><body><main><div class="logo">PEPEW</div><p class="sub">CLOCK v1.5.6 · Wi-Fi 2.4 GHz</p><form method="POST" action="/save"><label>Wi-Fi SSID</label><input name="s" maxlength="32" required value=")HTML";
       h+=htmlEscape(ssid);
       h+=R"HTML("><label>Wi-Fi password</label><input name="p" type="password" maxlength="63" autocomplete="new-password"><small>Leave blank to keep the existing password</small><label>PEPEW wallet</label><input name="w" maxlength="80" required value=")HTML";
       h+=htmlEscape(wallet);
@@ -595,7 +627,7 @@ void runPool() {
     online=true;lastRx=millis();sessionConnectedAt=lastRx;note("Subscribing");
     SdTrace::event("CONNECT\tworker=%s\thost=%s\tport=%u",worker.c_str(),poolHost.c_str(),(unsigned)poolPort);
     Serial.printf("[POOL] connected to %s:%u worker=%s\n",poolHost.c_str(),(unsigned)poolPort,worker.c_str());
-    if(!request(1,"mining.subscribe",{"PEPEW-Clock/1.5.5"}))drop("Stratum subscribe TX failed");return;
+    if(!request(1,"mining.subscribe",{"PEPEW-Clock/1.5.6"}))drop("Stratum subscribe TX failed");return;
   }
   // A connected TCP socket may remain half-open with no Stratum handshake/job.
   // Avoid the 180-second "Subscribing" stall observed in v1.5.1 logs.
@@ -690,6 +722,18 @@ void updateRate() {
   auditBuckets[auditPos]={dt,hashes,credited};
   auditPos=(auditPos+1)%600;
   if(auditFilled<600)++auditFilled;
+  // 5-minute difficulty-weighted moving estimate; do not make it equal
+  // to the measured hashrate with a cosmetic scaling factor.
+  uint64_t windowMs=0;
+  double windowAcceptedDiff=0;
+  for(uint16_t j=0;j<auditFilled && windowMs<300000ULL;j++) {
+    const AuditBucket &b=auditBuckets[(auditPos+600-1-j)%600];
+    windowMs+=b.elapsedMs;
+    windowAcceptedDiff+=b.acceptedWire;
+  }
+  poolRateWindowMs=(uint32_t)windowMs;
+  poolRateMhs=(windowMs>=60000ULL)?
+    windowAcceptedDiff*65536.0*1000.0/((double)windowMs*1000000.0):0.0;
   SdTrace::event("SAMPLE\tdt_ms=%lu\thashes=%lu\tlocal_hps=%.4f\taccepted_wire_delta=%.12g\ttotal_hashes=%llu\tA=%lu\tR=%lu",
     (unsigned long)dt,(unsigned long)hashes,oneSecondRate,credited,
     (unsigned long long)completed,(unsigned long)accepted,(unsigned long)rejected);
@@ -765,8 +809,11 @@ void priceTask(void*) {
   uint32_t lastCheck=millis()-900000UL;
   for(;;) {
     uint32_t now=millis();
-    if(WiFi.status()==WL_CONNECTED && now-lastCheck>=900000UL) {
-      lastCheck=now;fetchPrice();
+    if(!otaTransferRequested && WiFi.status()==WL_CONNECTED && now-lastCheck>=900000UL) {
+      lastCheck=now;
+      priceFetching=true;
+      if(!otaTransferRequested) fetchPrice();
+      priceFetching=false;
     }
     vTaskDelay(pdMS_TO_TICKS(1000));
   }
@@ -785,7 +832,7 @@ bool stratumHashCheck() {
 void setup() {
   Serial.begin(115200);delay(150);
   Serial.println("PEPEW Clock v" FW_VERSION " — signed OTA release candidate (PoW unchanged)");
-  Serial.println("[HASH-AUDIT] boot v1.5.5; two inflight, three consecutive 9s ACK timeouts, 20s handshake timeout, adaptive 1.8-3s pacing");
+  Serial.println("[HASH-AUDIT] boot v1.5.6; two inflight, three consecutive 9s ACK timeouts, 20s handshake timeout, adaptive 1.8-3s pacing");
   Serial.printf("Reset reason: %d; flash=%u\n",(int)esp_reset_reason(),ESP.getFlashChipSize());
   clockOtaEarlyBoot(FW_VERSION);
   pinMode(0,INPUT_PULLUP);
@@ -834,6 +881,7 @@ void setup() {
   } else startSetup();
   if(xTaskCreatePinnedToCore(priceTask,"price",12288,nullptr,1,nullptr,0)!=pdPASS)
     Serial.println("Price background task creation failed");
+  clockOtaSetTransferHook(otaTransferHook);
   clockOtaStart();
   lastTftRecovery=millis();bucketSince=millis();
   if(!configure) paintDisplay(true);
@@ -845,9 +893,35 @@ void loop() {
     if(!setupTriggered && !configure && millis()-pressed>3000) {
       setupTriggered=true;drop("Setup button");startSetup();
     }
-  } else {pressed=0;setupTriggered=false;}
+  } else {
+    if(pressed && !setupTriggered && !configure &&
+       millis()-pressed>=80UL && millis()-pressed<=2200UL) {
+      showPoolEstimate=!showPoolEstimate;
+      prevRateHundredths=-1;
+      Serial.printf("[HASHRATE] TFT mode=%s (L measured H/s, P share-derived MH/s)\n",
+        showPoolEstimate?"POOL":"LOCAL");
+    }
+    pressed=0;setupTriggered=false;
+  }
   if(!healthy) {delay(500);return;}
   if(configure) {web.handleClient();delay(2);return;}
+  if(otaTransferRequested) {
+    if(!otaTransferReady) {
+      drop("OTA firmware transfer");
+      otaTransferReady=true;
+      Serial.printf("[OTA-DIAG] Stratum quiesced heap=%u maxAlloc=%u\n",
+        ESP.getFreeHeap(),ESP.getMaxAllocHeap());
+    }
+    updateRate();
+    if(millis()-lastUiTick>=1000UL) {lastUiTick=millis();paintDisplay();}
+    delay(10);
+    return;
+  }
+  if(otaTransferReady) {
+    otaTransferReady=false;
+    retryAt=millis()+1000UL;
+    Serial.println("[OTA] transfer finished/aborted; resuming Stratum reconnect");
+  }
   runPool();
   flushFoundShares();
   uint32_t now=millis();
