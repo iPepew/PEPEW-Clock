@@ -1,4 +1,4 @@
-// PEPEW Clock 1.5.6 signed OTA release candidate — ESP32-S3 N16R8 + 2.8" ILI9341 320x240
+// PEPEW Clock 1.5.8 signed OTA release candidate — ESP32-S3 N16R8 + 2.8" ILI9341 320x240
 // Based on the PEPEW Miner v1.2 working Stratum/HooHash experimental source.
 // GPL-3.0-or-later. This is a TEST BUILD; do not mass distribute before validation.
 #include <Arduino.h>
@@ -31,7 +31,7 @@
 #include <esp_heap_caps.h>
 #include <ctype.h>
 
-#define FW_VERSION "1.5.6"
+#define FW_VERSION "1.5.8"
 // The WORKING wiring verified with v1.4.x. DO NOT use the old v1.2 ZIP pin order.
 #define TFT_CS   10
 #define TFT_RST  11
@@ -66,7 +66,7 @@ static volatile bool otaTransferRequested=false;
 static volatile bool otaTransferReady=false;
 static volatile bool priceFetching=false;
 WiFiClient pool;
-String ssid, password, wallet, worker, poolHost, poolPassword, line, extra1, extra2, job, jobTime, status, setupKey;
+String ssid, password, wallet, worker, stratumWorker, poolHost, poolPassword, line, extra1, extra2, job, jobTime, status, setupKey;
 uint16_t poolPort=39333;
 uint8_t target[32];
 uint32_t accepted=0, rejected=0, sequence=3;
@@ -79,8 +79,8 @@ struct OutstandingShare { uint32_t id; uint32_t sentAt; double wireDiff; };
 static const uint8_t MAX_OUTSTANDING_SHARES = 2;
 static const uint8_t MAX_CONSECUTIVE_ACK_TIMEOUTS = 3;
 static const uint32_t SHARE_ACK_TIMEOUT_MS=9000U;
-static const uint32_t SHARE_MIN_GAP_FLOOR_MS=1800U;
-static const uint32_t SHARE_MIN_GAP_CEIL_MS=3000U;
+static const uint32_t SHARE_MIN_GAP_FLOOR_MS=2500U;
+static const uint32_t SHARE_MIN_GAP_CEIL_MS=5000U;
 uint32_t submitMinGapMs=SHARE_MIN_GAP_FLOOR_MS;
 uint32_t shareTxFailures=0, shareAckCount=0, totalAckLagMs=0;
 uint8_t replySuccessStreak=0;
@@ -258,7 +258,7 @@ void logSystemStatus(const char *why) {
     running?running->label:"unknown",ESP.getFreeHeap(),intFree,
     ESP.getMaxAllocHeap(),ESP.getFreePsram(),(int)WiFi.status(),
     (WiFi.status()==WL_CONNECTED)?WiFi.RSSI():0,(int)online,
-    worker.length()?worker.c_str():"not_configured");
+    stratumWorker.length()?stratumWorker.c_str():"not_configured");
 }
 
 void serialCommand(const char *cmd) {
@@ -481,7 +481,7 @@ void startSetup() {
   Serial.printf("Setup AP PEPEW-Setup password=%s, URL http://192.168.4.1\n",setupKey.c_str());
   if(!webStarted) {
     web.on("/",HTTP_GET,[](){
-      String h=R"HTML(<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PEPEW Clock Setup</title><style>*{box-sizing:border-box}body{margin:0;background:#0c1420;color:#edf4ff;font:16px system-ui,sans-serif;padding:22px}main{max-width:480px;margin:auto;background:#172438;border:1px solid #34465e;border-radius:22px;padding:26px;box-shadow:0 14px 38px #0005}.logo{text-align:center;font-size:38px;font-weight:900;letter-spacing:3px;color:#b9fa57}.sub{text-align:center;color:#afc1d5;margin:4px 0 24px}label{display:block;margin:15px 0 6px;font-weight:600}input,select{width:100%;padding:13px;border-radius:10px;border:1px solid #536a81;background:#0e192a;color:white;font:inherit}small{display:block;color:#b6c8d9;margin-top:6px}button{width:100%;margin-top:25px;border:0;border-radius:12px;padding:15px;background:#b9fa57;color:#17230b;font-size:17px;font-weight:800}</style></head><body><main><div class="logo">PEPEW</div><p class="sub">CLOCK v1.5.6 · Wi-Fi 2.4 GHz</p><form method="POST" action="/save"><label>Wi-Fi SSID</label><input name="s" maxlength="32" required value=")HTML";
+      String h=R"HTML(<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PEPEW Clock Setup</title><style>*{box-sizing:border-box}body{margin:0;background:#0c1420;color:#edf4ff;font:16px system-ui,sans-serif;padding:22px}main{max-width:480px;margin:auto;background:#172438;border:1px solid #34465e;border-radius:22px;padding:26px;box-shadow:0 14px 38px #0005}.logo{text-align:center;font-size:38px;font-weight:900;letter-spacing:3px;color:#b9fa57}.sub{text-align:center;color:#afc1d5;margin:4px 0 24px}label{display:block;margin:15px 0 6px;font-weight:600}input,select{width:100%;padding:13px;border-radius:10px;border:1px solid #536a81;background:#0e192a;color:white;font:inherit}small{display:block;color:#b6c8d9;margin-top:6px}button{width:100%;margin-top:25px;border:0;border-radius:12px;padding:15px;background:#b9fa57;color:#17230b;font-size:17px;font-weight:800}</style></head><body><main><div class="logo">PEPEW</div><p class="sub">CLOCK v1.5.8 · Wi-Fi 2.4 GHz</p><form method="POST" action="/save"><label>Wi-Fi SSID</label><input name="s" maxlength="32" required value=")HTML";
       h+=htmlEscape(ssid);
       h+=R"HTML("><label>Wi-Fi password</label><input name="p" type="password" maxlength="63" autocomplete="new-password"><small>Leave blank to keep the existing password</small><label>PEPEW wallet</label><input name="w" maxlength="80" required value=")HTML";
       h+=htmlEscape(wallet);
@@ -671,7 +671,7 @@ void message(cJSON *root) {
        !(n>=1&&n<=16&&n==floor(n))) {drop("Subscribe failed");return;}
     extra2="";for(int i=0;i<(int)n;i++)extra2+="00";
     subscribed=true;
-    if(!request(2,"mining.authorize",{wallet+"."+worker,poolPassword}))drop("Stratum authorize TX failed");
+    if(!request(2,"mining.authorize",{wallet+"."+stratumWorker,poolPassword}))drop("Stratum authorize TX failed");
   } else if(id==2) {
     authorized=ok&&cJSON_IsTrue(res);
     if(!authorized) drop("Wallet rejected");
@@ -696,7 +696,7 @@ void message(cJSON *root) {
     if(++replySuccessStreak>=12) {
       replySuccessStreak=0;
       if(submitMinGapMs>SHARE_MIN_GAP_FLOOR_MS)
-        submitMinGapMs=std::max(SHARE_MIN_GAP_FLOOR_MS,submitMinGapMs-500U);
+        submitMinGapMs=std::max(SHARE_MIN_GAP_FLOOR_MS,submitMinGapMs-250U);
     }
   } else if(id>=3 && id<=2000000000.0 && id==floor(id)) {
     // An ACK that arrives after its 9s timeout used to disappear silently.
@@ -713,8 +713,8 @@ void runPool() {
     if((int32_t)(millis()-retryAt)<0) return;
     if(!pool.connect(poolHost.c_str(),poolPort,2500)) {drop("Pool unreachable");return;}
     online=true;lastRx=millis();sessionConnectedAt=lastRx;note("Subscribing");
-    SerialTrace::event("CONNECT\tworker=%s\thost=%s\tport=%u",worker.c_str(),poolHost.c_str(),(unsigned)poolPort);
-    if(!request(1,"mining.subscribe",{"PEPEW-Clock/1.5.6"}))drop("Stratum subscribe TX failed");return;
+    SerialTrace::event("CONNECT\tworker=%s\thost=%s\tport=%u",stratumWorker.c_str(),poolHost.c_str(),(unsigned)poolPort);
+    if(!request(1,"mining.subscribe",{"PEPEW-Clock/1.5.8"}))drop("Stratum subscribe TX failed");return;
   }
   // A connected TCP socket may remain half-open with no Stratum handshake/job.
   // Avoid the 180-second "Subscribing" stall observed in v1.5.1 logs.
@@ -742,12 +742,21 @@ void runPool() {
   // This avoids expiring an ACK that is already waiting in the socket buffer.
   for(int i=0;i<MAX_OUTSTANDING_SHARES;i++) {
     if(outstanding[i].id!=0 && millis()-outstanding[i].sentAt>SHARE_ACK_TIMEOUT_MS) {
-      SerialTrace::event("ACK_TIMEOUT\tid=%lu\tage_ms=%lu",
-        (unsigned long)outstanding[i].id,(unsigned long)(millis()-outstanding[i].sentAt));
+      SerialTrace::event("ACK_TIMEOUT\tid=%lu\tage_ms=%lu rxAgeMs=%lu pending=%u socket=%u wifiRssi=%d",
+        (unsigned long)outstanding[i].id,(unsigned long)(millis()-outstanding[i].sentAt),
+        (unsigned long)(millis()-lastRx),(unsigned)pendingCount,
+        (unsigned)pool.connected(),WiFi.RSSI());
       shareReplyTimeouts++;consecutiveReplyTimeouts++;replySuccessStreak=0;
-      submitMinGapMs=std::min(SHARE_MIN_GAP_CEIL_MS,submitMinGapMs+500U);
+      submitMinGapMs=std::min(SHARE_MIN_GAP_CEIL_MS,submitMinGapMs+750U);
       clearOutstanding(i);
     }
+  }
+  // If the server has sent no Stratum frame for 20 s AND a submit expired,
+  // recover before wasting more valid candidates on a half-open TCP connection.
+  if(consecutiveReplyTimeouts>0 && millis()-lastRx>=20000UL) {
+    SerialTrace::event("POOL_STALL\treason=ACK_TIMEOUT_NO_RX rxAgeMs=%lu pending=%u",
+      (unsigned long)(millis()-lastRx),(unsigned)pendingCount);
+    drop("Stratum silent after share ACK timeout");return;
   }
   if(consecutiveReplyTimeouts>=MAX_CONSECUTIVE_ACK_TIMEOUTS) {
     Serial.printf("[POOL] %lu consecutive unanswered shares; reconnect; gap=%lums\n",
@@ -769,7 +778,7 @@ void flushFoundShares() {
     if(sequence>=2000000000)sequence=3;
     uint32_t id=sequence++;
     if(!addOutstanding(id,now))return;
-    if(!request(id,"mining.submit",{wallet+"."+worker,job,extra2,jobTime,hex})){
+    if(!request(id,"mining.submit",{wallet+"."+stratumWorker,job,extra2,jobTime,hex})){
       drop("Stratum submit TX failed");return;
     }
     SerialTrace::event("SUBMIT\tid=%lu\tjob=%s\tgen=%lu\tnonce=%s\twireDiff=%.12g\tqueued=%u",
@@ -930,7 +939,7 @@ void setup() {
   SerialTrace::event("BOOT\tproduct=PEPEW_CLOCK firmware=%s serial=USB_CDC baud=115200",FW_VERSION);
   SerialTrace::event("HARDWARE\tchip=ESP32-S3 flashBytes=%u psramBytes=%u resetReason=%d cpuMhz=%u",
     ESP.getFlashChipSize(),ESP.getPsramSize(),(int)esp_reset_reason(),ESP.getCpuFreqMHz());
-  SerialTrace::event("MINING\tmethod=HooHash workerCore=1 ackTimeoutMs=9000 maxInflight=2 pacingMs=1800..3000");
+  SerialTrace::event("MINING\tmethod=HooHash workerCore=1 ackTimeoutMs=9000 maxInflight=2 pacingMs=2500..5000");
   if(!prefs.begin("pepew",false)) {
     SerialTrace::event("ERROR\tpreferences_open_failed; profile defaults to TFT compatible");
   }
@@ -980,6 +989,10 @@ void setup() {
   ssid=prefs.getString("ssid","");password=prefs.getString("pass","");
   wallet=prefs.getString("wallet","");
   worker=prefs.getString("worker","esp32");if(!worker.length())worker="esp32";
+  // The pool labels workers from mining.authorize, NOT mining.subscribe.
+  // Keep the configured base name intact in NVS and advertise version on every update.
+  stratumWorker=worker+"-v" FW_VERSION;
+  SerialTrace::event("WORKER_ID\tconfigured=%s\tpool=%s",worker.c_str(),stratumWorker.c_str());
   poolHost=prefs.getString("pool","pool.pepepow.net");
   if(!poolHost.length())poolHost="pool.pepepow.net";
   poolPort=prefs.getUShort("port",39333);if(!poolPort)poolPort=39333;

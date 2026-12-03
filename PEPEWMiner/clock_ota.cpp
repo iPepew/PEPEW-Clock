@@ -1,5 +1,5 @@
 /*
- * PEPEW Clock v1.4.7 RC1: signed GitHub Releases OTA for ESP32-S3 N16R8.
+ * PEPEW Clock v1.5.8: signed GitHub Releases OTA for ESP32-S3 N16R8.
  * SHA-256 and signed manifest, HTTPS CA validation, two OTA app slots.
  * The bootloader in standard Arduino core may NOT have automatic crash rollback.
  * This module includes a limited application-level trial/rollback mechanism.
@@ -30,6 +30,7 @@
 #include <cJSON.h>
 #include <esp_ota_ops.h>
 #include <esp_partition.h>
+#include <esp_heap_caps.h>
 #include <mbedtls/pk.h>
 #include <mbedtls/md.h>
 #include <freertos/FreeRTOS.h>
@@ -49,7 +50,7 @@ constexpr uint32_t kCheckIntervalMs = 6UL*60*60*1000; // then every six hours
 constexpr uint32_t kRetryIntervalMs = 30UL*60*1000;
 constexpr uint32_t kHealthWindowMs = 120000;
 constexpr uint32_t kMaxImageSize = 0x300000;     // 3MB per OTA slot
-const char *gVersion = "1.4.7";
+const char *gVersion = "1.5.8";
 volatile bool gSuspended = false;
 bool gTrial = false;
 bool gReady = false;
@@ -185,11 +186,16 @@ bool downloadAndApply(const Manifest &m) {
   struct TransferGuard {
     ~TransferGuard() { if(gTransferHook)gTransferHook(false); }
   } transferGuard;
-  SerialTrace::event("OTA_MEMORY\tphase=transfer_prepared freeHeap=%u maxAlloc=%u",
-    ESP.getFreeHeap(),ESP.getMaxAllocHeap());
+  SerialTrace::event("OTA_MEMORY\tphase=transfer_prepared freeHeap=%u maxAlloc=%u internalFree=%u internalLargest=%u taskStackFree=%u",
+    ESP.getFreeHeap(),ESP.getMaxAllocHeap(),
+    (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
+    (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
+    (unsigned)uxTaskGetStackHighWaterMark(nullptr));
   const esp_partition_t *running=esp_ota_get_running_partition();
   WiFiClientSecure net;
-  net.useBuiltinCACertBundle(); // TLS CERTIFICATE VALIDATION IS REQUIRED
+  net.useBuiltinCACertBundle();
+  // ESP32 Arduino Core 3.3.13 allocates TLS buffers internally; do not call
+  // unsupported setBufferSizes() or compromise CA certificate verification.
   HTTPClient https;
   https.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
   https.setRedirectLimit(5);
@@ -200,9 +206,11 @@ bool downloadAndApply(const Manifest &m) {
   const int receivedLength=https.getSize();
   const uint32_t remaining=ESP.getFreeHeap();
   const uint32_t maxAlloc=ESP.getMaxAllocHeap();
-  SerialTrace::event("OTA_HTTP\tstage=firmware http=%d length=%d expected=%lu elapsedMs=%lu freeHeap=%u maxAlloc=%u",
+  SerialTrace::event("OTA_HTTP\tstage=firmware http=%d length=%d expected=%lu elapsedMs=%lu freeHeap=%u maxAlloc=%u internalFree=%u taskStackFree=%u",
     status,receivedLength,(unsigned long)m.size,
-    (unsigned long)(millis()-started),remaining,maxAlloc);
+    (unsigned long)(millis()-started),remaining,maxAlloc,
+    (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
+    (unsigned)uxTaskGetStackHighWaterMark(nullptr));
   if(status!=HTTP_CODE_OK || receivedLength!=(int)m.size) {
     char tlsError[160]={};
     net.lastError(tlsError,sizeof(tlsError));
@@ -213,7 +221,7 @@ bool downloadAndApply(const Manifest &m) {
   // Keep the existing safety margin. Lowering it masked the actual source
   // of the 1.5.4 failure and risks a partial update on 1.5.6.
   if(remaining<50000) {
-    Serial.printf("[OTA] insufficient free heap: free=%u maxAlloc=%u requiredFree=50000\n",
+    SerialTrace::event("OTA_MEMORY\tresult=INSUFFICIENT freeHeap=%u maxAlloc=%u requiredFree=50000",
       remaining,maxAlloc);
     https.end();return false;
   }
@@ -390,7 +398,9 @@ void clockOtaStart() {
     Serial.println("[OTA] DISABLED: two 3MB OTA slots and running ota_0/ota_1 required");
     return;
   }
-  if(!gTask && xTaskCreatePinnedToCore(otaTask,"pepew_ota",20480,nullptr,1,&gTask,0)!=pdPASS)
+  // TLS allocations are heap-backed; reserve a leaner OTA task stack to
+  // reclaim 8 KiB internal RAM. Validate stack headroom on device.
+  if(!gTask && xTaskCreatePinnedToCore(otaTask,"pepew_ota",12288,nullptr,1,&gTask,0)!=pdPASS)
     Serial.println("[OTA] background task creation failed");
   else SerialTrace::event("OTA\tstate=WATCHING channel=%s firstCheckMs=%lu successIntervalMs=%lu failureRetryMs=%lu",
     kChannel,(unsigned long)kFirstCheckMs,(unsigned long)kCheckIntervalMs,(unsigned long)kRetryIntervalMs);
