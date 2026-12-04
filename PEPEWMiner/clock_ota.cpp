@@ -1,5 +1,5 @@
 /*
- * PEPEW Clock v1.5.9: signed GitHub Releases OTA for ESP32-S3 N16R8.
+ * PEPEW Clock v1.6.0: signed GitHub Releases OTA + English TFT status.
  * SHA-256 and signed manifest, HTTPS CA validation, two OTA app slots.
  * The bootloader in standard Arduino core may NOT have automatic crash rollback.
  * This module includes a limited application-level trial/rollback mechanism.
@@ -50,13 +50,23 @@ constexpr uint32_t kCheckIntervalMs = 6UL*60*60*1000; // then every six hours
 constexpr uint32_t kRetryIntervalMs = 30UL*60*1000;
 constexpr uint32_t kHealthWindowMs = 120000;
 constexpr uint32_t kMaxImageSize = 0x300000;     // 3MB per OTA slot
-const char *gVersion = "1.5.9";
+const char *gVersion = "1.6.0";
 volatile bool gSuspended = false;
 bool gTrial = false;
 bool gReady = false;
 uint32_t gStartup = 0;
 TaskHandle_t gTask = nullptr;
 ClockOtaTransferHook gTransferHook = nullptr;
+// One writer (OTA Core 0); byte-size UI snapshots are read by TFT Core 1.
+volatile uint8_t gUiStage = OTA_UI_IDLE;
+volatile uint8_t gUiProgress = 0;
+volatile uint32_t gUiChangedAt = 0;
+void setUi(ClockOtaUiStage stage, uint8_t percent=0) {
+  gUiProgress = percent>100 ? 100 : percent;
+  gUiChangedAt = millis();
+  gUiStage = static_cast<uint8_t>(stage);
+  SerialTrace::event("OTA_UI\tstage=%u percent=%u",(unsigned)stage,(unsigned)gUiProgress);
+}
 
 struct Manifest {
   String board, channel, version, sha, url, signature;
@@ -174,18 +184,30 @@ bool otaPartitionsReady() {
 }
 
 bool downloadAndApply(const Manifest &m) {
-  if(gSuspended || WiFi.status()!=WL_CONNECTED || !otaPartitionsReady())return false;
+  if(gSuspended || WiFi.status()!=WL_CONNECTED || !otaPartitionsReady()) {
+    setUi(OTA_UI_FAILED);return false;
+  }
+  setUi(OTA_UI_STOPPING);
+  SerialTrace::event("OTA_MEMORY\tphase=before_stop internalFree=%u internalLargest=%u",
+    (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
+    (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));
   // Release the Stratum socket and wait until the independent market-price
   // HTTPS fetch has stopped. A second simultaneous TLS session can exhaust
   // internal heap even when ordinary mining has ~140 KB free.
   if(gTransferHook && !gTransferHook(true)) {
     Serial.println("[OTA] transfer deferred: network workers not quiescent");
     gTransferHook(false);
+    setUi(OTA_UI_FAILED);
     return false;
   }
   struct TransferGuard {
-    ~TransferGuard() { if(gTransferHook)gTransferHook(false); }
+    bool committed=false;
+    ~TransferGuard() {
+      if(!committed)setUi(OTA_UI_FAILED);
+      if(gTransferHook)gTransferHook(false);
+    }
   } transferGuard;
+  setUi(OTA_UI_PREPARING);
   SerialTrace::event("OTA_MEMORY\tphase=transfer_prepared freeHeap=%u maxAlloc=%u internalFree=%u internalLargest=%u taskStackFree=%u",
     ESP.getFreeHeap(),ESP.getMaxAllocHeap(),
     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
@@ -229,6 +251,7 @@ bool downloadAndApply(const Manifest &m) {
     Serial.printf("[OTA] Update.begin failed: %s\n",Update.errorString());
     https.end();return false;
   }
+  setUi(OTA_UI_DOWNLOADING,0);
   NetworkClient *stream=https.getStreamPtr();
   pepew_sha256_ctx hash;pepew_sha256_init(&hash);
   uint8_t buf[2048];uint32_t done=0;uint32_t lastProgress=0;
@@ -245,6 +268,9 @@ bool downloadAndApply(const Manifest &m) {
         pepew_sha256_update(&hash,buf,nr);
         if(Update.write(buf,nr)!=(size_t)nr) {good=false;break;}
         done+=(uint32_t)nr;lastGood=millis();
+        // Real firmware bytes written to the inactive OTA slot, not a fake timer.
+        const uint8_t pct=(uint8_t)((uint64_t)done*100ULL/m.size);
+        if(pct!=gUiProgress) {gUiProgress=pct;}
         // Five reports per megabyte: enough for a diagnostic without
         // making the hash worker or Serial transport a bottleneck.
         if(done-lastProgress>=262144U || done==m.size) {
@@ -262,6 +288,7 @@ bool downloadAndApply(const Manifest &m) {
     Serial.printf("[OTA] download incomplete %lu/%lu\n",(unsigned long)done,(unsigned long)m.size);
     Update.abort();return false;
   }
+  setUi(OTA_UI_VERIFYING,100);
   uint8_t digest[32];pepew_sha256_final(&hash,digest);
   if(!toHex(digest,32).equalsIgnoreCase(m.sha)) {
     Serial.println("[OTA] SHA256 MISMATCH: update aborted");Update.abort();return false;
@@ -279,7 +306,10 @@ bool downloadAndApply(const Manifest &m) {
   }
   SerialTrace::event("OTA\tstate=VERIFIED version=%s bytes=%lu sha256=OK signature=OK action=RESTART",
     m.version.c_str(),(unsigned long)m.size);
-  delay(300);ESP.restart();return true;
+  transferGuard.committed=true;
+  setUi(OTA_UI_RESTARTING,100);
+  vTaskDelay(pdMS_TO_TICKS(1200));
+  ESP.restart();return true;
 }
 
 // Destroy the manifest TLS client before allocating the firmware TLS client.
@@ -333,18 +363,31 @@ bool checkOnce() {
   if(!signedManifest(m)) {Serial.println("[OTA] MANIFEST SIGNATURE INVALID");return false;}
   SerialTrace::event("OTA_CHECK\tresult=SIGNED_UPDATE_AVAILABLE current=%s remote=%s bytes=%lu signature=ECDSA_P256_VALID",
     gVersion,m.version.c_str(),(unsigned long)m.size);
+  setUi(OTA_UI_AVAILABLE);
+  vTaskDelay(pdMS_TO_TICKS(1100));
   return downloadAndApply(m);
 }
 void otaTask(void *) {
   vTaskDelay(pdMS_TO_TICKS(kFirstCheckMs));
   for(;;) {
     bool ok=checkOnce();
-    uint32_t next=ok?kCheckIntervalMs:kRetryIntervalMs;
-    // Avoid long FreeRTOS tick conversions, and support suspend.
-    for(uint32_t passed=0;passed<next;passed+=1000)vTaskDelay(pdMS_TO_TICKS(1000));
+    const uint32_t next=ok?kCheckIntervalMs:kRetryIntervalMs;
+    const uint32_t started=millis();
+    SerialTrace::event("OTA_SCHEDULE\tcheck_ok=%u interval_ms=%lu next_due_uptime_ms=%lu",
+      (unsigned)ok,(unsigned long)next,(unsigned long)(started+next));
+    // Re-check periodically without reboot; millis() subtraction is rollover-safe.
+    while((uint32_t)(millis()-started)<next)vTaskDelay(pdMS_TO_TICKS(1000));
   }
 }
 } // namespace
+
+ClockOtaUiStage clockOtaGetUiStage() {
+  const ClockOtaUiStage stage=static_cast<ClockOtaUiStage>(gUiStage);
+  if((stage==OTA_UI_FAILED || stage==OTA_UI_SUCCESS) &&
+     (uint32_t)(millis()-gUiChangedAt)>=5000UL)return OTA_UI_IDLE;
+  return stage;
+}
+uint8_t clockOtaGetUiProgress() {return gUiProgress;}
 
 void clockOtaSuspend(bool suspended) {gSuspended=suspended;}
 void clockOtaSetTransferHook(ClockOtaTransferHook hook) {gTransferHook=hook;}
@@ -391,6 +434,7 @@ void clockOtaHealthTick(bool selfTestsAndWorkerOK) {
     if(esp_ota_get_state_partition(running,&state)==ESP_OK && state==ESP_OTA_IMG_PENDING_VERIFY)
       esp_ota_mark_app_valid_cancel_rollback();
   }
+  setUi(OTA_UI_SUCCESS,100);
   Serial.println("[OTA] probation complete: app operational");
 }
 void clockOtaStart() {
