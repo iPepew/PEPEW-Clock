@@ -6,7 +6,7 @@ checks={
  'Real HooHash and chain vector': 'pow_nonce(nonceToHash,digest)' in s and 'healthy=chainCheck()' in s,
  'Stratum submission': '"mining.submit"' in s and 'flushFoundShares();' in s,
  'Price API': 'api.coinpaprika.com/v1/tickers/pepew-pepe-pow' in s,
- 'No full TFT repaint per second': 'void paintDisplay(bool all=false)' in s and 'drawClock(all);drawRate(all);drawShares(all);drawPrice(all);' in s,
+ 'No full TFT repaint per second': 'void paintDisplay(bool all=false)' in s and 'if(all)drawHeader();' in s and 'drawClock(all);drawPrice(all);' in s and 'drawRate(all);drawShares(all);' in s and 'drawOtaProgress(otaStage,clockOtaGetUiProgress()' in s,
  'Price background task': 'xTaskCreatePinnedToCore(priceTask' in s,
  'Pick driven by real hashing': 'ms.lastHashAt>0 && now-ms.lastHashAt<1500' in s,
  'OTA module linked': '#include "clock_ota.h"' in s and 'clockOtaStart();' in s,
