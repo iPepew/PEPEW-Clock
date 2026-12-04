@@ -1,6 +1,6 @@
-// PEPEW Clock 1.5.9 original Stratum diagnostics candidate — ESP32-S3 N16R8 + 2.8" ILI9341 320x240
+// PEPEW Clock 1.6.0 signed OTA release candidate — ESP32-S3 N16R8 + 2.8" ILI9341 320x240
 // Based on the PEPEW Miner v1.2 working Stratum/HooHash experimental source.
-// GPL-3.0-or-later. This is a TEST BUILD; do not mass distribute before validation.
+// GPL-3.0-or-later. Preserve existing license notices; release via signed OTA only.
 #include <Arduino.h>
 #include <SPI.h>
 #include <WiFi.h>
@@ -31,7 +31,7 @@
 #include <esp_heap_caps.h>
 #include <ctype.h>
 
-#define FW_VERSION "1.5.9"
+#define FW_VERSION "1.6.0"
 // The WORKING wiring verified with v1.4.x. DO NOT use the old v1.2 ZIP pin order.
 #define TFT_CS   10
 #define TFT_RST  11
@@ -467,6 +467,41 @@ void drawShares(bool force=false) {
     tft.print(s);
   }
 }
+// OTA overlay occupies ONLY the previous mining/rate/share row (y=148..189).
+// Never draw TFT from the OTA task: this function is owned by loop() on Core 1.
+void drawOtaProgress(ClockOtaUiStage stage, uint8_t percent, bool force=false) {
+  static ClockOtaUiStage lastStage=OTA_UI_IDLE;
+  static uint8_t lastPercent=255;
+  if(!force && stage==lastStage && percent==lastPercent)return;
+  lastStage=stage;lastPercent=percent;
+  const char *label="OTA UPDATE", *detail="";
+  switch(stage) {
+    case OTA_UI_AVAILABLE:   label="UPDATE AVAILABLE"; detail="Signature verified"; break;
+    case OTA_UI_STOPPING:    label="STOPPING MINING"; detail="Closing Stratum connection"; break;
+    case OTA_UI_PREPARING:   label="MINING STOPPED"; detail="Preparing firmware download"; break;
+    case OTA_UI_DOWNLOADING: label="DOWNLOADING"; detail="Writing firmware to flash"; break;
+    case OTA_UI_VERIFYING:   label="VERIFYING UPDATE"; detail="Checking SHA-256 integrity"; break;
+    case OTA_UI_RESTARTING:  label="RESTARTING..."; detail="Booting new firmware"; break;
+    case OTA_UI_FAILED:      label="UPDATE FAILED"; detail="Resuming normal operation"; break;
+    case OTA_UI_SUCCESS:     label="UPDATE SUCCESS"; detail="Firmware verified"; break;
+    default: break;
+  }
+  // Clear only the mining row; retain live time, Wi-Fi icon, frog and Price.
+  tft.fillRect(0,148,320,42,BLACK);
+  tft.setTextWrap(false);
+  tft.setTextSize(1);tft.setTextColor(stage==OTA_UI_FAILED?RED:CYAN);
+  tft.setCursor(8,150);tft.print(label);
+  tft.setTextColor(WHITE);tft.setCursor(8,162);tft.print(detail);
+  if(stage==OTA_UI_DOWNLOADING || stage==OTA_UI_VERIFYING ||
+     stage==OTA_UI_RESTARTING || stage==OTA_UI_SUCCESS) {
+    tft.setTextSize(2);tft.setTextColor(LIME);tft.setCursor(261,149);
+    tft.print((unsigned)percent);tft.print("%");
+  }
+  tft.drawRoundRect(7,174,306,13,4,GRAY);
+  const uint16_t inner=(uint16_t)((uint32_t)percent*302U/100U);
+  if(inner>0) tft.fillRoundRect(9,176,inner,9,3,stage==OTA_UI_FAILED?RED:LIME);
+}
+
 void drawPrice(bool force=false) {
   double value=0; uint32_t ageMs=0;bool okay=false;
   if(priceLock && xSemaphoreTake(priceLock,pdMS_TO_TICKS(5))==pdTRUE) {
@@ -504,12 +539,23 @@ void drawHeader() {
 }
 void paintDisplay(bool all=false) {
   if(configure || !displayEnabled()) return;
-  if(all) drawHeader();
+  static bool wasOtaOverlay=false;
+  const ClockOtaUiStage otaStage=clockOtaGetUiStage();
+  if(otaStage==OTA_UI_IDLE && wasOtaOverlay) {
+    wasOtaOverlay=false;all=true; // Restore normal rate, shares and pick after a failure/success.
+  }
+  if(all)drawHeader();
   int level=wifiLevel();
   if(all || prevWifiLevel!=level) {
     prevWifiLevel=level;wifiIcon(245,15,level);
   }
-  drawClock(all);drawRate(all);drawShares(all);drawPrice(all);
+  drawClock(all);drawPrice(all);
+  if(otaStage!=OTA_UI_IDLE) {
+    drawOtaProgress(otaStage,clockOtaGetUiProgress(),all || !wasOtaOverlay);
+    wasOtaOverlay=true;
+    return;
+  }
+  drawRate(all);drawShares(all);
 }
 
 // -------------------------- Setup portal (only active in AP mode)
@@ -1099,8 +1145,9 @@ void loop() {
     if(!otaTransferReady) {
       drop("OTA firmware transfer");
       otaTransferReady=true;
-      Serial.printf("[OTA-DIAG] Stratum quiesced heap=%u maxAlloc=%u\n",
-        ESP.getFreeHeap(),ESP.getMaxAllocHeap());
+      Serial.printf("[OTA-DIAG] Mining stopped, Stratum closed; heap=%u maxAlloc=%u internalFree=%u\n",
+        ESP.getFreeHeap(),ESP.getMaxAllocHeap(),
+        (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));
     }
     updateRate();
     if(millis()-lastUiTick>=1000UL) {lastUiTick=millis();paintDisplay();}
