@@ -21,7 +21,7 @@ checks={
  'Wi-Fi diagnostics': 'SerialTrace::event("DIFFICULTY' in s and 'active=%u auth=%u wifi=%u pool=%u' in s,
  'Two independent outstanding submits': 'MAX_OUTSTANDING_SHARES = 2' in s and 'findOutstanding((uint32_t)id)' in s,
  'Frog Price bottom panel': 'tft.drawRGBBitmap(13,206,PEPEW_FROG' in s and 'tft.print("Price")' in s and 'tft.print("PepePow")' not in s,
- 'Refined animated pick': 'PEPEW_PICKS[frame]' in s and (Path(__file__).resolve().parent.parent/'assets'/'pick_1.png').exists(),
+ 'Refined animated pick': 'PEPEW_PICKS[frame]' in s and (Path(__file__).resolve().parent.parent/'assets'/'firmware-icons'/'pick_1.png').exists(),
  'Portable double SHA256': '#include "sha256_compat.h"' in s and 'pepew_sha256d(data,size,digest)' in s and 'mbedtls_sha256' not in s,
  'On-device SHA256 self-test': 'bool stratumHashCheck()' in s and 'shaOk=stratumHashCheck()' in s,
  'Firmware version': '#define FW_VERSION "1.6.0"' in s,
