@@ -19,12 +19,13 @@ concurrency:
 
 jobs:
   version:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.check.outputs.version }}
       publish: ${{ steps.check.outputs.publish }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - id: check
         name: Require strict version upgrade over signed stable manifest
         shell: bash
@@ -55,8 +56,8 @@ jobs:
       contents: read
     timeout-minutes: 50
     steps:
-      - uses: actions/checkout@v4
-      - uses: arduino/setup-arduino-cli@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: arduino/setup-arduino-cli@b3cda96fddef6af6c56b4c5efb5c47e2357935db # v2
       - name: Install pinned ESP32 platform and graphics libraries
         run: |
           set -euo pipefail
@@ -64,7 +65,7 @@ jobs:
           arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
           arduino-cli core update-index
           arduino-cli core install esp32:esp32@3.3.13
-          arduino-cli lib install "Adafruit GFX Library" "Adafruit ILI9341" "Adafruit BusIO"
+          arduino-cli lib install --no-deps "Adafruit BusIO@1.17.4" "Adafruit GFX Library@2.0.0" "Adafruit ILI9341@1.7.1" "Adafruit TouchScreen@1.1.6" "Adafruit TSC2007@1.1.2" "Adafruit SH110X@2.1.15" "Adafruit STMPE610@1.1.6"
       - name: Compile OTA-compatible ESP32-S3 binary
         run: |
           set -euo pipefail
@@ -81,7 +82,7 @@ jobs:
           set -euo pipefail
           python3 tests/verify_partitions.py
           sh tests/run.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: pepew-signed-ota-candidate
           path: dist/PEPEWMiner.ino.bin
@@ -90,15 +91,15 @@ jobs:
 
   publish:
     needs: [version, build]
-    if: needs.version.outputs.publish == 'true'
+    if: github.ref == 'refs/heads/main' && needs.version.outputs.publish == 'true'
     runs-on: ubuntu-latest
     environment: ota-production
     permissions:
       contents: write
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: pepew-signed-ota-candidate
           path: dist
@@ -132,6 +133,7 @@ jobs:
             echo "::error::Signing key does not match the OTA public key embedded in ESP32 firmware"
             exit 1
           fi
+          test "$GITHUB_REF" = "refs/heads/main"
           test "$(git rev-parse HEAD)" = "$(git ls-remote origin refs/heads/main | cut -f1)"
           tag="v$OTA_VERSION"
           asset="PEPEW-Clock-ESP32S3.bin"
