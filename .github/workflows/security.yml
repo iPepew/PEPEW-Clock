@@ -1,0 +1,62 @@
+name: PEPEW Security CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main, 'security/**']
+  schedule:
+    - cron: '23 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Fetch and verify pinned security tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/security-tools"
+          cd "$RUNNER_TEMP/security-tools"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' -o gitleaks.tar.gz https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo '551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  gitleaks.tar.gz' | sha256sum -c -
+          tar -xzf gitleaks.tar.gz gitleaks
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' -o actionlint.tar.gz https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          echo '8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint.tar.gz' | sha256sum -c -
+          tar -xzf actionlint.tar.gz actionlint
+          echo "$RUNNER_TEMP/security-tools" >> "$GITHUB_PATH"
+      - name: Scan tracked files and reachable Git history (redacted)
+        run: gitleaks git --log-opts="--all" --redact=100 --no-banner --exit-code 1 .
+      - name: Check GitHub Actions syntax
+        run: actionlint -color
+      - name: Host regression tests
+        run: sh tests/run.sh
+  codeql:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Expose Arduino sketch as C++ for build-free analysis
+        run: cp PEPEWMiner/PEPEWMiner.ino PEPEWMiner/PEPEWMiner_codeql.cpp
+      - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        with:
+          languages: c-cpp
+          build-mode: none
+          queries: security-extended
+      - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        with:
+          category: /language:c-cpp

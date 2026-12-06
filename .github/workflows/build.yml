@@ -1,4 +1,4 @@
-name: PEPEW Clock v1.5.2 EXPERIMENT - ESP32S3 build and tests
+name: PEPEW Clock - candidate build and tests
 on:
   push:
   pull_request:
@@ -8,29 +8,30 @@ permissions:
 jobs:
   arduino:
     runs-on: ubuntu-latest
+    timeout-minutes: 50
     steps:
-      - uses: actions/checkout@v4
-      - uses: arduino/setup-arduino-cli@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: arduino/setup-arduino-cli@b3cda96fddef6af6c56b4c5efb5c47e2357935db # v2
       - name: Install ESP32 core and graphics libraries
         run: |
           arduino-cli config init
           arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
           arduino-cli core update-index
           arduino-cli core install esp32:esp32@3.3.13
-          arduino-cli lib install "Adafruit GFX Library" "Adafruit ILI9341" "Adafruit BusIO"
+          arduino-cli lib install --no-deps "Adafruit BusIO@1.17.4" "Adafruit GFX Library@2.0.0" "Adafruit ILI9341@1.7.1" "Adafruit TouchScreen@1.1.6" "Adafruit TSC2007@1.1.2" "Adafruit SH110X@2.1.15" "Adafruit STMPE610@1.1.6"
       - name: Compile ESP32S3 with two 3MB OTA application slots
         run: |
           mkdir -p dist
           arduino-cli compile \
-            --fqbn esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi,PartitionScheme=custom \
+            --fqbn esp32:esp32:esp32s3:CDCOnBoot=cdc,FlashSize=16M,PSRAM=opi,PartitionScheme=custom \
             --output-dir dist PEPEWMiner
       - name: Inspect compiled flash partition table
         run: python3 tests/verify_partitions.py
       - name: HooHash, SHA256, signed manifest and layout self-tests
         run: sh tests/run.sh
       - name: Upload experimental firmware binaries (NOT a stable OTA release)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: PEPEW-Clock-v1.5.2-ESP32S3-EXPERIMENTAL
+          name: PEPEW-Clock-ESP32S3-CANDIDATE
           path: dist/*
           if-no-files-found: error

@@ -15,3 +15,20 @@ Thumbs.db
 *.key
 private_keys/
 .DS_Store
+# Private keys, local secrets and flash/NVS dumps
+*.pem
+*.p12
+*.pfx
+*.der
+.env
+.env.*
+!.env.example
+secrets/
+*.bin
+*.hex
+*.uf2
+*.dump
+*.dmp
+*.flash
+*.nvs
+**/backups/
