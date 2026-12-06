@@ -1,4 +1,4 @@
-// PEPEW Clock 1.6.0 signed OTA release candidate — ESP32-S3 N16R8 + 2.8" ILI9341 320x240
+// PEPEW Clock 1.6.1 signed OTA release candidate — ESP32-S3 N16R8 + 2.8" ILI9341 320x240
 // Based on the PEPEW Miner v1.2 working Stratum/HooHash experimental source.
 // GPL-3.0-or-later. Preserve existing license notices; release via signed OTA only.
 #include <Arduino.h>
@@ -31,7 +31,7 @@
 #include <esp_heap_caps.h>
 #include <ctype.h>
 
-#define FW_VERSION "1.6.0"
+#define FW_VERSION "1.6.1"
 // The WORKING wiring verified with v1.4.x. DO NOT use the old v1.2 ZIP pin order.
 #define TFT_CS   10
 #define TFT_RST  11
@@ -214,7 +214,6 @@ double nextDiff=0, jobDiff=0, realRate=0, benchmarkRate=0;
 double acceptedWireDiffSum=0, rejectedWireDiffSum=0;
 // Local hashes are physical computations; pool H/s is an independent
 // share-difficulty estimate and may diverge due to luck and reporting windows.
-bool showPoolEstimate=false;
 double poolRateMhs=0;
 uint32_t poolRateWindowMs=0;
 
@@ -228,7 +227,7 @@ static double acceptedWireAtLastBucket=0;
 bool webStarted=false;
 int prevWifiLevel=-100;
 uint32_t lastDisplayA=UINT32_MAX, lastDisplayR=UINT32_MAX;
-int prevRateHundredths=-1;
+char lastRateShown[16]="";
 uint32_t lastPickFrame=0;
 uint8_t currentPickFrame=255;
 char lastPriceShown[24]="";
@@ -430,22 +429,26 @@ void drawPick(int frame,bool moving) {
   if(!displayEnabled())return;
   if(!moving)frame=1; // Stable natural pose when mining is paused.
   if(frame<0 || frame>2)frame=1;
-  // Three refined metal/wood pickaxe frames; the rest of the status bar stays intact.
+  // Three PepewPick community icon frames; the rest of the status bar stays intact.
   tft.drawRGBBitmap(3,153,PEPEW_PICKS[frame],PEPEW_PICK_W,PEPEW_PICK_H);
 }
 void drawRate(bool force=false) {
-  // A short BOOT-button press toggles the two explicitly different units.
-  const double displayed=showPoolEstimate?poolRateMhs:realRate;
-  const int value=(int)lround(displayed*100);
-  if(!force && value==prevRateHundredths) return;
-  prevRateHundredths=value;
+  // Share-derived pool estimate; physical H/s remains available in serial diagnostics.
+  char shown[16];
+  if(poolRateWindowMs<60000UL || !isfinite(poolRateMhs) || poolRateMhs<0)
+    snprintf(shown,sizeof(shown),"--");
+  else if(poolRateMhs>=100000.0)
+    snprintf(shown,sizeof(shown),"%.1e",poolRateMhs);
+  else if(poolRateMhs>=1000.0)
+    snprintf(shown,sizeof(shown),"%.0f",poolRateMhs);
+  else
+    snprintf(shown,sizeof(shown),"%.2f",poolRateMhs);
+  if(!force && strcmp(shown,lastRateShown)==0) return;
+  snprintf(lastRateShown,sizeof(lastRateShown),"%s",shown);
   tft.fillRect(45,156,113,29,BLACK);
-  tft.setTextSize(2);tft.setTextColor(CYAN);tft.setCursor(45,160);
-  tft.print(showPoolEstimate?"P ":"L ");
-  if(showPoolEstimate && poolRateWindowMs<60000UL) tft.print("--");
-  else if(displayed>=1000) tft.print(displayed,0);
-  else tft.print(displayed,2);
-  tft.setTextSize(1);tft.print(showPoolEstimate?" MH/s":" H/s");
+  tft.setTextSize(strlen(shown)>6?1:2);tft.setTextColor(CYAN);tft.setCursor(45,160);
+  tft.print(shown);
+  tft.setTextSize(1);tft.print(" MH/s");
 }
 void drawShares(bool force=false) {
   if(force || lastDisplayA!=accepted) {
@@ -531,11 +534,11 @@ void drawHeader() {
   tft.setTextSize(1);tft.setTextColor(WHITE);tft.setCursor(267,7);tft.print("v" FW_VERSION);
   tft.drawFastHLine(7,190,306,LIME);
   tft.drawRoundRect(6,202,308,33,7,LIME);
-  // Draw a real colored frog-face RGB565 sprite instead of an unsupported Unicode emoji.
+  // PEPEW community helmeted frog logo, RGB565.
   tft.drawRGBBitmap(13,206,PEPEW_FROG,PEPEW_FROG_W,PEPEW_FROG_H);
   tft.setTextSize(2);tft.setTextColor(WHITE);tft.setCursor(45,210);tft.print("Price");
   prevWifiLevel=-100;lastClockShown[0]='\0';lastPriceShown[0]='\0';
-  lastDisplayA=lastDisplayR=UINT32_MAX;prevRateHundredths=-1;currentPickFrame=255;
+  lastDisplayA=lastDisplayR=UINT32_MAX;lastRateShown[0]='\0';currentPickFrame=255;
 }
 void paintDisplay(bool all=false) {
   if(configure || !displayEnabled()) return;
@@ -571,7 +574,7 @@ void startSetup() {
   Serial.printf("Setup AP PEPEW-Setup password=%s, URL http://192.168.4.1\n",setupKey.c_str());
   if(!webStarted) {
     web.on("/",HTTP_GET,[](){
-      String h=R"HTML(<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PEPEW Clock Setup</title><style>*{box-sizing:border-box}body{margin:0;background:#0c1420;color:#edf4ff;font:16px system-ui,sans-serif;padding:22px}main{max-width:480px;margin:auto;background:#172438;border:1px solid #34465e;border-radius:22px;padding:26px;box-shadow:0 14px 38px #0005}.logo{text-align:center;font-size:38px;font-weight:900;letter-spacing:3px;color:#b9fa57}.sub{text-align:center;color:#afc1d5;margin:4px 0 24px}label{display:block;margin:15px 0 6px;font-weight:600}input,select{width:100%;padding:13px;border-radius:10px;border:1px solid #536a81;background:#0e192a;color:white;font:inherit}small{display:block;color:#b6c8d9;margin-top:6px}button{width:100%;margin-top:25px;border:0;border-radius:12px;padding:15px;background:#b9fa57;color:#17230b;font-size:17px;font-weight:800}</style></head><body><main><div class="logo">PEPEW</div><p class="sub">CLOCK v1.5.9 · Wi-Fi 2.4 GHz</p><form method="POST" action="/save"><label>Wi-Fi SSID</label><input name="s" maxlength="32" required value=")HTML";
+      String h=R"HTML(<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PEPEW Clock Setup</title><style>*{box-sizing:border-box}body{margin:0;background:#0c1420;color:#edf4ff;font:16px system-ui,sans-serif;padding:22px}main{max-width:480px;margin:auto;background:#172438;border:1px solid #34465e;border-radius:22px;padding:26px;box-shadow:0 14px 38px #0005}.logo{text-align:center;font-size:38px;font-weight:900;letter-spacing:3px;color:#b9fa57}.sub{text-align:center;color:#afc1d5;margin:4px 0 24px}label{display:block;margin:15px 0 6px;font-weight:600}input,select{width:100%;padding:13px;border-radius:10px;border:1px solid #536a81;background:#0e192a;color:white;font:inherit}small{display:block;color:#b6c8d9;margin-top:6px}button{width:100%;margin-top:25px;border:0;border-radius:12px;padding:15px;background:#b9fa57;color:#17230b;font-size:17px;font-weight:800}</style></head><body><main><div class="logo">PEPEW</div><p class="sub">CLOCK v1.6.1 · Wi-Fi 2.4 GHz</p><form method="POST" action="/save"><label>Wi-Fi SSID</label><input name="s" maxlength="32" required value=")HTML";
       h+=htmlEscape(ssid);
       h+=R"HTML("><label>Wi-Fi password</label><input name="p" type="password" maxlength="63" autocomplete="new-password"><small>Leave blank to keep the existing password</small><label>PEPEW wallet</label><input name="w" maxlength="80" required value=")HTML";
       h+=htmlEscape(wallet);
@@ -1130,13 +1133,6 @@ void loop() {
       setupTriggered=true;drop("Setup button");startSetup();
     }
   } else {
-    if(pressed && !setupTriggered && !configure && displayEnabled() &&
-       millis()-pressed>=80UL && millis()-pressed<=2200UL) {
-      showPoolEstimate=!showPoolEstimate;
-      prevRateHundredths=-1;
-      Serial.printf("[HASHRATE] TFT mode=%s (L measured H/s, P share-derived MH/s)\n",
-        showPoolEstimate?"POOL":"LOCAL");
-    }
     pressed=0;setupTriggered=false;
   }
   if(!healthy) {delay(500);return;}

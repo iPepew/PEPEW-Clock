@@ -1,3 +1,10 @@
+# v1.6.1 (2026-12-06)
+
+- TFT: PEPEW Miner helmeted frog logo and animated PepewPick, RGB565.
+- TFT: share-derived pool estimate only, MH/s; placeholder during warm-up; fixed display cache and removed short BOOT toggle. Long BOOT setup retained.
+- Physical H/s remains in diagnostics. No change to HooHash, share accounting, Stratum or signed OTA safeguards.
+- Physical hardware and live-pool stability validation pending.
+
 # v1.4.6 RC1 (2026-11-28)
 
 - Fixed missing mbedTLS SHA-256 header by using tested portable SHA256/SHA256d for Stratum coinbase and Merkle tree.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Original regression checks for the PEPEW Clock 1.6.0 diagnostics."""
+"""Original regression checks for the PEPEW Clock 1.6.1 diagnostics."""
 from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
@@ -8,7 +8,7 @@ ota = (root / "PEPEWMiner" / "clock_ota.cpp").read_text(encoding="utf-8")
 
 checks = {
     "matching firmware and OTA version":
-        '#define FW_VERSION "1.6.0"' in src and 'gVersion = "1.6.0"' in ota,
+        '#define FW_VERSION "1.6.1"' in src and 'gVersion = "1.6.1"' in ota,
     "flow ledger":
         all(name in src for name in ("FLOW_FOUND", "FLOW_NET", "FLOW_RX", "LINK_DROP", "NOTIFY")),
     "socket byte and frame telemetry":
@@ -39,4 +39,4 @@ for name, passed in checks.items():
     print(("PASS" if passed else "FAIL") + ": " + name)
 if not all(checks.values()):
     raise SystemExit(1)
-print("PEPEW 1.6.0 diagnostic accounting assertions PASS")
+print("PEPEW 1.6.1 diagnostic accounting assertions PASS")

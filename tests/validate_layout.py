@@ -21,10 +21,10 @@ checks={
  'Wi-Fi diagnostics': 'SerialTrace::event("DIFFICULTY' in s and 'active=%u auth=%u wifi=%u pool=%u' in s,
  'Two independent outstanding submits': 'MAX_OUTSTANDING_SHARES = 2' in s and 'findOutstanding((uint32_t)id)' in s,
  'Frog Price bottom panel': 'tft.drawRGBBitmap(13,206,PEPEW_FROG' in s and 'tft.print("Price")' in s and 'tft.print("PepePow")' not in s,
- 'Refined animated pick': 'PEPEW_PICKS[frame]' in s and (Path(__file__).resolve().parent.parent/'assets'/'firmware-icons'/'pick_1.png').exists(),
+ 'Refined animated pick': 'PEPEW_PICKS[frame]' in s and (Path(__file__).resolve().parent.parent/'assets'/'firmware-icons'/'v1.6.1'/'pepewpick_1.png').exists(),
  'Portable double SHA256': '#include "sha256_compat.h"' in s and 'pepew_sha256d(data,size,digest)' in s and 'mbedtls_sha256' not in s,
  'On-device SHA256 self-test': 'bool stratumHashCheck()' in s and 'shaOk=stratumHashCheck()' in s,
- 'Firmware version': '#define FW_VERSION "1.6.0"' in s,
+ 'Firmware version': '#define FW_VERSION "1.6.1"' in s,
  'Serial-only diagnostics': '#include "serial_trace.h"' in s and 'SerialTrace::event(' in s and 'SdTrace' not in s,
  'No SD logging code in firmware': '#include <SD.h>' not in s and 'sd_diag.h' not in s and 'SD.begin' not in s and not (Path(__file__).resolve().parent.parent/'PEPEWMiner'/'sd_diag.h').exists(),
  'Serial diagnostic no SD library': '#include <SD.h>' not in (Path(__file__).resolve().parent.parent/'PEPEWMiner'/'serial_trace.h').read_text(),
@@ -57,7 +57,9 @@ checks.update({
  'OTA cautious software recovery': 'esp_ota_set_boot_partition(old)' in ota and 'clockOtaHealthTick' in ota,
  'OTA quiescence handshake': 'clockOtaSetTransferHook(otaTransferHook)' in s and 'if(otaTransferRequested)' in s and 'gTransferHook(true)' in ota and 'gTransferHook(false)' in ota,
  'No parallel market quote during OTA': 'priceFetching=true;' in s and 'if(!otaTransferRequested) fetchPrice();' in s,
- 'Measured and share-derived TFT display modes': 'showPoolEstimate=!showPoolEstimate;' in s and 'P share-derived MH/s' in s and 'poolRateMhs=' in s,
+ 'Pool-only TFT display': 'showPoolEstimate' not in s and 'tft.print(" MH/s")' in s and 'poolRateMhs=' in s and 'poolRateWindowMs<60000UL' in s and 'strcmp(shown,lastRateShown)==0' in s,
+ 'Long BOOT setup retained': 'millis()-pressed>3000' in s and 'startSetup();' in s,
+ 'New frog asset': (Path(__file__).resolve().parent.parent/'assets'/'firmware-icons'/'v1.6.1'/'pepew-miner.png').exists(),
  'OTA verifies internal heap and stack headroom': 'internalFree=%u' in ota and 'taskStackFree=%u' in ota and 'heap_caps_get_free_size' in ota,
  'OTA detailed heap diagnostics': 'OTA_HTTP\\tstage=firmware' in ota and 'OTA_MEMORY\\tphase=manifest_released' in ota and 'requiredFree=50000' in ota,
  'No SD heap allocation': 'SD.begin' not in s and 'SdTrace::begin' not in s,
@@ -69,3 +71,37 @@ checks.update({
 })
 for k,v in checks.items():print(('PASS' if v else 'FAIL')+'  '+k)
 assert all(checks.values())
+# Exact PNG/RGB565 equivalence and animation regression. Uses stdlib only.
+import re, struct, zlib
+root=Path(__file__).resolve().parent.parent
+icon_header=(root/'PEPEWMiner'/'pepew_icons.h').read_text()
+def png565(path,w,h):
+    data=path.read_bytes()
+    assert data[:8]==b'\x89PNG\r\n\x1a\n'
+    pos=8; chunks=[]
+    while pos<len(data):
+        n=struct.unpack_from('>I',data,pos)[0]
+        typ=data[pos+4:pos+8]; chunk=data[pos+8:pos+8+n]
+        if typ==b'IHDR': assert struct.unpack('>IIBBBBB',chunk)==(w,h,8,2,0,0,0)
+        if typ==b'IDAT': chunks.append(chunk)
+        pos+=12+n
+    pixels=zlib.decompress(b''.join(chunks))
+    assert len(pixels)==h*(1+3*w)
+    vals=[]
+    for y in range(h):
+        row=pixels[y*(1+3*w):(y+1)*(1+3*w)]
+        assert row[0]==0
+        for i in range(1,len(row),3):
+            r,g,b=row[i:i+3]
+            vals.append((r>>3)<<11 | (g>>2)<<5 | (b>>3))
+    return vals
+frames=[]
+for name,filename,w,h in [('PEPEW_FROG','pepew-miner.png',27,24)]+[(f'PEPEW_PICK_{i}',f'pepewpick_{i}.png',40,36) for i in range(3)]:
+    match=re.search(r'\b'+name+r'\[\] PROGMEM = \{(.*?)\};',icon_header,re.S)
+    assert match, name
+    vals=[int(v,16) for v in re.findall(r'0x[0-9a-fA-F]+',match.group(1))]
+    assert len(vals)==w*h and vals==png565(root/'assets'/'firmware-icons'/'v1.6.1'/filename,w,h), name
+    assert 40<sum(v!=0 for v in vals)<len(vals)*0.95
+    if name.startswith('PEPEW_PICK'): frames.append(tuple(vals))
+assert len(set(frames))==3
+print('PASS  Published RGB565 sprites match firmware; animation frames distinct')
