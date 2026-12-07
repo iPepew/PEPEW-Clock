@@ -8,6 +8,7 @@ on:
       - "tests/**"
       - "scripts/**"
       - ".github/workflows/auto-ota-stable.yml"
+      - "ota/release-request.json"
   workflow_dispatch:
     inputs:
       publish_stable:
@@ -30,8 +31,11 @@ jobs:
     outputs:
       version: ${{ steps.check.outputs.version }}
       publish: ${{ steps.check.outputs.publish }}
+      approved: ${{ steps.approval.outputs.approved }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 2
       - id: check
         name: Require strict version upgrade over signed stable manifest
         shell: bash
@@ -53,6 +57,22 @@ jobs:
             echo "publish=false" >> "$GITHUB_OUTPUT"
             echo "No newer firmware (source $new; stable $old); skip release"
           fi
+
+      - id: approval
+        name: Verify explicit version-specific release approval
+        env:
+          MANUAL_APPROVAL: ${{ inputs.publish_stable }}
+          CANDIDATE_VERSION: ${{ steps.check.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          approved=false
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ "$MANUAL_APPROVAL" = true ]; then
+            approved=true
+          elif [ "$GITHUB_EVENT_NAME" = push ] && python3 scripts/check_release_request.py "$CANDIDATE_VERSION"; then
+            approved=true
+          fi
+          echo "approved=$approved" >> "$GITHUB_OUTPUT"
 
   build:
     needs: version
@@ -97,7 +117,7 @@ jobs:
 
   publish:
     needs: [version, build]
-    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.publish_stable == true && needs.version.outputs.publish == 'true'
+    if: github.ref == 'refs/heads/main' && needs.version.outputs.approved == 'true' && needs.version.outputs.publish == 'true'
     runs-on: ubuntu-latest
     environment: ota-production
     permissions:

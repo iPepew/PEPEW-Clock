@@ -14,8 +14,9 @@ assert 'sameSecret(supplied,csrf)' in lan and 'sameSecret(metrics->header("Autho
 assert 's.hostHeader()' in lan and 'privateAddress(peer)' in lan
 assert 'LanDiagnostics::suspendForSetup()' in src and 'LanDiagnostics::pause(true)' in src
 assert 'credentials' not in lan[lan.index('char json[2400]'):lan.index('inline void closeServer')]
-assert "github.event_name == 'workflow_dispatch'" in workflow
-assert 'inputs.publish_stable == true' in workflow
+assert 'check_release_request.py' in workflow
+assert "needs.version.outputs.approved == 'true'" in workflow
+assert 'MANUAL_APPROVAL' in workflow
 for field in ('device_id','boot_id','local_hps','pool_mhs','accepted_wire_diff_sum','ack_timeouts','matrix_ms'):
     assert '\\"'+field+'\\"' in lan,field
 print('LAN source contract PASS (not hardware validation)')
