@@ -1,0 +1,19 @@
+#!/usr/bin/env python3
+from pathlib import Path
+root=Path(__file__).resolve().parents[1]
+src=(root/'PEPEWMiner/PEPEWMiner.ino').read_text()
+ota=(root/'PEPEWMiner/clock_ota.cpp').read_text()
+assert 'setInsecure()' not in src and 'setInsecure()' not in ota
+assert 'client.useBuiltinCACertBundle()' in src
+assert 'http.writeToStream(&sink)' in src and 'PriceBodySink::LIMIT' in src
+assert 'web.authenticate("admin",setupKey.c_str())' in src
+assert 'web.arg("csrf")!=setupCsrf' in src and 'htmlEscape(poolPassword)' not in src
+assert src.index('web.arg("csrf")!=setupCsrf') < src.index('prefs.putString("ssid",s)')
+assert 'setupWasConfigured && millis()-setupStartedAt>=SETUP_TIMEOUT_MS' in src
+assert 'pepewJsonShape(line.c_str(),line.length(),16)' in src
+assert 'pepewValidDifficulty(nextDiff)' in src and 'cJSON_GetArraySize(branches)>64' in src
+assert ota.index('if(!signedManifest(m))') < ota.index('if(!m.enabled)') < ota.index('if(!newerVersion(m.version))')
+assert 'm.url!=expectedUrl' in ota and 'cJSON_GetArraySize(doc)==9' in ota
+assert 'esp_ota_mark_app_valid_cancel_rollback()!=ESP_OK' in ota
+assert 'clockOtaHealthTick(healthy && miningTaskHandle && shareQueue && workerHealthy)' in src
+print('Security source regressions PASS')

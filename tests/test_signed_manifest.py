@@ -23,8 +23,12 @@ with tempfile.TemporaryDirectory() as d:
     (d/'s.der').write_bytes(bytes.fromhex(m['signature']))
     ok=subprocess.run(['openssl','dgst','-sha256','-verify',str(d/'key.pem'),'-signature',str(d/'s.der'),str(d/'m.txt')],capture_output=True,text=True)
     assert ok.returncode==0,(ok.stdout,ok.stderr)
-    corrupted=dict(m);corrupted['version']='1.4.8'
-    (d/'m.txt').write_bytes(canonical(corrupted))
-    fail=subprocess.run(['openssl','dgst','-sha256','-verify',str(d/'key.pem'),'-signature',str(d/'s.der'),str(d/'m.txt')],capture_output=True,text=True)
-    assert fail.returncode!=0,'Tampered manifest unexpectedly verified'
+    mutations={'version':'0.0.0','enabled':not m['enabled'],'size':m['size']+1,
+               'sha256':'0'*64,'url':m['url']+'.bad','board':m['board']+'-bad',
+               'channel':m['channel']+'-bad'}
+    for field,value in mutations.items():
+        corrupted=dict(m);corrupted[field]=value
+        (d/'m.txt').write_bytes(canonical(corrupted))
+        fail=subprocess.run(['openssl','dgst','-sha256','-verify',str(d/'key.pem'),'-signature',str(d/'s.der'),str(d/'m.txt')],capture_output=True,text=True)
+        assert fail.returncode!=0,f'Tampered manifest field {field} unexpectedly verified'
 print('P-256 OTA manifest signature verified; tampering rejected')

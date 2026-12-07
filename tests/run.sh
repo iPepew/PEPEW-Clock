@@ -10,6 +10,9 @@ c++ -std=c++11 "$root/tests/chain.cpp" ./*.o -lm -o chain
 ./chain
 c++ -std=c++11 "$root/tests/sha256_vectors.cpp" ./*.o -lm -o sha256_vectors
 ./sha256_vectors
+c++ -std=c++11 "$root/tests/test_network_guard.cpp" -o network_guard
+./network_guard
+python3 "$root/tests/test_security_162.py"
 python3 "$root/tests/test_meter.py"
 python3 "$root/tests/test_hashrate_accounting.py"
 python3 "$root/tests/test_stratum_flow.py"

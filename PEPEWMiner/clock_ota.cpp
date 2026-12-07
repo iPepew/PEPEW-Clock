@@ -1,5 +1,5 @@
 /*
- * PEPEW Clock v1.6.1: signed GitHub Releases OTA + English TFT status.
+ * PEPEW Clock v1.6.2: signed GitHub Releases OTA + English TFT status.
  * SHA-256 and signed manifest, HTTPS CA validation, two OTA app slots.
  * The bootloader in standard Arduino core may NOT have automatic crash rollback.
  * This module includes a limited application-level trial/rollback mechanism.
@@ -22,6 +22,7 @@
 #include "serial_trace.h"
 #include "ota_public_key.h"
 #include "sha256_compat.h"
+#include "network_guard.h"
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
@@ -50,7 +51,7 @@ constexpr uint32_t kCheckIntervalMs = 6UL*60*60*1000; // then every six hours
 constexpr uint32_t kRetryIntervalMs = 30UL*60*1000;
 constexpr uint32_t kHealthWindowMs = 120000;
 constexpr uint32_t kMaxImageSize = 0x300000;     // 3MB per OTA slot
-const char *gVersion = "1.6.1";
+const char *gVersion = "1.6.2";
 volatile bool gSuspended = false;
 bool gTrial = false;
 bool gReady = false;
@@ -150,17 +151,20 @@ bool signedManifest(const Manifest &m) {
   return rc==0;
 }
 bool parseManifest(const String &json,Manifest &m) {
-  if(json.length()>2048)return false;
-  cJSON *doc=cJSON_Parse(json.c_str());
+  if(json.length()>2048 || !pepewJsonShape(json.c_str(),json.length(),16))return false;
+  cJSON *doc=cJSON_ParseWithOpts(json.c_str(),nullptr,1);
   if(!doc)return false;
   auto getStr=[doc](const char *key)->String{
-    const char *s=cJSON_GetStringValue(cJSON_GetObjectItem(doc,key));
+    const char *s=cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(doc,key));
     return s?String(s):String();
   };
-  cJSON *schema=cJSON_GetObjectItem(doc,"schema");
-  cJSON *bytes=cJSON_GetObjectItem(doc,"size");
-  cJSON *enabled=cJSON_GetObjectItem(doc,"enabled");
-  const bool valid=cJSON_IsObject(doc)&&cJSON_IsNumber(schema)&&schema->valuedouble==1 &&
+  cJSON *schema=cJSON_GetObjectItemCaseSensitive(doc,"schema");
+  cJSON *bytes=cJSON_GetObjectItemCaseSensitive(doc,"size");
+  cJSON *enabled=cJSON_GetObjectItemCaseSensitive(doc,"enabled");
+  bool exactFields=cJSON_IsObject(doc)&&cJSON_GetArraySize(doc)==9;
+  const char *names[]={"board","channel","version","sha256","url","signature"};
+  for(const char *name:names) exactFields=exactFields && cJSON_IsString(cJSON_GetObjectItemCaseSensitive(doc,name));
+  const bool valid=exactFields&&cJSON_IsNumber(schema)&&schema->valuedouble==1 &&
                    cJSON_IsNumber(bytes)&&bytes->valuedouble>=0 &&
                    bytes->valuedouble<=kMaxImageSize &&
                    (cJSON_IsTrue(enabled)||cJSON_IsFalse(enabled));
@@ -296,8 +300,9 @@ bool downloadAndApply(const Manifest &m) {
   // Record the preceding OTA slot for app-level recovery BEFORE changing otadata.
   Preferences p;
   if(!p.begin("pepew-ota",false)) {Update.abort();return false;}
-  p.putString("prev",running->label);p.putUChar("tries",0);
-  if(!p.putBool("trial",true)) {p.end();Update.abort();return false;}
+  if(p.putString("prev",running->label)!=strlen(running->label) || p.putUChar("tries",0)!=1 || p.putBool("trial",true)!=1) {
+    p.end();Update.abort();return false;
+  }
   p.end();
   if(!Update.end(false)) {
     Serial.printf("[OTA] Update.end failed: %s\n",Update.errorString());
@@ -327,7 +332,20 @@ bool fetchManifestJson(String &json) {
   const uint32_t started=millis();
   const int status=https.GET();
   const int length=https.getSize();
-  if(status==HTTP_CODE_OK && length>=0 && length<=2048) json=https.getString();
+  if(status==HTTP_CODE_OK && length>0 && length<=2048 && json.reserve(length)) {
+    NetworkClient *stream=https.getStreamPtr();
+    const uint32_t bodyStarted=millis();
+    while(json.length()<static_cast<size_t>(length) && millis()-bodyStarted<10000UL) {
+      if(stream->available()) {
+        const int c=stream->read();
+        if(c<=0 || !json.concat(static_cast<char>(c))) {json="";break;}
+      } else {
+        if(!stream->connected())break;
+        vTaskDelay(pdMS_TO_TICKS(1));
+      }
+    }
+    if(json.length()!=static_cast<size_t>(length)) json="";
+  }
   char tlsError[160]={};
   if(status!=HTTP_CODE_OK)net.lastError(tlsError,sizeof(tlsError));
   SerialTrace::event("OTA_HTTP\tstage=manifest http=%d length=%d received=%u elapsedMs=%lu freeHeap=%u maxAlloc=%u tls=%s",
@@ -353,14 +371,17 @@ bool checkOnce() {
     ESP.getFreeHeap(),ESP.getMaxAllocHeap());
   Manifest m;
   if(!parseManifest(json,m)) {Serial.println("[OTA] invalid manifest schema/board");return false;}
-  if(!m.enabled) {SerialTrace::event("OTA_CHECK\tresult=CHANNEL_DISABLED");return true;}
-  if(!newerVersion(m.version)) {SerialTrace::event("OTA_CHECK\tresult=UP_TO_DATE current=%s remote=%s",gVersion,m.version.c_str());return true;}
-  if(m.size<100000 || m.size>kMaxImageSize || !validHex(m.sha,64) ||
-     !m.url.startsWith(kReleasePrefix) || !m.url.endsWith(".bin") ||
-     m.url.indexOf('@')>=0 || m.url.indexOf('?')>=0) {
+  if(!signedManifest(m)) {Serial.println("[OTA] MANIFEST SIGNATURE INVALID");return false;}
+  if(!m.enabled) {
+    if(m.size!=0 || m.sha.length()!=0 || m.url.length()!=0)return false;
+    SerialTrace::event("OTA_CHECK\tresult=CHANNEL_DISABLED");return true;
+  }
+  const String expectedUrl=String(kReleasePrefix)+"v"+m.version+"/PEPEW-Clock-ESP32S3.bin";
+  if(m.size<100000 || m.size>kMaxImageSize || !validHex(m.sha,64) || m.url!=expectedUrl) {
     Serial.println("[OTA] unsafe/incompatible update fields");return false;
   }
-  if(!signedManifest(m)) {Serial.println("[OTA] MANIFEST SIGNATURE INVALID");return false;}
+
+  if(!newerVersion(m.version)) {SerialTrace::event("OTA_CHECK\tresult=UP_TO_DATE current=%s remote=%s",gVersion,m.version.c_str());return true;}
   SerialTrace::event("OTA_CHECK\tresult=SIGNED_UPDATE_AVAILABLE current=%s remote=%s bytes=%lu signature=ECDSA_P256_VALID",
     gVersion,m.version.c_str(),(unsigned long)m.size);
   setUi(OTA_UI_AVAILABLE);
@@ -424,16 +445,18 @@ void clockOtaEarlyBoot(const char *version) {
 }
 void clockOtaHealthTick(bool selfTestsAndWorkerOK) {
   if(!gTrial || gReady || !selfTestsAndWorkerOK || millis()-gStartup<kHealthWindowMs)return;
-  Preferences p;
-  if(!p.begin("pepew-ota",false))return;
-  p.putBool("trial",false);p.putUChar("tries",0);p.end();
-  gReady=true;gTrial=false;
   const esp_partition_t *running=esp_ota_get_running_partition();
   if(running) {
     esp_ota_img_states_t state;
-    if(esp_ota_get_state_partition(running,&state)==ESP_OK && state==ESP_OTA_IMG_PENDING_VERIFY)
-      esp_ota_mark_app_valid_cancel_rollback();
+    if(esp_ota_get_state_partition(running,&state)==ESP_OK && state==ESP_OTA_IMG_PENDING_VERIFY &&
+       esp_ota_mark_app_valid_cancel_rollback()!=ESP_OK)return;
   }
+  Preferences p;
+  if(!p.begin("pepew-ota",false))return;
+  const bool cleared=p.putUChar("tries",0)==1 && p.putBool("trial",false)==1;
+  p.end();
+  if(!cleared)return;
+  gReady=true;gTrial=false;
   setUi(OTA_UI_SUCCESS,100);
   Serial.println("[OTA] probation complete: app operational");
 }
