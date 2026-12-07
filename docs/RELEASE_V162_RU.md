@@ -7,3 +7,8 @@
 - Host tests and CI are required; physical TFT/headless, price endpoints, setup and power-loss recovery must be verified before stable activation.
 
 Stable OTA is unchanged while this candidate remains off main.
+
+## LAN Management & Diagnostics (candidate)
+- Local private IPv4 management, individual admin credentials, read-only connection settings.
+- Optional token-protected metrics on port 8080; OFF/ECO/NORMAL/DEBUG applied without reboot. See [LAN diagnostics](LAN_DIAGNOSTICS_V162.md).
+- Stable publication now requires an explicit manual workflow dispatch after hardware testing.

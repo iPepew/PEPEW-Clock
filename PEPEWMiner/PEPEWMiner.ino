@@ -28,6 +28,7 @@
 #include "serial_trace.h"
 #include "miner_snapshot.h"
 #include "network_guard.h"
+#include "lan_diagnostics.h"
 #include <esp_ota_ops.h>
 #include <esp_heap_caps.h>
 #include <ctype.h>
@@ -90,7 +91,8 @@ static const uint32_t SHARE_MIN_GAP_CEIL_MS=5000U;
 uint32_t pacingFloorMs=SHARE_MIN_GAP_FLOOR_MS, pacingCeilMs=SHARE_MIN_GAP_CEIL_MS;
 bool pacingFast=false;
 uint32_t submitMinGapMs=SHARE_MIN_GAP_FLOOR_MS;
-uint32_t shareTxFailures=0, shareAckCount=0, totalAckLagMs=0;
+uint32_t shareTxFailures=0, shareAckCount=0;
+uint64_t totalAckLagMs=0;
 uint8_t replySuccessStreak=0;
 OutstandingShare outstanding[MAX_OUTSTANDING_SHARES] = {};
 uint8_t pendingCount = 0;
@@ -114,6 +116,8 @@ static QueueHandle_t shareQueue=nullptr;
 static TaskHandle_t miningTaskHandle=nullptr;
 static uint64_t workerHashes=0;
 static uint32_t workerLastHashAt=0, workerFound=0, workerQueueDropped=0;
+static uint32_t workerMatrixMs=0, workerMatrixCount=0;
+static uint32_t lanPoolConnections=0, lanWifiConnections=0;
 // MinerSnapshot is declared in miner_snapshot.h before Arduino-generated prototypes.
 MinerSnapshot readMinerSnapshot() {
   MinerSnapshot out={};
@@ -180,6 +184,9 @@ void miningTask(void*) {
       memcpy(targetLocal,snapshot.target,32);
       uint32_t start=millis();
       pow_prepare(headerLocal); // NEVER called by the networking task after startup.
+      portENTER_CRITICAL(&miningMux);
+      workerMatrixMs=millis()-start;++workerMatrixCount;
+      portEXIT_CRITICAL(&miningMux);
       seenGeneration=snapshot.generation;nextNonce=esp_random();
       SerialTrace::event("WORK_START\tgen=%lu\tmatrix_ms=%lu\tcore=%d",
         (unsigned long)seenGeneration,(unsigned long)(millis()-start),xPortGetCoreID());
@@ -359,6 +366,7 @@ void logWifiTransition() {
   if(now==lastState)return;
   lastState=now;
   if(now==WL_CONNECTED) {
+    ++lanWifiConnections;
     SerialTrace::event("WIFI\tconnected=1 ip=%s rssi=%d dBm gateway=%s mac=%s",
       WiFi.localIP().toString().c_str(),WiFi.RSSI(),
       WiFi.gatewayIP().toString().c_str(),WiFi.macAddress().c_str());
@@ -584,6 +592,7 @@ bool setupAccess() {
 void startSetup() {
   if(configure) return;
   configure=true; clockOtaSuspend(true); online=authorized=subscribed=active=false; pauseMining(); pool.stop();
+  if(!LanDiagnostics::suspendForSetup()){Serial.println("LAN task did not stop; rebooting safely");ESP.restart();return;}
   for(auto &slot:outstanding) slot.id=0; pendingCount=0;
   char key[14];
   snprintf(key,sizeof(key),"%08lx%04lx",(unsigned long)esp_random(),(unsigned long)(esp_random()&0xFFFF));
@@ -618,7 +627,7 @@ void startSetup() {
       h+=htmlEscape(poolHost);
       h+=R"HTML("><label>Pool port</label><input id="port" name="port" type="number" min="1" max="65535" required value=")HTML";
       h+=String(poolPort);
-      h+=R"HTML("><label>Stratum password</label><input id="poolpass" name="poolpass" type="password" maxlength="128" autocomplete="new-password"><small>Blank keeps the password for the same pool; a changed pool uses x unless specified. Three pool presets; custom endpoint supported. SOLO is not configured.</small><button type="submit">Save and restart</button></form></main><script>function choosePool(){const p={lab:['pool.pepepow.net',39333,'x'],bowser:['bowserlab.ddns.net',9912,'x'],zpool:['hoohash-pepew.sea.mine.zpool.ca',8335,'c=PEPEW,zap=PEPEW']}[document.getElementById('preset').value];if(p){document.getElementById('host').value=p[0];document.getElementById('port').value=p[1];document.getElementById('poolpass').value=p[2]}}if(document.getElementById('host').value==='pool.pepepow.net'&&document.getElementById('port').value==='39333')document.getElementById('preset').value='lab';</script></body></html>)HTML";
+      h+=R"HTML("><label>Stratum password</label><input id="poolpass" name="poolpass" type="password" maxlength="128" autocomplete="new-password"><small>Blank keeps the password for the same pool; a changed pool uses x unless specified. Three pool presets; custom endpoint supported. SOLO is not configured.</small><h2>LAN Management</h2><small>Trusted private LAN only. Set both credentials once to enable the local panel. Leave blank to keep existing credentials. Use distinct random values.</small><label>LAN admin password (16-64 characters)</label><input name="lanadmin" type="password" maxlength="64" autocomplete="new-password"><label>Metrics API token (32-64 letters, digits, dot, underscore or hyphen)</label><input name="lantoken" type="password" maxlength="64" autocomplete="new-password"><label><input type="checkbox" name="landisable" value="1" style="width:auto"> Disable LAN management entirely</label><button type="submit">Save and restart</button></form></main><script>function choosePool(){const p={lab:['pool.pepepow.net',39333,'x'],bowser:['bowserlab.ddns.net',9912,'x'],zpool:['hoohash-pepew.sea.mine.zpool.ca',8335,'c=PEPEW,zap=PEPEW']}[document.getElementById('preset').value];if(p){document.getElementById('host').value=p[0];document.getElementById('port').value=p[1];document.getElementById('poolpass').value=p[2]}}if(document.getElementById('host').value==='pool.pepepow.net'&&document.getElementById('port').value==='39333')document.getElementById('preset').value='lab';</script></body></html>)HTML";
       web.send(200,"text/html; charset=utf-8",h);
     });
     web.on("/save",HTTP_POST,[](){
@@ -639,6 +648,9 @@ void startSetup() {
       if(h.length()==0) h="pool.pepepow.net";
       if(wr.length()==0) wr="esp32";
       if(!pp.length()) pp=(h==poolHost && requestedPort==poolPort && poolPassword.length())?poolPassword:String("x");
+      const String lanAdmin=web.arg("lanadmin"),lanToken=web.arg("lantoken");
+      const bool lanDisable=web.arg("landisable")=="1";
+      if(!lanDisable && (lanAdmin.length() || lanToken.length()) && !LanDiagnostics::validCredentials(lanAdmin,lanToken)) {web.send(400,"text/plain","Invalid LAN credentials");return;}
       // Check each NVS write; this does not make the multi-key operation atomic.
       bool saved=prefs.putString("ssid",s)==s.length();
       if(p.length()) saved=(prefs.putString("pass",p)==p.length()) && saved;
@@ -647,6 +659,7 @@ void startSetup() {
       saved=(prefs.putString("pool",h)==h.length()) && saved;
       saved=(prefs.putUShort("port",requestedPort)==sizeof(uint16_t)) && saved;
       saved=(prefs.putString("poolpass",pp)==pp.length()) && saved;
+      if(saved)saved=LanDiagnostics::configureCredentials(lanAdmin,lanToken,lanDisable);
       if(!saved) {web.send(500,"text/plain","Configuration write failed; verify settings and retry");return;}
       setupCsrf="";
       web.send(200,"text/plain","Saved. Rebooting..."); delay(350);ESP.restart();
@@ -870,7 +883,7 @@ void runPool() {
   if(!online) {
     if((int32_t)(millis()-retryAt)<0) return;
     if(!pool.connect(poolHost.c_str(),poolPort,2500)) {drop("Pool unreachable");return;}
-    online=true;lastRx=millis();sessionConnectedAt=lastRx;note("Subscribing");
+    online=true;++lanPoolConnections;lastRx=millis();sessionConnectedAt=lastRx;note("Subscribing");
     SerialTrace::event("CONNECT\tworker=%s\thost=%s\tport=%u",stratumWorker.c_str(),poolHost.c_str(),(unsigned)poolPort);
     if(!request(1,"mining.subscribe",{"PEPEW-Clock/" FW_VERSION}))drop("Stratum subscribe TX failed");return;
   }
@@ -1121,6 +1134,33 @@ bool stratumHashCheck() {
   return memcmp(output,expected,sizeof(expected))==0;
 }
 
+
+// Called only by the Arduino loop: the network task never reads live miner globals.
+void publishLanSnapshot() {
+  if(!LanDiagnostics::configured())return;
+  static uint32_t last=0;static uint8_t lastMode=255;
+  const uint32_t now=millis();const uint8_t current=LanDiagnostics::currentMode();
+  if(current==lastMode && now-last<LanDiagnostics::intervalMs(current))return;
+  last=now;lastMode=current;
+  LanDiagnostics::Snapshot s={};const MinerSnapshot m=readMinerSnapshot();
+  s.uptime_s=(double)esp_timer_get_time()/1000000.0;
+  s.local_hps=realRate;s.pool_mhs=poolRateMhs;s.hashes=m.hashes;s.found=m.found;
+  s.submitted=submittedShares;s.accepted=accepted;s.rejected=rejected;
+  s.accepted_wire_diff_sum=acceptedWireDiffSum;s.rejected_wire_diff_sum=rejectedWireDiffSum;
+  s.stale=staleCandidates;s.queue_dropped=m.queueDropped;s.queue_depth=shareQueue?uxQueueMessagesWaiting(shareQueue):0;
+  s.ack_timeouts=shareReplyTimeouts;s.unmatched_acks=unmatchedAcks;s.abandoned=discardedInflight;s.inflight=pendingCount;
+  s.ack_count=shareAckCount;s.ack_latency_sum_ms=totalAckLagMs;s.wire_diff=jobDiff;s.gap_ms=submitMinGapMs;s.fast=pacingFast;
+  s.cpu_mhz=ESP.getCpuFreqMHz();s.rssi_dbm=WiFi.status()==WL_CONNECTED?WiFi.RSSI():0;
+  s.heap_free=ESP.getFreeHeap();s.heap_min=ESP.getMinFreeHeap();s.psram_free=ESP.getFreePsram();s.max_alloc=ESP.getMaxAllocHeap();
+  s.reconnects=lanPoolConnections?lanPoolConnections-1:0;s.wifi_reconnects=lanWifiConnections?lanWifiConnections-1:0;
+  s.notify_clean=notifyClean;s.notify_keep=notifyKeep;s.reset_reason=(uint32_t)esp_reset_reason();
+  s.pool_connected=online;s.active=active;s.authorized=authorized;s.tx_failures=shareTxFailures;
+  s.last_job_ms=lastJobAt?now-lastJobAt:0;s.last_hash_ms=m.lastHashAt?now-m.lastHashAt:0;s.pool_window_ms=poolRateWindowMs;
+  s.mining_stack_free=miningTaskHandle?uxTaskGetStackHighWaterMark(miningTaskHandle):0;
+  portENTER_CRITICAL(&miningMux);s.matrix_ms=workerMatrixMs;s.matrix_count=workerMatrixCount;portEXIT_CRITICAL(&miningMux);
+  LanDiagnostics::publish(s);
+}
+
 void setup() {
   Serial.begin(115200);delay(150);
   SerialTrace::event("BOOT\tproduct=PEPEW_CLOCK firmware=%s serial=USB_CDC baud=115200",FW_VERSION);
@@ -1191,6 +1231,7 @@ void setup() {
   if(ssid.length() && wallet.length()) {
     WiFi.mode(WIFI_STA);WiFi.begin(ssid.c_str(),password.c_str());
     note("Connecting WiFi");
+    LanDiagnostics::begin(FW_VERSION,deviceTypeName(),ssid,poolHost,poolPort,wallet,stratumWorker);
   } else startSetup();
   if(xTaskCreatePinnedToCore(priceTask,"price",12288,nullptr,1,nullptr,0)!=pdPASS)
     Serial.println("Price background task creation failed");
@@ -1219,6 +1260,8 @@ void loop() {
     if(webStarted)web.handleClient();delay(2);return;
   }
   if(otaTransferRequested) {
+    LanDiagnostics::pause(true);
+    if(!LanDiagnostics::isStopped()){delay(10);return;}
     if(!otaTransferReady) {
       drop("OTA firmware transfer");
       otaTransferReady=true;
@@ -1231,6 +1274,7 @@ void loop() {
     delay(10);
     return;
   }
+  LanDiagnostics::pause(false);
   if(otaTransferReady) {
     otaTransferReady=false;
     retryAt=millis()+1000UL;
@@ -1240,6 +1284,7 @@ void loop() {
   flushFoundShares();
   uint32_t now=millis();
   updateRate();
+  publishLanSnapshot();
   const MinerSnapshot probationSnapshot=readMinerSnapshot();
   const bool workerHealthy=!active || !authorized || !online ||
     (probationSnapshot.lastHashAt && now-probationSnapshot.lastHashAt<30000UL);

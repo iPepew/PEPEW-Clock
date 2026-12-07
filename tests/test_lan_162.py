@@ -1,0 +1,20 @@
+#!/usr/bin/env python3
+"""Source contract checks only; actual HTTP and hardware behavior requires testing."""
+from pathlib import Path
+root=Path(__file__).resolve().parents[1]
+src=(root/'PEPEWMiner/PEPEWMiner.ino').read_text()
+lan=(root/'PEPEWMiner/lan_diagnostics.h').read_text()
+workflow=(root/'.github/workflows/auto-ota-stable.yml').read_text()
+assert 'LanDiagnostics::publish(s);' in src
+assert 'xQueueOverwrite(snapshots,&s)' in lan and 'xQueuePeek(snapshots,&s,0)' in lan
+assert 'xTaskCreatePinnedToCore(task,"lan_diag",12288,nullptr,1,nullptr,0)' in lan
+assert 'mode.load()==OFF)closeServer(metrics)' in lan
+assert 'management->authenticate("admin",adminPassword.c_str())' in lan
+assert 'sameSecret(supplied,csrf)' in lan and 'sameSecret(metrics->header("Authorization")' in lan
+assert 's.hostHeader()' in lan and 'privateAddress(peer)' in lan
+assert 'LanDiagnostics::suspendForSetup()' in src and 'LanDiagnostics::pause(true)' in src
+assert 'credentials' not in lan[lan.index('char json[2400]'):lan.index('inline void closeServer')]
+assert 'github.event_name == \\'workflow_dispatch\\'' in workflow.replace("'", "\\'")
+for field in ('device_id','boot_id','local_hps','pool_mhs','accepted_wire_diff_sum','ack_timeouts','matrix_ms'):
+    assert '\\"'+field+'\\"' in lan,field
+print('LAN source contract PASS (not hardware validation)')
