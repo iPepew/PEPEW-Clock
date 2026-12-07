@@ -1,4 +1,4 @@
-name: PEPEW Clock - automatic signed stable OTA
+name: PEPEW Clock - candidate build and approved stable OTA
 
 on:
   push:
@@ -9,6 +9,12 @@ on:
       - "scripts/**"
       - ".github/workflows/auto-ota-stable.yml"
   workflow_dispatch:
+    inputs:
+      publish_stable:
+        description: 'Publish signed stable OTA only after hardware validation'
+        type: boolean
+        required: true
+        default: false
 
 permissions:
   contents: read
@@ -91,7 +97,7 @@ jobs:
 
   publish:
     needs: [version, build]
-    if: github.ref == 'refs/heads/main' && needs.version.outputs.publish == 'true'
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.publish_stable == true && needs.version.outputs.publish == 'true'
     runs-on: ubuntu-latest
     environment: ota-production
     permissions:
