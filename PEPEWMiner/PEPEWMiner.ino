@@ -1,4 +1,4 @@
-// PEPEW Clock 1.6.1 signed OTA release candidate — ESP32-S3 N16R8 + 2.8" ILI9341 320x240
+// PEPEW Clock 1.6.2 signed OTA release candidate — ESP32-S3 N16R8 + 2.8" ILI9341 320x240
 // Based on the PEPEW Miner v1.2 working Stratum/HooHash experimental source.
 // GPL-3.0-or-later. Preserve existing license notices; release via signed OTA only.
 #include <Arduino.h>
@@ -27,11 +27,12 @@
 #include "clock_ota.h"
 #include "serial_trace.h"
 #include "miner_snapshot.h"
+#include "network_guard.h"
 #include <esp_ota_ops.h>
 #include <esp_heap_caps.h>
 #include <ctype.h>
 
-#define FW_VERSION "1.6.1"
+#define FW_VERSION "1.6.2"
 // The WORKING wiring verified with v1.4.x. DO NOT use the old v1.2 ZIP pin order.
 #define TFT_CS   10
 #define TFT_RST  11
@@ -68,6 +69,10 @@ static volatile bool priceFetching=false;
 WiFiClient pool;
 String ssid, password, wallet, worker, stratumWorker, poolHost, poolPassword, line, extra1, extra2, job, jobTime, status, setupKey;
 uint16_t poolPort=39333;
+String setupCsrf;
+uint32_t setupStartedAt=0;
+bool setupWasConfigured=false;
+static constexpr uint32_t SETUP_TIMEOUT_MS=10UL*60UL*1000UL;
 uint8_t target[32];
 uint32_t accepted=0, rejected=0, sequence=3;
 uint32_t retryAt=0, lastRx=0, sessionConnectedAt=0;
@@ -374,7 +379,8 @@ void showSetupScreen() {
   tft.setCursor(7,79); tft.print("Password:");
   tft.setCursor(7,105); tft.print(setupKey);
   tft.setCursor(7,141); tft.print("192.168.4.1");
-  tft.setCursor(7,187); tft.printf("Bench %.1f H/s",benchmarkRate);
+  tft.setCursor(7,170); tft.print("Login: admin");
+  tft.setCursor(7,200); tft.print("Same password");
 }
 void wifiIcon(int x,int y,int level) {
   if(level<0)level=0;
@@ -562,6 +568,19 @@ void paintDisplay(bool all=false) {
 }
 
 // -------------------------- Setup portal (only active in AP mode)
+bool setupAccess() {
+  web.sendHeader("Cache-Control","no-store");
+  web.sendHeader("X-Content-Type-Options","nosniff");
+  web.sendHeader("X-Frame-Options","DENY");
+  web.sendHeader("Referrer-Policy","no-referrer");
+  if(!configure || !setupKey.length()) {
+    web.send(403,"text/plain","Setup unavailable");return false;
+  }
+  if(!web.authenticate("admin",setupKey.c_str())) {
+    web.requestAuthentication();return false;
+  }
+  return true;
+}
 void startSetup() {
   if(configure) return;
   configure=true; clockOtaSuspend(true); online=authorized=subscribed=active=false; pauseMining(); pool.stop();
@@ -569,12 +588,27 @@ void startSetup() {
   char key[14];
   snprintf(key,sizeof(key),"%08lx%04lx",(unsigned long)esp_random(),(unsigned long)(esp_random()&0xFFFF));
   setupKey=key;
+  char csrf[33];
+  snprintf(csrf,sizeof(csrf),"%08lx%08lx%08lx%08lx",
+    (unsigned long)esp_random(),(unsigned long)esp_random(),
+    (unsigned long)esp_random(),(unsigned long)esp_random());
+  setupCsrf=csrf;
+  setupStartedAt=millis();
+  setupWasConfigured=ssid.length()>0 && wallet.length()>0;
   WiFi.mode(WIFI_AP);
-  WiFi.softAP("PEPEW-Setup",setupKey.c_str());
-  Serial.printf("Setup AP PEPEW-Setup password=%s, URL http://192.168.4.1\n",setupKey.c_str());
+  if(!WiFi.softAP("PEPEW-Setup",setupKey.c_str(),1,0,1)) {
+    note("Setup AP failed");return;
+  }
+  // TFT boards display the one-time setup password locally. Headless boards need USB.
+  if(!displayEnabled())
+    Serial.printf("Setup AP PEPEW-Setup password=%s, URL http://192.168.4.1; login admin, same password\n",setupKey.c_str());
+  else Serial.println("Setup AP active; credentials on TFT; login admin");
   if(!webStarted) {
     web.on("/",HTTP_GET,[](){
-      String h=R"HTML(<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PEPEW Clock Setup</title><style>*{box-sizing:border-box}body{margin:0;background:#0c1420;color:#edf4ff;font:16px system-ui,sans-serif;padding:22px}main{max-width:480px;margin:auto;background:#172438;border:1px solid #34465e;border-radius:22px;padding:26px;box-shadow:0 14px 38px #0005}.logo{text-align:center;font-size:38px;font-weight:900;letter-spacing:3px;color:#b9fa57}.sub{text-align:center;color:#afc1d5;margin:4px 0 24px}label{display:block;margin:15px 0 6px;font-weight:600}input,select{width:100%;padding:13px;border-radius:10px;border:1px solid #536a81;background:#0e192a;color:white;font:inherit}small{display:block;color:#b6c8d9;margin-top:6px}button{width:100%;margin-top:25px;border:0;border-radius:12px;padding:15px;background:#b9fa57;color:#17230b;font-size:17px;font-weight:800}</style></head><body><main><div class="logo">PEPEW</div><p class="sub">CLOCK v1.6.1 · Wi-Fi 2.4 GHz</p><form method="POST" action="/save"><label>Wi-Fi SSID</label><input name="s" maxlength="32" required value=")HTML";
+      if(!setupAccess())return;
+      String h=R"HTML(<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PEPEW Clock Setup</title><style>*{box-sizing:border-box}body{margin:0;background:#0c1420;color:#edf4ff;font:16px system-ui,sans-serif;padding:22px}main{max-width:480px;margin:auto;background:#172438;border:1px solid #34465e;border-radius:22px;padding:26px;box-shadow:0 14px 38px #0005}.logo{text-align:center;font-size:38px;font-weight:900;letter-spacing:3px;color:#b9fa57}.sub{text-align:center;color:#afc1d5;margin:4px 0 24px}label{display:block;margin:15px 0 6px;font-weight:600}input,select{width:100%;padding:13px;border-radius:10px;border:1px solid #536a81;background:#0e192a;color:white;font:inherit}small{display:block;color:#b6c8d9;margin-top:6px}button{width:100%;margin-top:25px;border:0;border-radius:12px;padding:15px;background:#b9fa57;color:#17230b;font-size:17px;font-weight:800}</style></head><body><main><div class="logo">PEPEW</div><p class="sub">CLOCK v1.6.2 · Wi-Fi 2.4 GHz</p><form method="POST" action="/save"><input type="hidden" name="csrf" value=")HTML";
+      h+=setupCsrf;
+      h+=R"HTML("><label>Wi-Fi SSID</label><input name="s" maxlength="32" required value=")HTML";
       h+=htmlEscape(ssid);
       h+=R"HTML("><label>Wi-Fi password</label><input name="p" type="password" maxlength="63" autocomplete="new-password"><small>Leave blank to keep the existing password</small><label>PEPEW wallet</label><input name="w" maxlength="80" required value=")HTML";
       h+=htmlEscape(wallet);
@@ -584,28 +618,37 @@ void startSetup() {
       h+=htmlEscape(poolHost);
       h+=R"HTML("><label>Pool port</label><input id="port" name="port" type="number" min="1" max="65535" required value=")HTML";
       h+=String(poolPort);
-      h+=R"HTML("><label>Stratum password</label><input id="poolpass" name="poolpass" maxlength="128" value=")HTML";
-      h+=htmlEscape(poolPassword);
-      h+=R"HTML("><small>Three pool presets; custom endpoint supported. SOLO is not configured.</small><button type="submit">Save and restart</button></form></main><script>function choosePool(){const p={lab:['pool.pepepow.net',39333,'x'],bowser:['bowserlab.ddns.net',9912,'x'],zpool:['hoohash-pepew.sea.mine.zpool.ca',8335,'c=PEPEW,zap=PEPEW']}[document.getElementById('preset').value];if(p){document.getElementById('host').value=p[0];document.getElementById('port').value=p[1];document.getElementById('poolpass').value=p[2]}}if(document.getElementById('host').value==='pool.pepepow.net'&&document.getElementById('port').value==='39333')document.getElementById('preset').value='lab';</script></body></html>)HTML";
+      h+=R"HTML("><label>Stratum password</label><input id="poolpass" name="poolpass" type="password" maxlength="128" autocomplete="new-password"><small>Blank keeps the password for the same pool; a changed pool uses x unless specified. Three pool presets; custom endpoint supported. SOLO is not configured.</small><button type="submit">Save and restart</button></form></main><script>function choosePool(){const p={lab:['pool.pepepow.net',39333,'x'],bowser:['bowserlab.ddns.net',9912,'x'],zpool:['hoohash-pepew.sea.mine.zpool.ca',8335,'c=PEPEW,zap=PEPEW']}[document.getElementById('preset').value];if(p){document.getElementById('host').value=p[0];document.getElementById('port').value=p[1];document.getElementById('poolpass').value=p[2]}}if(document.getElementById('host').value==='pool.pepepow.net'&&document.getElementById('port').value==='39333')document.getElementById('preset').value='lab';</script></body></html>)HTML";
       web.send(200,"text/html; charset=utf-8",h);
     });
     web.on("/save",HTTP_POST,[](){
+      if(!setupAccess())return;
+      if(!web.hasArg("csrf") || setupCsrf.length()!=32 || web.arg("csrf")!=setupCsrf) {web.send(403,"text/plain","Invalid setup token");return;}
       String s=web.arg("s"),p=web.arg("p"),w=web.arg("w");
       String wr=web.arg("worker"), h=web.arg("host"), pp=web.arg("poolpass");
       s.trim();w.trim();wr.trim();h.trim();pp.trim();
+      uint16_t requestedPort=0;
+      const String portText=web.arg("port");
       if(s.length()==0 || s.length()>32 || p.length()>63 || w.length()<20 || w.length()>80 ||
          strspn(w.c_str(),"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz")!=w.length() ||
-         wr.length()>24 || h.length()>80 || pp.length()>128 || pp.indexOf("m=solo")>=0 || h.indexOf('/')>=0 || h.indexOf(':')>=0 ||
-         web.arg("port").toInt()<1 || web.arg("port").toInt()>65535) {
+         wr.length()>24 || h.length()>80 || pp.length()>128 || pp.indexOf("m=solo")>=0 ||
+         !pepewSafeIdentifier(wr.c_str(),wr.length()) || !pepewSafeHostname(h.c_str(),h.length()) ||
+         !pepewPrintable(pp.c_str(),pp.length()) || !pepewParsePort(portText.c_str(),portText.length(),requestedPort)) {
         web.send(400,"text/plain","Invalid configuration");return;
       }
       if(h.length()==0) h="pool.pepepow.net";
       if(wr.length()==0) wr="esp32";
-      prefs.putString("ssid",s);
-      if(p.length()) prefs.putString("pass",p);
-      prefs.putString("wallet",w);prefs.putString("worker",wr);
-      prefs.putString("pool",h);prefs.putUShort("port",(uint16_t)web.arg("port").toInt());
-       prefs.putString("poolpass",pp.length()?pp:"x");
+      if(!pp.length()) pp=(h==poolHost && requestedPort==poolPort && poolPassword.length())?poolPassword:String("x");
+      // Check each NVS write; this does not make the multi-key operation atomic.
+      bool saved=prefs.putString("ssid",s)==s.length();
+      if(p.length()) saved=(prefs.putString("pass",p)==p.length()) && saved;
+      saved=(prefs.putString("wallet",w)==w.length()) && saved;
+      saved=(prefs.putString("worker",wr)==wr.length()) && saved;
+      saved=(prefs.putString("pool",h)==h.length()) && saved;
+      saved=(prefs.putUShort("port",requestedPort)==sizeof(uint16_t)) && saved;
+      saved=(prefs.putString("poolpass",pp)==pp.length()) && saved;
+      if(!saved) {web.send(500,"text/plain","Configuration write failed; verify settings and retry");return;}
+      setupCsrf="";
       web.send(200,"text/plain","Saved. Rebooting..."); delay(350);ESP.restart();
     });
     web.begin();webStarted=true;
@@ -643,14 +686,19 @@ void sha256d(const uint8_t *data,size_t size,uint8_t *digest) {
 }
 
 bool newJob(cJSON *p) {
-  if(!subscribed || !(nextDiff>0) || cJSON_GetArraySize(p)<9) return false;
+  if(!subscribed || !(nextDiff>0) || !cJSON_IsArray(p) || cJSON_GetArraySize(p)<9) return false;
   uint8_t h[80]={}, branch[64];
   String id=item(p,0), tm=item(p,7);
   cJSON *branches=cJSON_GetArrayItem(p,4);
-  if(!id.length() || !cJSON_IsArray(branches) || !decode(item(p,5),h,4) ||
+  if(!id.length() || id.length()>128 || !pepewPrintable(id.c_str(),id.length()) ||
+     !cJSON_IsArray(branches) || cJSON_GetArraySize(branches)>64 ||
+     !cJSON_IsBool(cJSON_GetArrayItem(p,8)) || !decode(item(p,5),h,4) ||
      !decode(item(p,1),h+4,32) || !decode(tm,h+68,4) || !decode(item(p,6),h+72,4)) return false;
-  String cb=item(p,2)+extra1+extra2+item(p,3);
-  if(cb.length()%2!=0 || cb.length()>8192) return false;
+  const String cb1=item(p,2), cb2=item(p,3);
+  const size_t total=cb1.length()+extra1.length()+extra2.length()+cb2.length();
+  if(total%2!=0 || total>8192) return false;
+  String cb=cb1+extra1+extra2+cb2;
+  if(cb.length()!=total) return false;
   std::vector<uint8_t> bytes(cb.length()/2);
   if(bytes.empty()||!decode(cb,bytes.data(),bytes.size())) return false;
   sha256d(bytes.data(),bytes.size(),branch);
@@ -750,8 +798,9 @@ void message(cJSON *root) {
   const char *method=cJSON_GetStringValue(cJSON_GetObjectItem(root,"method"));
   if(method) {
     if(!strcmp(method,"mining.set_difficulty")) {
-      nextDiff=cJSON_GetNumberValue(cJSON_GetArrayItem(params,0));
-      if(!isfinite(nextDiff)||nextDiff<=0) drop("Bad difficulty");
+      cJSON *difficulty=cJSON_GetArrayItem(params,0);
+      nextDiff=cJSON_GetNumberValue(difficulty);
+      if(!cJSON_IsArray(params)||!cJSON_IsNumber(difficulty)||!pepewValidDifficulty(nextDiff)) drop("Bad difficulty");
       else {
         SerialTrace::event("DIFFICULTY\twire=%.12g",nextDiff);
       }
@@ -771,6 +820,7 @@ void message(cJSON *root) {
   double id=cJSON_GetNumberValue(cJSON_GetObjectItem(root,"id"));
   bool ok=(!err||cJSON_IsNull(err));
   if(id==1) {
+    if(subscribed || !cJSON_IsArray(res)) {drop("Unexpected subscribe response");return;}
     extra1=item(res,1);double n=cJSON_GetNumberValue(cJSON_GetArrayItem(res,2));
     uint8_t tmp[32];
     if(!ok||extra1.length()>64||!decode(extra1,tmp,extra1.length()/2)||
@@ -779,6 +829,7 @@ void message(cJSON *root) {
     subscribed=true;
     if(!request(2,"mining.authorize",{wallet+"."+stratumWorker,poolPassword}))drop("Stratum authorize TX failed");
   } else if(id==2) {
+    if(!subscribed || authorized) {drop("Unexpected authorize response");return;}
     authorized=ok&&cJSON_IsTrue(res);
     if(!authorized) drop("Wallet rejected");
     else {authorizeMiningWork();note(active?"Mining":"Waiting for job");}
@@ -821,7 +872,7 @@ void runPool() {
     if(!pool.connect(poolHost.c_str(),poolPort,2500)) {drop("Pool unreachable");return;}
     online=true;lastRx=millis();sessionConnectedAt=lastRx;note("Subscribing");
     SerialTrace::event("CONNECT\tworker=%s\thost=%s\tport=%u",stratumWorker.c_str(),poolHost.c_str(),(unsigned)poolPort);
-    if(!request(1,"mining.subscribe",{"PEPEW-Clock/1.5.9"}))drop("Stratum subscribe TX failed");return;
+    if(!request(1,"mining.subscribe",{"PEPEW-Clock/" FW_VERSION}))drop("Stratum subscribe TX failed");return;
   }
   // A connected TCP socket may remain half-open with no Stratum handshake/job.
   // Avoid the 180-second "Subscribing" stall observed in v1.5.1 logs.
@@ -838,12 +889,14 @@ void runPool() {
     int ch=pool.read();if(ch<0)break;
     ++rxByteCount;lastRxByteAt=millis();
     if(ch=='\n') {
-      cJSON *doc=cJSON_Parse(line.c_str());line="";
-      if(!doc){drop("Invalid JSON");return;}
+      if(!pepewJsonShape(line.c_str(),line.length(),16)) {drop("Invalid JSON shape");return;}
+      cJSON *doc=cJSON_ParseWithOpts(line.c_str(),nullptr,1);line="";
+      if(!cJSON_IsObject(doc)){cJSON_Delete(doc);drop("Invalid JSON");return;}
       lastRx=millis();lastRxFrameAt=lastRx;++rxFrameCount;
       message(doc);cJSON_Delete(doc);
       if(!online)return;
     } else if(ch!='\r') {
+      if(ch==0) {drop("Invalid JSON byte");return;}
       if(line.length()>=16384||!line.concat((char)ch)) {drop("Job too large");return;}
     }
   }
@@ -979,19 +1032,44 @@ void logWindowComparison(uint32_t requestedMs) {
 // -------------------------- Live PEPEW market data from CoinPaprika
 // Fetch market data without blocking the dedicated hashing core.
 // Prefer Edison Light API; fall back to CoinPaprika on malformed/unavailable data.
+// HTTPClient decodes chunked transfer encoding in writeToStream. This sink
+// rejects oversized bodies rather than allocating an unbounded response.
+class PriceBodySink : public Stream {
+public:
+  static constexpr size_t LIMIT=16384;
+  String body;
+  uint32_t started=millis();
+  bool failed=false;
+  int available() override {return 0;}
+  int read() override {return -1;}
+  int peek() override {return -1;}
+  void flush() override {}
+  size_t write(uint8_t v) override {return write(&v,1);}
+  size_t write(const uint8_t *data,size_t len) override {
+    if(failed || len>LIMIT-body.length() || millis()-started>12000UL) {failed=true;return 0;}
+    for(size_t i=0;i<len;i++) if(data[i]==0) {failed=true;return 0;}
+    if(!body.concat(reinterpret_cast<const char*>(data),static_cast<unsigned int>(len))) {failed=true;return 0;}
+    return len;
+  }
+};
 bool requestMarketPrice(const char *url, bool edison) {
+  if(time(nullptr)<1700000000) return false;
   WiFiClientSecure client;
-  // Market quotes are non-critical. OTA uses separate strict TLS verification.
-  client.setInsecure();
+  client.useBuiltinCACertBundle();
   HTTPClient http;
   http.setConnectTimeout(2500); http.setTimeout(4000);
   if (!http.begin(client,url)) return false;
   const int code=http.GET();
   double value=0;
-  if(code==HTTP_CODE_OK) {
-    String payload=http.getString();
-    cJSON *root=cJSON_Parse(payload.c_str());
-    if(root) {
+  const int length=http.getSize();
+  if(code==HTTP_CODE_OK && (length<0 || length<=static_cast<int>(PriceBodySink::LIMIT))) {
+    PriceBodySink sink;
+    const int written=http.writeToStream(&sink);
+    cJSON *root=nullptr;
+    if(written>=0 && !sink.failed && static_cast<size_t>(written)==sink.body.length() &&
+       pepewJsonShape(sink.body.c_str(),sink.body.length(),24))
+      root=cJSON_ParseWithOpts(sink.body.c_str(),nullptr,1);
+    if(cJSON_IsObject(root)) {
       cJSON *node=nullptr;
       if(edison) node=cJSON_GetObjectItem(root,"price_usdt");
       else {
@@ -1001,10 +1079,10 @@ bool requestMarketPrice(const char *url, bool edison) {
       if(cJSON_IsNumber(node)) value=cJSON_GetNumberValue(node);
       else if(cJSON_IsString(node)) {
         const char *str=cJSON_GetStringValue(node);
-        if(str) {char *end=nullptr;value=strtod(str,&end);if(end==str||*end!='\\0')value=0;}
+        if(str) {char *end=nullptr;value=strtod(str,&end);if(end==str||*end!='\0')value=0;}
       }
-      cJSON_Delete(root);
     }
+    cJSON_Delete(root);
   }
   http.end();
   if(!isfinite(value)||value<=0||value>=1.0)return false;
@@ -1023,7 +1101,7 @@ void priceTask(void*) {
   uint32_t lastCheck=millis()-900000UL;
   for(;;) {
     uint32_t now=millis();
-    if(!otaTransferRequested && WiFi.status()==WL_CONNECTED && now-lastCheck>=900000UL) {
+    if(!otaTransferRequested && WiFi.status()==WL_CONNECTED && time(nullptr)>=1700000000 && now-lastCheck>=900000UL) {
       lastCheck=now;
       priceFetching=true;
       if(!otaTransferRequested) fetchPrice();
@@ -1088,11 +1166,11 @@ void setup() {
   line.reserve(4096); // avoid per-character heap churn on repeated Stratum messages
   shareQueue=xQueueCreate(96,sizeof(ShareCandidate));
   hashAuditBeganAt=millis();
-  if(!shareQueue) {healthy=false;note("Share queue allocation failed");return;}
+  if(!shareQueue) {healthy=false;note("Share queue allocation failed");clockOtaFatalBootFailure();return;}
   // Priority 1 is intentionally modest: Wi-Fi/TFT responsiveness comes first.
   // Worker and Arduino loop time-slice on Core 1; Wi-Fi/price are on Core 0.
   if(xTaskCreatePinnedToCore(miningTask,"hoohash",12288,nullptr,1,&miningTaskHandle,1)!=pdPASS) {
-    healthy=false;note("Mining worker start failed");return;
+    healthy=false;note("Mining worker start failed");clockOtaFatalBootFailure();return;
   }
   // Preferences were opened before display initialization to load profile.
   ssid=prefs.getString("ssid","");password=prefs.getString("pass","");
@@ -1129,14 +1207,17 @@ void loop() {
   static uint32_t pressed=0;static bool setupTriggered=false;
   if(digitalRead(0)==LOW) {
     if(!pressed)pressed=millis();
-    if(!setupTriggered && !configure && millis()-pressed>3000) {
+    if(!setupTriggered && !configure && !otaTransferRequested && millis()-pressed>3000) {
       setupTriggered=true;drop("Setup button");startSetup();
     }
   } else {
     pressed=0;setupTriggered=false;
   }
   if(!healthy) {delay(500);return;}
-  if(configure) {web.handleClient();delay(2);return;}
+  if(configure) {
+    if(setupWasConfigured && millis()-setupStartedAt>=SETUP_TIMEOUT_MS) {WiFi.softAPdisconnect(true);ESP.restart();return;}
+    if(webStarted)web.handleClient();delay(2);return;
+  }
   if(otaTransferRequested) {
     if(!otaTransferReady) {
       drop("OTA firmware transfer");
@@ -1159,7 +1240,10 @@ void loop() {
   flushFoundShares();
   uint32_t now=millis();
   updateRate();
-  clockOtaHealthTick(healthy && miningTaskHandle && shareQueue);
+  const MinerSnapshot probationSnapshot=readMinerSnapshot();
+  const bool workerHealthy=!active || !authorized || !online ||
+    (probationSnapshot.lastHashAt && now-probationSnapshot.lastHashAt<30000UL);
+  clockOtaHealthTick(healthy && miningTaskHandle && shareQueue && workerHealthy);
   if(now-lastUiTick>=1000) {lastUiTick=now;paintDisplay();}
   // Pick animation is driven by actual recent hashing, not just network/job status.
   MinerSnapshot ms=readMinerSnapshot();
