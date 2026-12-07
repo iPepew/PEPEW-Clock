@@ -29,7 +29,8 @@ struct Snapshot {
 };
 static QueueHandle_t snapshots=nullptr;
 static std::atomic<uint8_t> mode{OFF};
-static std::atomic<bool> started{false}, paused{false}, stopped{true};
+static std::atomic<bool> started{false}, paused{false};
+static std::atomic<uint32_t> pauseEpoch{0}, acknowledgedEpoch{0};
 static String adminPassword, apiToken, csrf, deviceId, bootId;
 static String fw, profile, networkName, poolName, walletAddress, workerName;
 static uint16_t stratumPort=0;
@@ -64,8 +65,12 @@ inline uint32_t intervalMs(uint8_t m) {
 }
 inline bool configured() {return started.load();}
 inline uint8_t currentMode() {return mode.load();}
-inline bool isStopped() {return !started.load() || stopped.load();}
-inline void pause(bool value) {paused.store(value);}
+inline bool isStopped() {return !started.load() || (paused.load() && acknowledgedEpoch.load()==pauseEpoch.load());}
+inline void pause(bool value) {
+  // The main loop is the only writer. Require a fresh task acknowledgement for every pause.
+  if(value && !paused.load()){pauseEpoch.fetch_add(1);paused.store(true);}
+  else if(!value)paused.store(false);
+}
 inline bool suspendForSetup() {
   pause(true);const uint32_t began=millis();
   while(!isStopped() && millis()-began<12000UL)delay(10);
@@ -107,7 +112,7 @@ inline String escapeHtml(String s) {
 inline bool adminAccess() {
   headers(*management);
   if(!localRequest(*management,80)){management->send(403,"text/plain","Local IPv4 only");return false;}
-  if(!management->authenticate("admin",adminPassword.c_str())) {
+  if(!management->header("Authorization").startsWith("Digest ") || !management->authenticate("admin",adminPassword.c_str())) {
     management->requestAuthentication(DIGEST_AUTH,"PEPEW Clock","Authentication required");return false;
   }return true;
 }
@@ -187,13 +192,17 @@ inline void closeServer(WebServer *&server) {
 inline void task(void*) {
   const char *keys[]={"Authorization"};
   for(;;) {
-    if(paused.load() || WiFi.getMode()!=WIFI_STA || WiFi.status()!=WL_CONNECTED || !privateAddress(WiFi.localIP())) {
-      closeServer(metrics);closeServer(management);stopped.store(true);vTaskDelay(pdMS_TO_TICKS(100));continue;
+    if(paused.load()) {
+      const uint32_t epoch=pauseEpoch.load();
+      closeServer(metrics);closeServer(management);acknowledgedEpoch.store(epoch);
+      vTaskDelay(pdMS_TO_TICKS(100));continue;
     }
-    stopped.store(false);
+    if(WiFi.getMode()!=WIFI_STA || WiFi.status()!=WL_CONNECTED || !privateAddress(WiFi.localIP())) {
+      closeServer(metrics);closeServer(management);vTaskDelay(pdMS_TO_TICKS(100));continue;
+    }
     if(!management){
       management=new(std::nothrow) WebServer(80);
-      if(management){management->on("/",HTTP_GET,serveHome);management->on("/diagnostics",HTTP_POST,saveMode);management->begin();}
+      if(management){management->collectHeaders(keys,1);management->on("/",HTTP_GET,serveHome);management->on("/diagnostics",HTTP_POST,saveMode);management->begin();}
     }
     if(mode.load()==OFF)closeServer(metrics);
     else if(!metrics){
@@ -215,10 +224,9 @@ inline void begin(const char *version,const char *deviceProfile,const String &ss
   char id[17];snprintf(id,sizeof(id),"%012llx",(unsigned long long)ESP.getEfuseMac());deviceId=id;bootId=randomHex();csrf=randomHex();
   snapshots=xQueueCreate(1,sizeof(Snapshot));if(!snapshots)return;
   mode.store(saved<=DEBUG?saved:OFF);
-  // Mark not stopped before creating the task so a concurrent setup cannot race startup.
-  stopped.store(false);started.store(true);
+  started.store(true);
   if(xTaskCreatePinnedToCore(task,"lan_diag",12288,nullptr,1,nullptr,0)!=pdPASS){
-    started.store(false);stopped.store(true);vQueueDelete(snapshots);snapshots=nullptr;
+    started.store(false);vQueueDelete(snapshots);snapshots=nullptr;
   }
 }
 } // namespace LanDiagnostics
