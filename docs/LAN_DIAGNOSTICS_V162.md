@@ -17,3 +17,6 @@ GET http://IP:8080/api/v1/metrics with Authorization: Bearer <token>. Private RF
 A separate low-priority Core 0 task owns the two HTTP listeners. Main-loop snapshots use a one-element FreeRTOS queue and cumulative counters; no HTTP handler reads live mining globals. Listeners suspend during OTA firmware transfer and physical setup. Sample data is not persisted on the ESP; Windows must poll and save logs.
 
 Test matrix: new/updated TFT and HEADLESS, no-credentials migration, unauthorized/invalid Host/CSRF/disabled API, toggles without reboot, NVS persistence, Wi-Fi reconnect, OTA handoff, slow/malformed clients, heap/stack headroom and 60-minute OFF/NORMAL/DEBUG A/B. Hardware validation and release approval are required before OTA publication.
+
+## Windows collector
+See [Russian setup and Windows instructions](LAN_DIAGNOSTICS_V162_RU.md) and [collector source](../tools/pepew_lan_monitor_v162.py). The collector requests a separate token for each device and never saves it in logs. Rates derived over short windows can be affected by pending shares; compare long windows.

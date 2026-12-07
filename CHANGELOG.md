@@ -1,3 +1,11 @@
+# v1.6.2 — candidate (not released)
+
+- Firmware security hardening: verified price TLS, input limits, authenticated Setup AP, OTA validation and recovery improvements.
+- Optional local management and authenticated LAN diagnostics for TFT and HEADLESS; OFF/ECO/NORMAL/DEBUG without intentional reboot.
+- Windows Python collector: multiple boards, CSV/JSONL, restart-aware and difficulty-weighted measurements.
+- Development stays on main; signed stable release requires explicit manual workflow approval. Stable OTA remains v1.6.1 pending hardware tests.
+- HooHash implementation and share accounting formula preserved; security candidate also preserves pacing backoff through reconnects.
+
 # v1.6.1 (2026-12-06)
 
 - TFT: PEPEW Miner helmeted frog logo and animated PepewPick, RGB565.
