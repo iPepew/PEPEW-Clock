@@ -1,4 +1,4 @@
-// PEPEW Clock 1.6.2 signed OTA release candidate — ESP32-S3 N16R8 + 2.8" ILI9341 320x240
+// PEPEW Clock 1.6.3 signed OTA release candidate — ESP32-S3 N16R8 + 2.8" ILI9341 320x240
 // Based on the PEPEW Miner v1.2 working Stratum/HooHash experimental source.
 // GPL-3.0-or-later. Preserve existing license notices; release via signed OTA only.
 #include <Arduino.h>
@@ -29,11 +29,12 @@
 #include "miner_snapshot.h"
 #include "network_guard.h"
 #include "lan_diagnostics.h"
+#include "pool_rate_window.h"
 #include <esp_ota_ops.h>
 #include <esp_heap_caps.h>
 #include <ctype.h>
 
-#define FW_VERSION "1.6.2"
+#define FW_VERSION "1.6.3"
 // The WORKING wiring verified with v1.4.x. DO NOT use the old v1.2 ZIP pin order.
 #define TFT_CS   10
 #define TFT_RST  11
@@ -228,6 +229,7 @@ double acceptedWireDiffSum=0, rejectedWireDiffSum=0;
 // share-difficulty estimate and may diverge due to luck and reporting windows.
 double poolRateMhs=0;
 uint32_t poolRateWindowMs=0;
+static PoolRateWindow poolRateWindow;
 
 // Per-sample counters. The pool estimate is based on accepted share difficulty,
 // NOT on completed nonce hashes. Compare at matching elapsed-time windows.
@@ -449,7 +451,7 @@ void drawPick(int frame,bool moving) {
 void drawRate(bool force=false) {
   // Share-derived pool estimate; physical H/s remains available in serial diagnostics.
   char shown[16];
-  if(poolRateWindowMs<60000UL || !isfinite(poolRateMhs) || poolRateMhs<0)
+  if((poolRateWindowMs<300000UL && poolRateMhs==0.0) || !isfinite(poolRateMhs) || poolRateMhs<0)
     snprintf(shown,sizeof(shown),"--");
   else if(poolRateMhs>=100000.0)
     snprintf(shown,sizeof(shown),"%.1e",poolRateMhs);
@@ -849,7 +851,10 @@ void message(cJSON *root) {
   } else if(id>=3 && id<=2000000000.0 && id==floor(id) &&
             findOutstanding((uint32_t)id)>=0) {
     const int index=findOutstanding((uint32_t)id);
-    if(ok&&cJSON_IsTrue(res)) {accepted++;acceptedWireDiffSum+=outstanding[index].wireDiff;}
+    if(ok&&cJSON_IsTrue(res)) {
+      accepted++;acceptedWireDiffSum+=outstanding[index].wireDiff;
+      poolRateWindow.credit((uint64_t)esp_timer_get_time()/1000000ULL,outstanding[index].wireDiff);
+    }
     else {
       rejected++;rejectedWireDiffSum+=outstanding[index].wireDiff;
       Serial.printf("[SHARE] rejected id=%lu reason=%s wireDiff=%.9g\n",
@@ -991,18 +996,10 @@ void updateRate() {
   auditBuckets[auditPos]={dt,hashes,credited};
   auditPos=(auditPos+1)%600;
   if(auditFilled<600)++auditFilled;
-  // 5-minute difficulty-weighted moving estimate; do not make it equal
-  // to the measured hashrate with a cosmetic scaling factor.
-  uint64_t windowMs=0;
-  double windowAcceptedDiff=0;
-  for(uint16_t j=0;j<auditFilled && windowMs<300000ULL;j++) {
-    const AuditBucket &b=auditBuckets[(auditPos+600-1-j)%600];
-    windowMs+=b.elapsedMs;
-    windowAcceptedDiff+=b.acceptedWire;
-  }
-  poolRateWindowMs=(uint32_t)windowMs;
-  poolRateMhs=(windowMs>=60000ULL)?
-    windowAcceptedDiff*65536.0*1000.0/((double)windowMs*1000000.0):0.0;
+  // Fixed Edison 300-second denominator. ACK timestamps may differ from pool receipts.
+  const uint64_t uptimeUs=(uint64_t)esp_timer_get_time();
+  poolRateWindowMs=(uint32_t)std::min<uint64_t>(uptimeUs/1000ULL,300000ULL);
+  poolRateMhs=poolRateWindow.mhs(uptimeUs/1000000ULL);
   // The mining worker still samples once per second; USB normally prints
   // a 10-second snapshot. LOG VERBOSE enables individual 1-second buckets.
   static uint32_t lastSampleTrace=0;
@@ -1111,10 +1108,11 @@ void fetchPrice() {
     requestMarketPrice("https://api.coinpaprika.com/v1/tickers/pepew-pepe-pow",false);
 }
 void priceTask(void*) {
-  uint32_t lastCheck=millis()-900000UL;
+  static constexpr uint32_t PRICE_INTERVAL_MS=300000UL;
+  uint32_t lastCheck=millis()-PRICE_INTERVAL_MS;
   for(;;) {
     uint32_t now=millis();
-    if(!otaTransferRequested && WiFi.status()==WL_CONNECTED && time(nullptr)>=1700000000 && now-lastCheck>=900000UL) {
+    if(!otaTransferRequested && WiFi.status()==WL_CONNECTED && time(nullptr)>=1700000000 && now-lastCheck>=PRICE_INTERVAL_MS) {
       lastCheck=now;
       priceFetching=true;
       if(!otaTransferRequested) fetchPrice();

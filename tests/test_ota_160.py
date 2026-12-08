@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PEPEW Clock v1.6.2: OTA status, safety, and no-reboot scheduling regressions."""
+"""PEPEW Clock v1.6.3: OTA status, safety, and no-reboot scheduling regressions."""
 from pathlib import Path
 import re
 
@@ -10,7 +10,7 @@ hdr = (root / "PEPEWMiner" / "clock_ota.h").read_text()
 
 checks = {
     "OTA and firmware versions agree":
-        '#define FW_VERSION "1.6.2"' in src and 'gVersion = "1.6.2"' in ota,
+        '#define FW_VERSION "1.6.3"' in src and 'gVersion = "1.6.3"' in ota,
     "first OTA check after three minutes":
         bool(re.search(r"kFirstCheckMs\s*=\s*180000\b", ota)),
     "periodic OTA check six hours without reboot":
@@ -62,4 +62,4 @@ for name, passed in checks.items():
     print(("PASS" if passed else "FAIL") + ": " + name)
 if not all(checks.values()):
     raise SystemExit(1)
-print("PEPEW Clock v1.6.2 OTA behavioral/source assertions PASS")
+print("PEPEW Clock v1.6.3 OTA behavioral/source assertions PASS")

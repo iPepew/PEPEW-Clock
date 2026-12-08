@@ -1,9 +1,16 @@
-# v1.6.2 — candidate (not released)
+# v1.6.3 — candidate (2026-12-08)
+
+- Display: fixed 300-second pool-equivalent estimate from accepted ACKs, including startup. No HooHash or Stratum difficulty changes.
+- PEPEW Light price refresh every five minutes; CoinPaprika fallback and TLS checks retained.
+- Optional Edison per-worker HTTPS comparison in Windows/Linux LAN monitor; no extra pool polling by ESP32.
+- Hardware/live comparison pending; signing and stable OTA approval unchanged.
+
+# v1.6.2 (2026-12-08)
 
 - Firmware security hardening: verified price TLS, input limits, authenticated Setup AP, OTA validation and recovery improvements.
 - Optional local management and authenticated LAN diagnostics for TFT and HEADLESS; OFF/ECO/NORMAL/DEBUG without intentional reboot.
 - Windows Python collector: multiple boards, CSV/JSONL, restart-aware and difficulty-weighted measurements.
-- Development stays on main; signed stable release requires explicit manual workflow approval. Stable OTA remains v1.6.1 pending hardware tests.
+- Development stays on main; signed stable OTA requires explicit version-specific approval.
 - HooHash implementation and share accounting formula preserved; security candidate also preserves pacing backoff through reconnects.
 
 # v1.6.1 (2026-12-06)

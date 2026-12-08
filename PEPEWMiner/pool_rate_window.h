@@ -1,0 +1,22 @@
+#pragma once
+#include <stdint.h>
+#include <math.h>
+// Single Stratum/control loop; monotonic seconds. Pool-equivalent work, not physical HooHash.
+class PoolRateWindow {
+  static constexpr unsigned SECONDS=300;
+  struct Bucket { uint64_t second; double wire; };
+  Bucket buckets[SECONDS]={};
+public:
+  void credit(uint64_t second,double wire) {
+    if(!isfinite(wire) || wire<=0.0) return;
+    Bucket &b=buckets[second%SECONDS];
+    if(b.second!=second) {b.second=second;b.wire=0.0;}
+    b.wire+=wire;
+  }
+  double mhs(uint64_t now) const {
+    double work=0.0;
+    for(const auto &b:buckets)
+      if(b.second<=now && now-b.second<SECONDS) work+=b.wire;
+    return work*65536.0/(300.0*1000000.0);
+  }
+};

@@ -12,6 +12,9 @@ c++ -std=c++11 "$root/tests/sha256_vectors.cpp" ./*.o -lm -o sha256_vectors
 ./sha256_vectors
 c++ -std=c++11 "$root/tests/test_network_guard.cpp" -o network_guard
 ./network_guard
+c++ -std=c++11 "$root/tests/test_pool_rate_window.cpp" -o pool_rate_window
+./pool_rate_window
+python3 "$root/tests/test_edison_monitor.py"
 python3 "$root/tests/test_security_162.py"
 python3 "$root/tests/test_lan_162.py"
 python3 "$root/tests/test_release_request.py"
