@@ -1,3 +1,13 @@
+# v1.6.5 — Performance update
+
+- Optimized HooHash matrix loop: bounded floor-free threshold comparison, zero-nibble skipping, one-time vector conversion and row-local accumulation.
+- Retained FP64, operation ordering, matrix generation, BLAKE3 and single-core mining; no fast-math.
+- Boot benchmark compares reference, optimized and profiled 256-bit digests, reports reference/optimized H/s and stage timings.
+- Alpha.2 CI passed ESP32-S3 compilation and 100000 full-digest comparisons against frozen v1.6.4, plus 600011 threshold tests.
+- Owner explicitly requested stable publication before physical validation. ESP32 performance gain, hardware stability and live-pool acceptance are not yet verified.
+- LAN login redesign, device/pool JSON export, deeper optimization and dual-core mining deferred; existing UI, Stratum, settings, flash layout and signed OTA unchanged.
+- See [release notes](docs/RELEASE_V165.md).
+
 # v1.6.3 — candidate (2026-12-08)
 
 - Display: fixed 300-second pool-equivalent estimate from accepted ACKs, including startup. No HooHash or Stratum difficulty changes.

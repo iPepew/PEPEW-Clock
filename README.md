@@ -26,6 +26,8 @@ The project is intended for learning, experimentation and participation in the P
 
 ### Features
 
+- v1.6.5: optimized single-core HooHash and USB reference/optimized benchmark. See [release notes and hardware-validation status](docs/RELEASE_V165.md).
+
 - Digital clock, Wi-Fi status, firmware version and color graphics on an optional ILI9341 TFT.
 - HooHash V110 mining through compatible Stratum pools; presets for Edison Lab, Bowserlab and Zpool, plus a custom endpoint.
 - Estimated pool hashrate in MH/s derived from accepted-share difficulty, with accepted/rejected counters. Physical hash computation rate in H/s is available separately through USB diagnostics. The estimate is not a direct reading from the pool API or the CPU's physical speed.

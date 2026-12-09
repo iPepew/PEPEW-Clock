@@ -1,0 +1,14 @@
+# PEPEW Clock 1.6.5 — Performance update / Оптимизация
+
+## English
+This release freezes the alpha.2 mathematical optimization and benchmark. Changes: bounded floor-free TransformFactor comparison, zero-nibble skip, one-time vector conversion, row-local accumulator. FP64 and the previous operation order are retained; BLAKE3, single mining core, pool protocol, settings, UI, partition layout and OTA trust remain unchanged. The boot self-test compares reference, optimized and profiled digests and fails closed on a mismatch. USB CDC 115200 reports BENCHMARK, BENCH_COMPARE and BENCH_STAGE. The alpha.2 candidate passed [CI](https://github.com/iPepew/PEPEW-Clock/actions/runs/48401557005), including 100000 host digest comparisons against the frozen v1.6.4 source and 600011 threshold checks.
+
+**Release decision:** owner explicitly requested stable OTA publication. Physical TFT/HEADLESS testing, measured ESP32 speedup, live-pool acceptance and 48–72-hour stability have not been verified. This is a documented release without prior hardware testing under docs/STABLE_RELEASE_APPROVAL.md, not a claim of hardware validation. New download features, LAN login redesign and deeper/dual-core optimization are deferred. Check the actual signed stable manifest for availability. Software recovery is limited; hardware rollback is not guaranteed. Keep a USB recovery path.
+
+## Русский
+В выпуск включена проверенная CI оптимизация alpha.2: исключение floor в обоснованном диапазоне TransformFactor, пропуск нулевых элементов, однократное преобразование вектора и локальный аккумулятор строки. FP64 и порядок операций сохранены; BLAKE3, одно вычислительное ядро, Stratum, настройки, интерфейс, разметка Flash и доверенная OTA-система не менялись. При старте проверяется совпадение эталонного, оптимизированного и профилированного хеша; при несовпадении майнинг не запускается. USB CDC 115200 выводит BENCHMARK, BENCH_COMPARE и BENCH_STAGE. Alpha.2 прошла CI: 100000 сравнений полных хешей на ПК, 600011 проверок порога и сборку ESP32-S3.
+
+**Решение о выпуске:** владелец явно запросил Stable OTA. Испытания реальных плат TFT/HEADLESS, фактическое ускорение ESP32, приём шар и стабильность 48–72 часа пока не подтверждены. Выпуск без предварительной аппаратной проверки задокументирован согласно docs/STABLE_RELEASE_APPROVAL.md. Выгрузка статистики, новая LAN-авторизация, глубокая оптимизация и второе ядро отложены. Фактическую доступность проверяйте по подписанному манифесту. Программный откат ограничен; аппаратный откат не гарантирован. Сохраните возможность восстановления по USB.
+
+## Test protocol / Протокол
+Capture BOOT, SELFTEST, BENCHMARK, BENCH_COMPARE and BENCH_STAGE after update. Compare reference_hps and optimized_hps on the same board. Monitor physical H/s, accepted/rejected, stale, reconnects, memory and uptime. Keep a 1.6.4 control if possible. Do not equate pool MH/s with physical H/s. No performance gain is claimed until measured.
