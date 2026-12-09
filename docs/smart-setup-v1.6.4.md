@@ -8,7 +8,7 @@
 - Save & Restart. Connect the phone back to the home Wi-Fi. The TFT displays the local panel QR for 15 seconds if the panel is configured.
 - Existing owners retain credentials on OTA. Blank local access fields keep old values. The Monitoring key is changed only on request; update Windows Monitor when rotating it.
 - If the network cannot be reached for three minutes, protected setup opens without deleting mining settings. Short outages are retried. With Local Access disabled or forgotten credentials, temporarily turn off the configured Wi-Fi and use recovery or the physical BOOT fallback.
-- New UI is English. Edison Lab remains the default; clock timezone remains MSK pending a separate timezone UX change.
+- New UI is English. Edison Lab remains the default. Setup suggests the phone's IANA time zone with browser Intl (offline; no IP or location lookup). The owner confirms or chooses manually. Recurring DST rules use IANA tzdb 2025b; zones without a supported recurring rule (including Morocco) offer a fixed UTC offset, requiring manual seasonal changes. Existing devices retain Moscow until the owner selects a zone. Local Access > Change time zone applies the saved selection without rebooting or stopping mining. The selection survives OTA and is removed by Factory Reset.
 - The Setup AP has a branded login; the trusted LAN panel retains Digest authentication. HTTP is not encrypted; do not forward either interface to the Internet.
 
 ## Pools
@@ -23,6 +23,7 @@ Authenticated Local Access > Factory Reset > acknowledge > type RESET > confirm.
 - [ ] Read both QR types on real TFT with iPhone and Android; manual fallback.
 - [ ] Scan Wi-Fi, test hidden/open/wrong-password networks, recovery after router change, repeated reboot, existing NVS upgrade, HEADLESS USB setup.
 - [ ] Check local credentials, token rotation, Windows Monitor compatibility, mode OFF/ECO/NORMAL/DEBUG, access restriction, CSRF, reset confirmation/replay and power interruption.
+- [ ] Verify phone zone detection, manual selection, London/Warsaw/New York DST, India/Nepal fractional offsets, migration, persistence, and no mining pause on TFT hardware.
 - [ ] Verify Foztor accepts shares; keep experimental or remove if not reachable.
 - [ ] Measure actual H/s, accepted/rejected shares, free heap/PSRAM, OTA and 24-hour stability vs v1.6.3.
 - [ ] Complete UI review, documentation and explicit version-specific stable approval.
