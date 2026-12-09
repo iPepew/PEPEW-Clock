@@ -16,6 +16,8 @@ c++ -std=c++11 "$root/tests/test_pool_rate_window.cpp" -o pool_rate_window
 ./pool_rate_window
 c++ -std=c++11 "$root/tests/test_pepew_qr.cpp" -o pepew_qr
 ./pepew_qr
+c++ -std=c++11 "$root/tests/test_pepew_timezone.cpp" -o pepew_timezone
+./pepew_timezone
 python3 "$root/tests/test_smart_setup_164.py"
 python3 "$root/tests/test_edison_monitor.py"
 python3 "$root/tests/test_security_162.py"
