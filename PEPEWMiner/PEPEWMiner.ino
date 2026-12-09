@@ -1431,6 +1431,16 @@ void loop() {
       if(displayEnabled() && (!bootQrShown || bootQrFinished))paintDisplay(true);
     }
   }
+  // Only Cuba currently needs a non-recurring, date-bound rule. Recheck after NTP
+  // and once per minute thereafter; no additional network or mining task.
+  static uint32_t lastExceptionalTzCheck=0;
+  if(PepewTimezone::exceptional(ownerTimezone.c_str()) && millis()-lastExceptionalTzCheck>=60000UL){
+    lastExceptionalTzCheck=millis();char rule[96];const char *currentRule=getenv("TZ");
+    if(PepewTimezone::resolve(ownerTimezone.c_str(),rule,sizeof(rule)) && (!currentRule || strcmp(currentRule,rule)!=0)){
+      setenv("TZ",rule,1);tzset();
+      if(displayEnabled() && (!bootQrShown || bootQrFinished))paintDisplay(true);
+    }
+  }
   if(LanDiagnostics::resetRequested.exchange(false)){
     if(prefs.putBool("reset_pending",true)==1){
       drop("Factory Reset");clockOtaSuspend(true);
