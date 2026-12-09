@@ -10,6 +10,11 @@ c++ -std=c++11 "$root/tests/chain.cpp" ./*.o -lm -o chain
 ./chain
 c++ -std=c++11 "$root/tests/test_pow_profile.cpp" ./*.o -lm -o pow_profile
 ./pow_profile
+# Unmodified stable source, with only symbol names changed at compile time.
+cc -std=c11 -O2 -ffp-contract=off -I"$root/PEPEWMiner" -Dpow_prepare=pow164_prepare -Dpow_nonce=pow164_nonce -c "$root/tests/reference/pow_v164.c" -o reference164.o
+c++ -std=c++11 -O2 -ffp-contract=off "$root/tests/test_pow_optimization.cpp" ./*.o -lm -o pow_optimization
+./pow_optimization
+rm reference164.o
 c++ -std=c++11 "$root/tests/sha256_vectors.cpp" ./*.o -lm -o sha256_vectors
 ./sha256_vectors
 c++ -std=c++11 "$root/tests/test_network_guard.cpp" -o network_guard

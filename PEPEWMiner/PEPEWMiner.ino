@@ -42,7 +42,7 @@
 #define FW_VERSION "1.6.4"
 // Deliberately keep the baseline OTA/protocol version; this USB candidate is
 // identified by a separate diagnostic build ID and is NOT stable OTA.
-#define PEPEW_BENCHMARK_BUILD "1.6.5-alpha.1"
+#define PEPEW_BENCHMARK_BUILD "1.6.5-alpha.2"
 // The WORKING wiring verified with v1.4.x. DO NOT use the old v1.2 ZIP pin order.
 #define TFT_CS   10
 #define TFT_RST  11
@@ -1301,23 +1301,30 @@ bool eraseOwnerSettings() {
 }
 static uint64_t benchmarkClockUs() {return (uint64_t)esp_timer_get_time();}
 
-// Fixed input and nonce count. Run before the mining worker exists: the
+// Fixed input and nonce count; compare baseline, optimized and profiled paths.
+// Run before the mining worker exists: the
 // current PoW context is not reentrant. No network, shares or meter updates.
 static bool runOfflineBenchmark() {
   const uint32_t samples=32;
-  uint64_t rawUs=0, firstUs=0, matrixUs=0, finalUs=0;
+  uint64_t rawUs=0, referenceUs=0, firstUs=0, matrixUs=0, finalUs=0;
   const uint64_t prepareStart=benchmarkClockUs();
   pow_prepare(chainHeader);
   const uint64_t prepareUs=benchmarkClockUs()-prepareStart;
   const uint64_t wallStart=benchmarkClockUs();
   for(uint32_t nonce=0;nonce<samples;++nonce) {
-    uint8_t raw[32], measured[32];
-    const uint64_t begin=benchmarkClockUs();
-    pow_nonce(nonce,raw);
-    rawUs+=benchmarkClockUs()-begin;
+    uint8_t raw[32], measured[32], reference[32];
+    // Alternate timing order to reduce first-call/cache bias.
+    uint64_t begin;
+    if(nonce&1U) {
+      begin=benchmarkClockUs();pow_nonce(nonce,raw);rawUs+=benchmarkClockUs()-begin;
+      begin=benchmarkClockUs();pow_nonce_reference(nonce,reference);referenceUs+=benchmarkClockUs()-begin;
+    } else {
+      begin=benchmarkClockUs();pow_nonce_reference(nonce,reference);referenceUs+=benchmarkClockUs()-begin;
+      begin=benchmarkClockUs();pow_nonce(nonce,raw);rawUs+=benchmarkClockUs()-begin;
+    }
     pow_profile_sample sample={};
     pow_nonce_profile(nonce,measured,benchmarkClockUs,&sample);
-    if(memcmp(raw,measured,32)!=0) {
+    if(memcmp(raw,measured,32)!=0 || memcmp(raw,reference,32)!=0) {
       SerialTrace::event("BENCH_FAIL\tnonce=%lu reason=digest_mismatch",(unsigned long)nonce);
       return false;
     }
@@ -1327,11 +1334,14 @@ static bool runOfflineBenchmark() {
     if((nonce&3U)==3U)delay(1); // service idle/watchdog between bounded batches
   }
   const uint64_t wallUs=benchmarkClockUs()-wallStart;
-  if(!rawUs)return false;
+  if(!rawUs || !referenceUs)return false;
   benchmarkRate=samples*1000000.0/(double)rawUs;
   SerialTrace::event("BENCHMARK\tbuild=%s algorithm=HooHash samples=%lu raw_us=%llu offlineRate=%.2f H/s cpu_mhz=%u note=not_pool_hashrate",
     PEPEW_BENCHMARK_BUILD,(unsigned long)samples,(unsigned long long)rawUs,benchmarkRate,ESP.getCpuFreqMHz());
-  SerialTrace::event("BENCH_STAGE\tprepare_us=%llu first_blake3_us=%llu matrix_us=%llu final_blake3_us=%llu wall_pair_us=%llu digest_match=PASS",
+  SerialTrace::event("BENCH_COMPARE\treference_us=%llu optimized_us=%llu reference_hps=%.2f optimized_hps=%.2f gain_pct=%.2f digest_match=PASS",
+    (unsigned long long)referenceUs,(unsigned long long)rawUs,samples*1000000.0/(double)referenceUs,
+    benchmarkRate,100.0*((double)referenceUs/(double)rawUs-1.0));
+  SerialTrace::event("BENCH_STAGE\tprepare_us=%llu first_blake3_us=%llu matrix_us=%llu final_blake3_us=%llu wall_triple_us=%llu digest_match=PASS",
     (unsigned long long)prepareUs,(unsigned long long)firstUs,(unsigned long long)matrixUs,
     (unsigned long long)finalUs,(unsigned long long)wallUs);
   return true;

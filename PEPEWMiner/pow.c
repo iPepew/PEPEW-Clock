@@ -32,6 +32,7 @@
 #endif
 
 #include "pow.h"
+#include "pow_math.h"
 #include "blake3.h"
 #include <string.h>
 #include <math.h>
@@ -191,7 +192,7 @@ static void ConvertBytesToUint32Array(uint32_t *H, const uint8_t *bytes) {
 }
 
 static void HoohashMatrixMultiplication(double mat[64][64], const uint8_t *hashBytes, uint8_t *output, uint64_t nonce,
-                                        pow_clock_us_fn clock_us, pow_profile_sample *sample, uint64_t matrix_start) {
+                                        pow_clock_us_fn clock_us, pow_profile_sample *sample, uint64_t matrix_start, int reference) {
     uint8_t scaledValues[32] = {0};
     uint8_t vector[64] = {0};
     double product[64] = {0};
@@ -210,17 +211,45 @@ static void HoohashMatrixMultiplication(double mat[64][64], const uint8_t *hashB
         vector[2 * i + 1] = hashBytes[i] & 0x0F;
     }
 
-    for (int i = 0; i < 64; i++) {
-        for (int j = 0; j < 64; j++) {
-            if (sw <= 0.02) {
-                double input = (mat[i][j] * hashXor * (double)vector[j] + nonceMod);
-                double output_val = SafeComplexTransform(input) * (double)vector[j] * multiplier;
-                product[i] += output_val;
-            } else {
-                double output_val = mat[i][j] * divider * (double)vector[j];
-                product[i] += output_val;
+    if (reference) {
+        for (int i = 0; i < 64; i++) {
+            for (int j = 0; j < 64; j++) {
+                if (sw <= 0.02) {
+                    double input = (mat[i][j] * hashXor * (double)vector[j] + nonceMod);
+                    double output_val = SafeComplexTransform(input) * (double)vector[j] * multiplier;
+                    product[i] += output_val;
+                } else {
+                    double output_val = mat[i][j] * divider * (double)vector[j];
+                    product[i] += output_val;
+                }
+                sw = TransformFactor(product[i]);
             }
-            sw = TransformFactor(product[i]);
+        }
+    } else {
+        // Convert 64 nibbles once instead of repeatedly inside the matrix.
+        double v[64];
+        for (int j = 0; j < 64; ++j) v[j] = (double)vector[j];
+        int small = 1;
+        for (int i = 0; i < 64; ++i) {
+            double acc = 0.0;
+            for (int j = 0; j < 64; ++j) {
+                if (vector[j] == 0) {
+                    // The contribution is exactly zero; after the first
+                    // column, the accumulator and branch predicate are unchanged.
+                    // At column zero the new row starts at zero, but the prior
+                    // row's predicate must still govern nonzero column zero.
+                    if (j == 0) small = 1;
+                    continue;
+                }
+                if (small) {
+                    const double input = mat[i][j] * hashXor * v[j] + nonceMod;
+                    acc += SafeComplexTransform(input) * v[j] * multiplier;
+                } else {
+                    acc += mat[i][j] * divider * v[j];
+                }
+                small = pow_small_fraction(acc);
+            }
+            product[i] = acc;
         }
     }
 
@@ -263,18 +292,21 @@ void pow_prepare(const uint8_t prefix[76]) {
     generateHoohashMatrix(seed, matrix);
 }
 static void pow_nonce_impl(uint32_t nonce, uint8_t digest[32],
-                           pow_clock_us_fn clock_us, pow_profile_sample *sample) {
+                           pow_clock_us_fn clock_us, pow_profile_sample *sample, int reference) {
     uint8_t first[32], raw[32];
     for (int i=0; i<4; i++) header[76+i]=(uint8_t)(nonce >> (8*i));
     const uint64_t first_start = sample ? clock_us() : 0;
     hash_bytes(header, 80, first);
     const uint64_t matrix_start = sample ? clock_us() : 0;
     if (sample) sample->first_blake3_us = matrix_start - first_start;
-    HoohashMatrixMultiplication(matrix, first, raw, nonce, clock_us, sample, matrix_start);
+    HoohashMatrixMultiplication(matrix, first, raw, nonce, clock_us, sample, matrix_start, reference);
     memcpy(digest, raw, 32);
 }
 void pow_nonce(uint32_t nonce, uint8_t digest[32]) {
-    pow_nonce_impl(nonce, digest, NULL, NULL);
+    pow_nonce_impl(nonce, digest, NULL, NULL, 0);
+}
+void pow_nonce_reference(uint32_t nonce, uint8_t digest[32]) {
+    pow_nonce_impl(nonce, digest, NULL, NULL, 1);
 }
 void pow_nonce_profile(uint32_t nonce, uint8_t digest[32],
                        pow_clock_us_fn clock_us, pow_profile_sample *sample) {
@@ -282,5 +314,5 @@ void pow_nonce_profile(uint32_t nonce, uint8_t digest[32],
         pow_nonce(nonce, digest);
         return;
     }
-    pow_nonce_impl(nonce, digest, clock_us, sample);
+    pow_nonce_impl(nonce, digest, clock_us, sample, 0);
 }
