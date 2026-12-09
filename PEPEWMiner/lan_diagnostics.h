@@ -204,7 +204,7 @@ inline void timezoneScript(){
   management->send(200,"application/javascript",F(R"JS(
 const el=document.getElementById('timezone'),notice=document.getElementById('tznotice');
 function fixed(){const n=-new Date().getTimezoneOffset();el.value='UTC'+(n<0?'-':'+')+String(Math.floor(Math.abs(n)/60)).padStart(2,'0')+':'+String(Math.abs(n)%60).padStart(2,'0');notice.textContent='Fixed offset selected. Update it manually if the local offset changes.';}
-function phone(){try{const z=Intl.DateTimeFormat().resolvedOptions().timeZone;if(!z||z==='Africa/Casablanca'||z==='Africa/El_Aaiun'){fixed();return;}el.value=z;notice.textContent='Suggested by this phone: '+z+'. Confirm before saving.';}catch(_){fixed();}}
+function phone(){try{const z=Intl.DateTimeFormat().resolvedOptions().timeZone;if(!z){fixed();return;}el.value=z;notice.textContent='Suggested by this phone: '+z+'. Confirm before saving.';}catch(_){fixed();}}
 document.getElementById('phonezone').onclick=phone;document.getElementById('fixedzone').onclick=fixed;
 try{if(Intl.supportedValuesOf)for(const z of Intl.supportedValuesOf('timeZone')){const o=document.createElement('option');o.value=z;document.getElementById('zones').appendChild(o);}}catch(_){}
 if(!el.value)phone();
