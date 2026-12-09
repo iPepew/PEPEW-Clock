@@ -3,9 +3,9 @@
   "board": "ESP32S3-N16R8-ILI9341",
   "channel": "stable",
   "enabled": true,
-  "version": "1.6.3",
-  "size": 1283248,
-  "sha256": "b70fe4510e7b9b1044b015d4bdc9d181dd4c75d097df5a0f70c9decbf5ad1ff8",
-  "url": "https://github.com/iPepew/PEPEW-Clock/releases/download/v1.6.3/PEPEW-Clock-ESP32S3.bin",
-  "signature": "304502202d25203e5746736f20104e3a8d430a1c80bf9403e15db59849080756fac6f5cc022100ca123002b89930084302ea65610b6ea02a0adfd880c48c936679bfefe79d6533"
+  "version": "1.6.4",
+  "size": 1334096,
+  "sha256": "0f72a2d107797b82c2fd5cfeab6937d92fa751f5b0e94885428670344c6fa29d",
+  "url": "https://github.com/iPepew/PEPEW-Clock/releases/download/v1.6.4/PEPEW-Clock-ESP32S3.bin",
+  "signature": "304402207926e5a34b73f2b8363e17f1b25b8a63a403a26ed0194236f0d6897716ce465f02203ea470a3455c02c8a5eb0c56a9024e5f837e82727ff113ac6935552001a1e0fd"
 }
