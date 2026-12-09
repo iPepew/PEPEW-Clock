@@ -1424,6 +1424,13 @@ void loop() {
     return;
   }
   LanDiagnostics::pause(false);
+  if(LanDiagnostics::timezoneChanged.exchange(false)){
+    const String next=prefs.getString("timezone","");char rule[96];
+    if(PepewTimezone::resolve(next.c_str(),rule,sizeof(rule))){
+      setenv("TZ",rule,1);tzset();ownerTimezone=next;
+      if(displayEnabled() && (!bootQrShown || bootQrFinished))paintDisplay(true);
+    }
+  }
   if(LanDiagnostics::resetRequested.exchange(false)){
     if(prefs.putBool("reset_pending",true)==1){
       drop("Factory Reset");clockOtaSuspend(true);
