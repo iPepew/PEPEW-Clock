@@ -1,0 +1,51 @@
+name: PEPEW Clock - pull request firmware candidate
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'PEPEWMiner/**'
+      - 'tests/**'
+      - '.github/workflows/candidate-firmware.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: arduino/setup-arduino-cli@b3cda96fddef6af6c56b4c5efb5c47e2357935db # v2
+      - name: Install pinned ESP32 platform and graphics libraries
+        run: |
+          set -euo pipefail
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32@3.3.13
+          arduino-cli lib install --no-deps "Adafruit BusIO@1.17.4" "Adafruit GFX Library@2.0.0" "Adafruit ILI9341@1.7.1" "Adafruit TouchScreen@1.1.6" "Adafruit TSC2007@1.1.2" "Adafruit SH110X@2.1.15" "Adafruit STMPE610@1.1.6"
+      - name: Compile OTA-compatible ESP32-S3 binary
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          arduino-cli compile \
+            --fqbn esp32:esp32:esp32s3:CDCOnBoot=cdc,FlashSize=16M,PartitionScheme=custom,PSRAM=opi \
+            --output-dir dist PEPEWMiner
+          test -s dist/PEPEWMiner.ino.bin
+          bytes="$(stat -c%s dist/PEPEWMiner.ino.bin)"
+          test "$bytes" -ge 100000 && test "$bytes" -le 3145728
+          sha256sum dist/PEPEWMiner.ino.bin
+      - name: Verify partitions, HooHash, SHA256, OTA signature and layout
+        run: |
+          set -euo pipefail
+          python3 tests/verify_partitions.py
+          sh tests/run.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pepew-164-test-candidate
+          path: dist/PEPEWMiner.ino.bin
+          if-no-files-found: error
+          retention-days: 7
+

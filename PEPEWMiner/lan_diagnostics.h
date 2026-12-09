@@ -13,6 +13,8 @@
 #include <atomic>
 #include <new>
 #include "network_guard.h"
+#include "web_theme.h"
+#include "pepew_timezone.h"
 
 namespace LanDiagnostics {
 enum Mode : uint8_t { OFF=0, ECO=1, NORMAL=2, DEBUG=3 };
@@ -29,10 +31,13 @@ struct Snapshot {
 };
 static QueueHandle_t snapshots=nullptr;
 static std::atomic<uint8_t> mode{OFF};
-static std::atomic<bool> started{false}, paused{false};
+static std::atomic<bool> started{false}, paused{false}, resetRequested{false}, setupRequested{false}, timezoneChanged{false};
+static String resetNonce;
+static uint32_t resetNonceAt=0, lastAuthFailure=0;
+static bool authFailed=false;
 static std::atomic<uint32_t> pauseEpoch{0}, acknowledgedEpoch{0};
 static String adminPassword, apiToken, csrf, deviceId, bootId;
-static String fw, profile, networkName, poolName, walletAddress, workerName;
+static String fw, profile, networkName, poolName, walletAddress, workerName, timezoneName;
 static uint16_t stratumPort=0;
 static WebServer *management=nullptr, *metrics=nullptr;
 
@@ -43,19 +48,36 @@ inline String randomHex() {
   return String(b);
 }
 inline bool validCredentials(const String &password,const String &token) {
-  return password.length()>=16 && password.length()<=64 &&
+  return password.length()>=8 && password.length()<=64 &&
     pepewPrintable(password.c_str(),password.length()) && token.length()>=32 &&
     token.length()<=64 && pepewSafeIdentifier(token.c_str(),token.length()) && password!=token;
 }
+inline bool loadCredentials(String &password,String &token) {
+  Preferences p;if(!p.begin("pepewlan",true))return false;
+  const String creds=p.getString("auth","");p.end();
+  const int sep=creds.indexOf('\n');if(sep<0)return false;
+  password=creds.substring(0,sep);token=creds.substring(sep+1);return validCredentials(password,token);
+}
 inline bool configureCredentials(const String &password,const String &token,bool disable) {
-  if(!disable && !password.length() && !token.length())return true; // preserve current credentials
-  if(!disable && !validCredentials(password,token))return false;
-  Preferences p;
-  if(!p.begin("pepewlan",false))return false;
-  const String value=disable?String("disabled"):password+"\n"+token;
-  bool ok=p.putUChar("mode",OFF)==sizeof(uint8_t);
+  if(!disable && !password.length() && !token.length())return true;
+  String oldPass,oldToken;const bool existing=loadCredentials(oldPass,oldToken);
+  const String nextPass=password.length()?password:oldPass;
+  const String nextToken=token.length()?token:oldToken;
+  if(!disable && !validCredentials(nextPass,nextToken))return false;
+  Preferences p;if(!p.begin("pepewlan",false))return false;
+  const String value=disable?String("disabled"):nextPass+"\n"+nextToken;
+  bool ok=true;if(disable || !existing)ok=p.putUChar("mode",OFF)==sizeof(uint8_t);
   if(ok)ok=p.putString("auth",value)==value.length();
   p.end();return ok;
+}
+inline bool validCredentialChange(const String &password,const String &token,bool disable) {
+  if(disable || (!password.length() && !token.length()))return true;
+  String oldPass,oldToken;loadCredentials(oldPass,oldToken);
+  return validCredentials(password.length()?password:oldPass,token.length()?token:oldToken);
+}
+inline bool clearOwnerCredentials() {
+  Preferences p;if(!p.begin("pepewlan",false))return false;
+  const bool ok=p.clear();p.end();return ok;
 }
 inline const char *modeName(uint8_t m) {
   switch(m) {case ECO:return "ECO";case NORMAL:return "NORMAL";case DEBUG:return "DEBUG";default:return "OFF";}
@@ -103,7 +125,7 @@ inline void headers(WebServer &s) {
   s.sendHeader("X-Content-Type-Options","nosniff");
   s.sendHeader("X-Frame-Options","DENY");
   s.sendHeader("Referrer-Policy","no-referrer");
-  s.sendHeader("Content-Security-Policy","default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
+  s.sendHeader("Content-Security-Policy","default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
 }
 inline String escapeHtml(String s) {
   s.replace("&","&amp;");s.replace("<","&lt;");s.replace(">","&gt;");
@@ -112,16 +134,19 @@ inline String escapeHtml(String s) {
 inline bool adminAccess() {
   headers(*management);
   if(!localRequest(*management,80)){management->send(403,"text/plain","Local IPv4 only");return false;}
-  if(!management->header("Authorization").startsWith("Digest ") || !management->authenticate("admin",adminPassword.c_str())) {
+  const bool supplied=management->header("Authorization").startsWith("Digest ");
+  if(supplied && authFailed && millis()-lastAuthFailure<3000UL){management->send(429,"text/plain","Wait before trying again");return false;}
+  if(!supplied || !management->authenticate("admin",adminPassword.c_str())) {
+    if(supplied){authFailed=true;lastAuthFailure=millis();}
     management->requestAuthentication(DIGEST_AUTH,"PEPEW Clock","Authentication required");return false;
-  }return true;
+  }authFailed=false;return true;
 }
 inline void serveHome() {
   if(!adminAccess())return;
   Snapshot s={};const bool ready=xQueuePeek(snapshots,&s,0)==pdTRUE;
   String html;html.reserve(3600);
-  html=F("<!doctype html><html lang='en'><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>PEPEW Clock LAN</title><style>body{background:#0c1420;color:#e8eef5;font:16px system-ui;margin:0;padding:20px}main{max-width:570px;margin:auto}section{background:#172438;border:1px solid #34465e;border-radius:16px;padding:18px;margin:12px 0}h1{color:#b9fa57;margin:0}h2{font-size:18px}dt{color:#a7bacd}dd{margin:0 0 10px;overflow-wrap:anywhere}select,button{font:inherit;padding:12px;border-radius:8px;margin:5px 0;max-width:100%}button{background:#b9fa57;border:0;color:#101927;font-weight:700}small{color:#a7bacd}nav a{color:#b9fa57;margin-right:12px}a{color:#b9fa57}</style><main><h1>PEPEW CLOCK</h1><p>Local Management &middot; ");
-  html+=escapeHtml(fw);html+=F("</p><nav><a href='#overview'>Overview</a><a href='#settings'>Settings</a><a href='#diagnostics'>Diagnostics</a><a href='#system'>System</a></nav><section id='overview'><h2>Overview</h2>");
+  html=pepewPage("PEPEW Clock Local Access",fw.c_str());
+  html+=F("<p class='sub'>Local Access</p><nav><a href='#overview'>Overview</a><a href='#settings'>Settings</a><a href='#diagnostics'>Monitoring</a><a href='#system'>System</a></nav><section id='overview'><h2>Overview</h2>");
   if(ready) {
     html+=F("<dl><dt>Estimated pool rate</dt><dd>");html+=String(s.pool_mhs,3);html+=F(" MH/s</dd><dt>Physical rate</dt><dd>");
     html+=String(s.local_hps,2);html+=F(" H/s</dd><dt>Accepted / Rejected</dt><dd>");html+=String(s.accepted);html+=" / ";html+=String(s.rejected);
@@ -130,17 +155,17 @@ inline void serveHome() {
   html+=F("</section><section id='settings'><h2>Settings (read only)</h2><dl><dt>Wi-Fi</dt><dd>");
   html+=escapeHtml(networkName);html+=F("</dd><dt>Wallet</dt><dd>");html+=escapeHtml(walletAddress);
   html+=F("</dd><dt>Pool</dt><dd>");html+=escapeHtml(poolName);html+=":";html+=String(stratumPort);
-  html+=F("</dd><dt>Worker</dt><dd>");html+=escapeHtml(workerName);html+=F("</dd></dl><small>Change connection settings using the physical Setup AP.</small></section><section id='diagnostics'><h2>LAN Diagnostics</h2><p>Current mode: <strong>");
+  html+=F("</dd><dt>Worker</dt><dd>");html+=escapeHtml(workerName);html+=F("</dd><dt>Clock time zone</dt><dd>");html+=escapeHtml(timezoneName.length()?timezoneName:String("Europe/Moscow (legacy default)"));html+=F("</dd></dl><p><a href='/timezone'>Change time zone</a></p><small>Open the setup wizard to change Wi-Fi, wallet or pool.</small><form method='post' action='/setup'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'><button class='secondary'>Open Setup Wizard</button></form></section><section id='diagnostics'><h2>Monitoring</h2><p>Current mode: <strong>");
   const uint8_t current=mode.load();html+=modeName(current);
   html+=F("</strong></p><form method='post' action='/diagnostics'><input type='hidden' name='csrf' value='");html+=csrf;
-  html+=F("'><label for='mode'>Monitoring mode</label><br><select id='mode' name='mode'>");
+  html+=F("'><fieldset><legend>Monitoring mode</legend>");
   const char *labels[]={"OFF - disabled","ECO - 60 seconds","NORMAL - 10 seconds","DEBUG - 1 second"};
-  for(uint8_t i=0;i<4;i++){html+="<option value='";html+=String(i);html+="'";if(current==i)html+=" selected";html+=">";html+=labels[i];html+="</option>";}
-  html+=F("</select><br><button type='submit'>Save &amp; Apply</button></form><small>Applies without restarting mining. HTTP on trusted LAN only; never forward ports. API uses the separate token set in Setup AP.</small>");
+  for(uint8_t i=0;i<4;i++){html+=F("<label class='choice'><input type='radio' name='mode' value='");html+=String(i);html+="'";if(current==i)html+=" checked";html+="> ";html+=labels[i];html+="</label>";}
+  html+=F("</fieldset><button type='submit'>Save &amp; Apply</button></form><small>Applies without restarting mining. HTTP on trusted LAN only; never forward ports. Windows Monitor uses a separate key.</small><form method='post' action='/key'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'><button class='secondary'>View / change monitoring key</button></form>");
   if(current!=OFF){html+=F("<p>API: ");html+=WiFi.localIP().toString();html+=F(":8080/api/v1/metrics</p>");}
   html+=F("</section><section id='system'><h2>System</h2><dl><dt>Profile</dt><dd>");html+=escapeHtml(profile);
   html+=F("</dd><dt>Device ID</dt><dd>");html+=deviceId;html+=F("</dd><dt>IP</dt><dd>");html+=WiFi.localIP().toString();
-  html+=F("</dd></dl><small>Security: individual admin password and API token; no Internet exposure. <a href='/'>Refresh</a></small></section></main></html>");
+  html+=F("</dd></dl><small>Security: individual access password and monitoring key; no Internet exposure. <a href='/'>Refresh</a></small></section><section><h2>Factory Reset</h2><p>Erase personal settings and return to the setup screen. Firmware and OTA protection are preserved.</p><form method='post' action='/reset'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'><button class='danger'>Factory Reset</button></form></section>");html+=pepewPageEnd();
   management->send(200,"text/html; charset=utf-8",html);
 }
 inline void saveMode() {
@@ -157,6 +182,89 @@ inline void saveMode() {
     mode.store(next);
   }
   management->sendHeader("Location","/#diagnostics");management->send(303,"text/plain","Saved");
+}
+inline bool verifiedPost() {
+  if(!adminAccess())return false;
+  if(!sameSecret(management->arg("csrf"),csrf)){management->send(403,"text/plain","Invalid CSRF token");return false;}
+  return true;
+}
+inline void localMessage(int code,const char *title,const char *message) {
+  String h=pepewPage(title,fw.c_str());h+=F("<h2>");h+=title;h+=F("</h2><p class='notice'>");h+=message;h+=F("</p><a href='/'>Return to panel</a>");h+=pepewPageEnd();management->send(code,"text/html; charset=utf-8",h);
+}
+inline void timezonePage(){
+  if(!adminAccess())return;
+  String h=pepewPage("Clock time zone",fw.c_str());
+  h+=F("<h2>Clock time zone</h2><p>Set the clock using your phone or choose a city. Seasonal rules apply where available. Fixed offsets do not adjust for daylight saving.</p><form method='post' action='/timezone'><input type='hidden' name='csrf' value='");h+=csrf;
+  h+=F("'><label for='timezone'>Time zone</label><input id='timezone' name='timezone' list='zones' maxlength='64' required autocomplete='off' value='");h+=escapeHtml(timezoneName);
+  h+=F("'><datalist id='zones'><option value='Europe/Moscow'><option value='Europe/London'><option value='America/New_York'><option value='Asia/Tokyo'><option value='UTC'></datalist><button type='button' class='secondary' id='phonezone'>Use phone time zone</button><button type='button' class='secondary' id='fixedzone'>Use phone UTC offset only</button><small id='tznotice' aria-live='polite'>Confirm the detected zone before saving.</small><button>Save &amp; Apply</button></form><p><a href='/'>Cancel</a></p><script src='/timezone.js'></script>");h+=pepewPageEnd();
+  management->send(200,"text/html; charset=utf-8",h);
+}
+inline void timezoneScript(){
+  if(!adminAccess())return;
+  management->send(200,"application/javascript",F(R"JS(
+const el=document.getElementById('timezone'),notice=document.getElementById('tznotice');
+function fixed(){const n=-new Date().getTimezoneOffset();el.value='UTC'+(n<0?'-':'+')+String(Math.floor(Math.abs(n)/60)).padStart(2,'0')+':'+String(Math.abs(n)%60).padStart(2,'0');notice.textContent='Fixed offset selected. Update it manually if the local offset changes.';}
+function phone(){try{const z=Intl.DateTimeFormat().resolvedOptions().timeZone;if(!z){fixed();return;}el.value=z;notice.textContent='Suggested by this phone: '+z+'. Confirm before saving.';}catch(_){fixed();}}
+document.getElementById('phonezone').onclick=phone;document.getElementById('fixedzone').onclick=fixed;
+try{if(Intl.supportedValuesOf)for(const z of Intl.supportedValuesOf('timeZone')){const o=document.createElement('option');o.value=z;document.getElementById('zones').appendChild(o);}}catch(_){}
+if(!el.value)phone();
+)JS"));
+}
+inline void saveTimezone(){
+  if(!verifiedPost())return;
+  const String name=management->arg("timezone");char rule[96];
+  if(!PepewTimezone::resolve(name.c_str(),rule,sizeof(rule))){
+    localMessage(400,"Unsupported time zone","Return to Clock time zone and choose a supported city or a fixed UTC offset.");return;
+  }
+  Preferences p;if(!p.begin("pepew",false)){localMessage(500,"Storage error","Time zone was not saved.");return;}
+  const bool saved=p.putString("timezone",name)==name.length();p.end();
+  if(!saved){localMessage(500,"Storage error","Time zone was not saved.");return;}
+  timezoneName=name;timezoneChanged.store(true);
+  localMessage(200,"Time zone saved","The clock will apply your new time zone without restarting mining.");
+}
+inline void openSetup(){
+  if(!verifiedPost())return;
+  String h=pepewPage("Open Setup Wizard",fw.c_str());h+=F("<h2>Open Setup Wizard?</h2><p>Mining pauses. Connect to the temporary PEPEW Wi-Fi using the QR code on the display, or USB serial on a headless clock.</p><form method='post' action='/setup/confirm'><input type='hidden' name='csrf' value='");h+=csrf;h+=F("'><button>Open Setup</button></form><p><a href='/'>Cancel</a></p>");h+=pepewPageEnd();management->send(200,"text/html; charset=utf-8",h);
+}
+inline void confirmSetup(){
+  if(!verifiedPost())return;
+  localMessage(200,"Opening Setup Wizard","Reconnect to the temporary PEPEW Wi-Fi shown on the clock. Mining will pause until setup ends.");
+  setupRequested.store(true);
+}
+inline void keyPage(bool changed=false){
+  String h=pepewPage("Monitoring key",fw.c_str());
+  h+=F("<h2>Monitoring key</h2><p>Copy this key into Windows Monitor. It does not change automatically.</p><input readonly value='");h+=escapeHtml(apiToken);h+=F("'>");
+  if(changed)h+=F("<p class='notice'>New key saved. The old key no longer works. Update Windows Monitor now.</p>");
+  h+=F("<form method='post' action='/key/rotate'><input type='hidden' name='csrf' value='");h+=csrf;h+=F("'><label class='choice'><input type='checkbox' name='confirm' value='1' required> I understand that Windows Monitor needs the new key.</label><button class='secondary'>Generate new key</button></form><p><a href='/'>Return to panel</a></p>");h+=pepewPageEnd();management->send(200,"text/html; charset=utf-8",h);
+}
+inline void viewKey(){if(verifiedPost())keyPage();}
+inline void rotateKey(){
+  if(!verifiedPost())return;
+  if(management->arg("confirm")!="1"){localMessage(400,"Confirmation required","Confirm that you will update Windows Monitor.");return;}
+  const String next=randomHex(), value=adminPassword+"\n"+next;
+  Preferences p;if(!p.begin("pepewlan",false)){localMessage(500,"Storage error","The existing key has not been changed.");return;}
+  const bool saved=p.putString("auth",value)==value.length();p.end();
+  if(!saved){localMessage(500,"Storage error","The new key could not be saved.");return;}
+  apiToken=next;keyPage(true);
+}
+inline void resetWarning(){
+  if(!verifiedPost())return;
+  resetNonce="";String h=pepewPage("Factory Reset",fw.c_str());
+  h+=F("<h2>Factory Reset</h2><p class='notice error'>This will permanently remove Wi-Fi, wallet, pool, worker, time zone, access password, monitoring key and monitoring mode. Firmware, device profile and OTA protection remain.</p><form method='post' action='/reset/review'><input type='hidden' name='csrf' value='");h+=csrf;h+=F("'><label class='choice'><input type='checkbox' name='understood' value='1' required> I understand that my personal settings will be removed.</label><button class='danger'>Continue</button></form><p><a href='/'>Cancel</a></p>");h+=pepewPageEnd();management->send(200,"text/html; charset=utf-8",h);
+}
+inline void resetReview(){
+  if(!verifiedPost())return;
+  if(management->arg("understood")!="1"){localMessage(400,"Confirmation required","Return to Factory Reset and confirm the warning.");return;}
+  resetNonce=randomHex();resetNonceAt=millis();
+  String h=pepewPage("Confirm Factory Reset",fw.c_str());h+=F("<h2>Are you sure?</h2><p>Type RESET and confirm. Your device will restart and show the initial QR setup screen.</p><form method='post' action='/reset/confirm'><input type='hidden' name='csrf' value='");h+=csrf;h+=F("'><input type='hidden' name='nonce' value='");h+=resetNonce;h+=F("'><label>Type RESET</label><input name='confirm' required pattern='RESET' maxlength='5' autocomplete='off'><button class='danger'>Confirm Factory Reset</button></form><p><a href='/'>Cancel</a></p>");h+=pepewPageEnd();management->send(200,"text/html; charset=utf-8",h);
+}
+inline void resetConfirm(){
+  if(!verifiedPost())return;
+  if(resetNonce.length()!=32 || millis()-resetNonceAt>120000UL || !sameSecret(management->arg("nonce"),resetNonce) || management->arg("confirm")!="RESET"){
+    resetNonce="";localMessage(400,"Confirmation expired","Return to Factory Reset and repeat the confirmation.");return;
+  }
+  resetNonce="";localMessage(202,"Factory Reset requested","The device will erase personal settings and restart. Wait for the Smart Setup screen on the display.");
+  resetRequested.store(true);
 }
 inline void serveMetrics() {
   headers(*metrics);
@@ -202,7 +310,7 @@ inline void task(void*) {
     }
     if(!management){
       management=new(std::nothrow) WebServer(80);
-      if(management){management->collectHeaders(keys,1);management->on("/",HTTP_GET,serveHome);management->on("/diagnostics",HTTP_POST,saveMode);management->begin();}
+      if(management){management->collectHeaders(keys,1);management->on("/",HTTP_GET,serveHome);management->on("/diagnostics",HTTP_POST,saveMode);management->on("/timezone",HTTP_GET,timezonePage);management->on("/timezone",HTTP_POST,saveTimezone);management->on("/timezone.js",HTTP_GET,timezoneScript);management->on("/setup",HTTP_POST,openSetup);management->on("/setup/confirm",HTTP_POST,confirmSetup);management->on("/key",HTTP_POST,viewKey);management->on("/key/rotate",HTTP_POST,rotateKey);management->on("/reset",HTTP_POST,resetWarning);management->on("/reset/review",HTTP_POST,resetReview);management->on("/reset/confirm",HTTP_POST,resetConfirm);management->begin();}
     }
     if(mode.load()==OFF)closeServer(metrics);
     else if(!metrics){
@@ -214,13 +322,13 @@ inline void task(void*) {
     vTaskDelay(pdMS_TO_TICKS(10));
   }
 }
-inline void begin(const char *version,const char *deviceProfile,const String &ssid,const String &poolHost,uint16_t port,const String &wallet,const String &worker) {
+inline void begin(const char *version,const char *deviceProfile,const String &ssid,const String &poolHost,uint16_t port,const String &wallet,const String &worker,const String &zone) {
   Preferences p;if(!p.begin("pepewlan",true))return;
   const String creds=p.getString("auth","");const uint8_t saved=p.getUChar("mode",OFF);p.end();
   const int sep=creds.indexOf('\n');if(sep<0)return;
   adminPassword=creds.substring(0,sep);apiToken=creds.substring(sep+1);
   if(!validCredentials(adminPassword,apiToken))return;
-  fw=version;profile=deviceProfile;networkName=ssid;poolName=poolHost;stratumPort=port;walletAddress=wallet;workerName=worker;
+  fw=version;profile=deviceProfile;networkName=ssid;poolName=poolHost;stratumPort=port;walletAddress=wallet;workerName=worker;timezoneName=zone;
   char id[17];snprintf(id,sizeof(id),"%012llx",(unsigned long long)ESP.getEfuseMac());deviceId=id;bootId=randomHex();csrf=randomHex();
   snapshots=xQueueCreate(1,sizeof(Snapshot));if(!snapshots)return;
   mode.store(saved<=DEBUG?saved:OFF);
