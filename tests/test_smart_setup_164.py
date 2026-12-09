@@ -16,4 +16,8 @@ assert 'prefs.putBool("reset_pending",true)' in src and 'prefs.getBool("reset_pe
 assert 'prefs.clear()' not in src and 'clearOwnerCredentials()' in src
 assert 'apiToken=next;keyPage(true)' in lan and 'p.putString("auth",value)' in lan
 assert 'setupRequested.exchange(false)' in src
+assert 'Intl.DateTimeFormat().resolvedOptions().timeZone' in src
+assert 'prefs.putString("timezone",zone)' in src and 'prefs.getString("timezone","")' in src
+assert 'LanDiagnostics::timezoneChanged.exchange(false)' in src and 'tzset();ownerTimezone=next' in src
+assert 'management->on("/timezone",HTTP_POST,saveTimezone)' in lan and 'timezoneChanged.store(true)' in lan
 print('Smart Setup source contracts PASS (physical testing required)')
