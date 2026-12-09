@@ -1,0 +1,19 @@
+#!/usr/bin/env python3
+"""Source contracts; no claim of physical-device validation."""
+from pathlib import Path
+root=Path(__file__).resolve().parents[1]
+src=(root/'PEPEWMiner/PEPEWMiner.ino').read_text()
+lan=(root/'PEPEWMiner/lan_diagnostics.h').read_text()
+assert 'PepewQR::encode' in src and 'WIFI:T:WPA;S:' in src
+assert 'WiFi.scanNetworks(true,false)' in src and 'WiFi.scanDelete()' in src
+assert 'WIFI_RECOVERY_MS=180000UL' in src and 'now-bootQrAt>=15000UL' in src
+assert 's!=ssid' in src and 'getString("pass","")==p' in src
+assert 'password.length()>=8' in lan and 'token.length()>=32' in lan
+assert 'resetRequested.store(true)' in lan and 'resetRequested.exchange(false)' in src
+assert 'sameSecret(management->arg("nonce"),resetNonce)' in lan
+assert 'management->arg("confirm")!="RESET"' in lan
+assert 'prefs.putBool("reset_pending",true)' in src and 'prefs.getBool("reset_pending",false)' in src
+assert 'prefs.clear()' not in src and 'clearOwnerCredentials()' in src
+assert 'apiToken=next;keyPage(true)' in lan and 'p.putString("auth",value)' in lan
+assert 'setupRequested.exchange(false)' in src
+print('Smart Setup source contracts PASS (physical testing required)')
