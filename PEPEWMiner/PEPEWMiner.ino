@@ -40,6 +40,9 @@
 #include <ctype.h>
 
 #define FW_VERSION "1.6.4"
+// Deliberately keep the baseline OTA/protocol version; this USB candidate is
+// identified by a separate diagnostic build ID and is NOT stable OTA.
+#define PEPEW_BENCHMARK_BUILD "1.6.5-alpha.1"
 // The WORKING wiring verified with v1.4.x. DO NOT use the old v1.2 ZIP pin order.
 #define TFT_CS   10
 #define TFT_RST  11
@@ -1296,6 +1299,43 @@ bool eraseOwnerSettings() {
   for(const char *key:keys)if(prefs.isKey(key) && !prefs.remove(key))return false;
   return prefs.remove("reset_pending");
 }
+static uint64_t benchmarkClockUs() {return (uint64_t)esp_timer_get_time();}
+
+// Fixed input and nonce count. Run before the mining worker exists: the
+// current PoW context is not reentrant. No network, shares or meter updates.
+static bool runOfflineBenchmark() {
+  const uint32_t samples=32;
+  uint64_t rawUs=0, firstUs=0, matrixUs=0, finalUs=0;
+  const uint64_t prepareStart=benchmarkClockUs();
+  pow_prepare(chainHeader);
+  const uint64_t prepareUs=benchmarkClockUs()-prepareStart;
+  const uint64_t wallStart=benchmarkClockUs();
+  for(uint32_t nonce=0;nonce<samples;++nonce) {
+    uint8_t raw[32], measured[32];
+    const uint64_t begin=benchmarkClockUs();
+    pow_nonce(nonce,raw);
+    rawUs+=benchmarkClockUs()-begin;
+    pow_profile_sample sample={};
+    pow_nonce_profile(nonce,measured,benchmarkClockUs,&sample);
+    if(memcmp(raw,measured,32)!=0) {
+      SerialTrace::event("BENCH_FAIL\tnonce=%lu reason=digest_mismatch",(unsigned long)nonce);
+      return false;
+    }
+    firstUs+=sample.first_blake3_us;
+    matrixUs+=sample.matrix_us;
+    finalUs+=sample.final_blake3_us;
+    if((nonce&3U)==3U)delay(1); // service idle/watchdog between bounded batches
+  }
+  const uint64_t wallUs=benchmarkClockUs()-wallStart;
+  if(!rawUs)return false;
+  benchmarkRate=samples*1000000.0/(double)rawUs;
+  SerialTrace::event("BENCHMARK\tbuild=%s algorithm=HooHash samples=%lu raw_us=%llu offlineRate=%.2f H/s cpu_mhz=%u note=not_pool_hashrate",
+    PEPEW_BENCHMARK_BUILD,(unsigned long)samples,(unsigned long long)rawUs,benchmarkRate,ESP.getCpuFreqMHz());
+  SerialTrace::event("BENCH_STAGE\tprepare_us=%llu first_blake3_us=%llu matrix_us=%llu final_blake3_us=%llu wall_pair_us=%llu digest_match=PASS",
+    (unsigned long long)prepareUs,(unsigned long long)firstUs,(unsigned long long)matrixUs,
+    (unsigned long long)finalUs,(unsigned long long)wallUs);
+  return true;
+}
 void setup() {
   Serial.begin(115200);delay(150);
   SerialTrace::event("BOOT\tproduct=PEPEW_CLOCK firmware=%s serial=USB_CDC baud=115200",FW_VERSION);
@@ -1338,12 +1378,11 @@ void setup() {
     SerialTrace::event("FATAL\tselftest_failed=1");
     clockOtaFatalBootFailure();return;
   }
-  // Offline reference benchmark (does not imply pool acceptance).
-  uint8_t sample[32];uint32_t count=0;
-  int64_t start=esp_timer_get_time();
-  do {pow_nonce(count++,sample);delay(1);} while(esp_timer_get_time()-start<1200000);
-  benchmarkRate=count*1000000.0/(esp_timer_get_time()-start);
-  SerialTrace::event("BENCHMARK\talgorithm=HooHash offlineRate=%.2f H/s note=not_pool_hashrate",benchmarkRate);
+  if(!runOfflineBenchmark()) {
+    healthy=false;
+    SerialTrace::event("FATAL\tbenchmark_validation_failed=1");
+    clockOtaFatalBootFailure();return;
+  }
   line.reserve(4096); // avoid per-character heap churn on repeated Stratum messages
   shareQueue=xQueueCreate(96,sizeof(ShareCandidate));
   hashAuditBeganAt=millis();

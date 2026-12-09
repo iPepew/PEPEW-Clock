@@ -8,6 +8,8 @@ cd "$build"
 cc -std=c11 -O2 -ffp-contract=off -DBLAKE3_NO_SSE2 -DBLAKE3_NO_SSE41 -DBLAKE3_NO_AVX2 -DBLAKE3_NO_AVX512 -c "$root"/PEPEWMiner/*.c
 c++ -std=c++11 "$root/tests/chain.cpp" ./*.o -lm -o chain
 ./chain
+c++ -std=c++11 "$root/tests/test_pow_profile.cpp" ./*.o -lm -o pow_profile
+./pow_profile
 c++ -std=c++11 "$root/tests/sha256_vectors.cpp" ./*.o -lm -o sha256_vectors
 ./sha256_vectors
 c++ -std=c++11 "$root/tests/test_network_guard.cpp" -o network_guard

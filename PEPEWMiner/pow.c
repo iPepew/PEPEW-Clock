@@ -190,7 +190,8 @@ static void ConvertBytesToUint32Array(uint32_t *H, const uint8_t *bytes) {
     }
 }
 
-static void HoohashMatrixMultiplication(double mat[64][64], const uint8_t *hashBytes, uint8_t *output, uint64_t nonce) {
+static void HoohashMatrixMultiplication(double mat[64][64], const uint8_t *hashBytes, uint8_t *output, uint64_t nonce,
+                                        pow_clock_us_fn clock_us, pow_profile_sample *sample, uint64_t matrix_start) {
     uint8_t scaledValues[32] = {0};
     uint8_t vector[64] = {0};
     double product[64] = {0};
@@ -232,10 +233,15 @@ static void HoohashMatrixMultiplication(double mat[64][64], const uint8_t *hashB
         result[i] = hashBytes[i] ^ scaledValues[i];
     }
 
+    const uint64_t final_start = sample ? clock_us() : 0;
     blake3_hasher hasher;
     blake3_hasher_init(&hasher);
     blake3_hasher_update(&hasher, result, HOOHASH_HASH_SIZE);
     blake3_hasher_finalize(&hasher, output, HOOHASH_HASH_SIZE);
+    if (sample) {
+        sample->final_blake3_us = clock_us() - final_start;
+        sample->matrix_us = final_start - matrix_start;
+    }
 }
 
 
@@ -256,10 +262,25 @@ void pow_prepare(const uint8_t prefix[76]) {
     hash_bytes(header, 80, seed);
     generateHoohashMatrix(seed, matrix);
 }
-void pow_nonce(uint32_t nonce, uint8_t digest[32]) {
+static void pow_nonce_impl(uint32_t nonce, uint8_t digest[32],
+                           pow_clock_us_fn clock_us, pow_profile_sample *sample) {
     uint8_t first[32], raw[32];
     for (int i=0; i<4; i++) header[76+i]=(uint8_t)(nonce >> (8*i));
+    const uint64_t first_start = sample ? clock_us() : 0;
     hash_bytes(header, 80, first);
-    HoohashMatrixMultiplication(matrix, first, raw, nonce);
+    const uint64_t matrix_start = sample ? clock_us() : 0;
+    if (sample) sample->first_blake3_us = matrix_start - first_start;
+    HoohashMatrixMultiplication(matrix, first, raw, nonce, clock_us, sample, matrix_start);
     memcpy(digest, raw, 32);
+}
+void pow_nonce(uint32_t nonce, uint8_t digest[32]) {
+    pow_nonce_impl(nonce, digest, NULL, NULL);
+}
+void pow_nonce_profile(uint32_t nonce, uint8_t digest[32],
+                       pow_clock_us_fn clock_us, pow_profile_sample *sample) {
+    if (!clock_us || !sample) {
+        pow_nonce(nonce, digest);
+        return;
+    }
+    pow_nonce_impl(nonce, digest, clock_us, sample);
 }
