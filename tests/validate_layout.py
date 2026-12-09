@@ -2,7 +2,7 @@
 from pathlib import Path
 s=(Path(__file__).resolve().parent.parent/'PEPEWMiner'/'PEPEWMiner.ino').read_text()
 checks={
- 'Moscow timezone': 'configTzTime("MSK-3"' in s,
+ 'International timezone and legacy Moscow fallback': 'configTzTime(tzRule,' in s and 'PepewTimezone::resolve' in s and 'strcpy(tzRule,"MSK-3")' in s,
  'Real HooHash and chain vector': 'pow_nonce(nonceToHash,digest)' in s and 'healthy=chainCheck()' in s,
  'Stratum submission': '"mining.submit"' in s and 'flushFoundShares();' in s,
  'Price API': 'api.coinpaprika.com/v1/tickers/pepew-pepe-pow' in s,
