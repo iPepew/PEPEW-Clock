@@ -640,11 +640,16 @@ void setupLoginPage(int code=200) {
 }
 bool setupAccess() {
   if(!setupLocal())return false;
-  if(setupSession.length()!=32 || !LanDiagnostics::sameSecret(web.header("Cookie"),String("pepew_setup=")+setupSession)) {
+  const String cookie=web.header("Cookie");bool authorizedCookie=false;
+  int begin=0;while(begin<(int)cookie.length()){int end=cookie.indexOf(';',begin);if(end<0)end=cookie.length();String part=cookie.substring(begin,end);part.trim();if(LanDiagnostics::sameSecret(part,String("pepew_setup=")+setupSession)){authorizedCookie=true;break;}begin=end+1;}
+  if(setupSession.length()!=32 || !authorizedCookie) {
     setupLoginPage();return false;
   }return true;
 }
-String setupRandomPassword() {return LanDiagnostics::randomHex().substring(0,12);}
+String setupRandomPassword() {
+  static const char alphabet[]="ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+  String out;out.reserve(12);while(out.length()<12){uint8_t v=(uint8_t)esp_random();const unsigned n=sizeof(alphabet)-1;if(v<256-(256%n))out+=alphabet[v%n];}return out;
+}
 void startSetup() {
   if(configure) return;
   configure=true; clockOtaSuspend(true); online=authorized=subscribed=active=false; pauseMining(); pool.stop();
@@ -656,7 +661,7 @@ void startSetup() {
   char name[20];snprintf(name,sizeof(name),"PEPEW-%06lX",(unsigned long)(ESP.getEfuseMac()&0xffffff));setupSsid=name;
   setupStartedAt=millis();setupQrAt=setupStartedAt;setupQrUrl=false;setupLoginFailed=false;
   setupWasConfigured=ssid.length()>0 && wallet.length()>0;
-  if(!WiFi.softAP(setupSsid.c_str(),setupKey.c_str(),1,0,1)) {note("Setup AP failed");return;}
+  if(!WiFi.softAP(setupSsid.c_str(),setupKey.c_str(),1,0,1)) {note("Setup AP failed");delay(1000);ESP.restart();return;}
   setupDnsActive=setupDns.start(53,"*",WiFi.softAPIP());
   if(!displayEnabled())Serial.printf("Setup AP %s password=%s, URL http://192.168.4.1; login admin, same password\n",setupSsid.c_str(),setupKey.c_str());
   else Serial.println("Setup AP active; credentials on TFT; login admin");
@@ -702,6 +707,11 @@ let scanning=false;
 async function scan(){if(scanning)return;scanning=true;const out=$('networks');out.textContent='Scanning...';try{let r=await fetch('/scan',{method:'POST',body:new URLSearchParams({csrf})});for(let i=0;r.status===202&&i<15;i++){await new Promise(resolve=>setTimeout(resolve,700));r=await fetch('/scan',{method:'POST',body:new URLSearchParams({csrf})});}if(!r.ok)throw Error();const data=await r.json();out.textContent='';for(const n of data){const b=document.createElement('button');b.type='button';b.className='secondary';b.textContent=n.ssid+' · '+n.rssi+' dBm · '+(n.secure?'Protected':'Open');b.onclick=()=>{$('ssid').value=n.ssid;out.textContent='Selected: '+n.ssid;};out.appendChild(b)}if(!data.length)out.textContent='No networks found. Enter your network manually.';}catch(_){out.textContent='Scan unavailable. Enter your network manually.';}finally{scanning=false;}}
 paint();
 </script>)HTML";
+      String oldPass,oldToken;
+      if(!LanDiagnostics::loadCredentials(oldPass,oldToken) && !setupWasConfigured){
+        h+=F("<script>document.getElementById('lanadmin').value='");h+=setupRandomPassword();
+        h+=F("';document.getElementById('lantoken').value='");h+=LanDiagnostics::randomHex();h+=F("';</script>");
+      }
       h+=pepewPageEnd();web.send(200,"text/html; charset=utf-8",h);
     });
     web.on("/generate",HTTP_POST,[](){
@@ -746,7 +756,7 @@ paint();
       if(!pp.length()) pp=(h==poolHost && requestedPort==poolPort && poolPassword.length())?poolPassword:String("x");
       const String lanAdmin=web.arg("lanadmin"),lanToken=web.arg("lantoken");
       const bool lanDisable=web.arg("landisable")=="1";
-      if(!lanDisable && (lanAdmin.length() || lanToken.length()) && !LanDiagnostics::validCredentials(lanAdmin,lanToken)) {setupMessage(400,"Check local access","Use a valid access password and monitoring key.");return;}
+      if(!LanDiagnostics::validCredentialChange(lanAdmin,lanToken,lanDisable)) {setupMessage(400,"Check local access","Use a valid access password and monitoring key.");return;}
       // Check each NVS write; this does not make the multi-key operation atomic.
       bool saved=prefs.putString("ssid",s)==s.length();
       if(p.length() || s!=ssid) saved=(prefs.putString("pass",p)==p.length() && prefs.getString("pass","")==p) && saved;
@@ -1254,6 +1264,12 @@ void publishLanSnapshot() {
   LanDiagnostics::publish(s);
 }
 
+bool eraseOwnerSettings() {
+  if(!LanDiagnostics::clearOwnerCredentials())return false;
+  const char *keys[]={"ssid","pass","wallet","worker","pool","port","poolpass"};
+  for(const char *key:keys)if(prefs.isKey(key) && !prefs.remove(key))return false;
+  return prefs.remove("reset_pending");
+}
 void setup() {
   Serial.begin(115200);delay(150);
   SerialTrace::event("BOOT\tproduct=PEPEW_CLOCK firmware=%s serial=USB_CDC baud=115200",FW_VERSION);
@@ -1262,6 +1278,11 @@ void setup() {
   SerialTrace::event("MINING\tmethod=HooHash workerCore=1 ackTimeoutMs=9000 maxInflight=2 pacingMs=2500..5000");
   if(!prefs.begin("pepew",false)) {
     SerialTrace::event("ERROR\tpreferences_open_failed; profile defaults to TFT compatible");
+  }
+  if(prefs.getBool("reset_pending",false) && !eraseOwnerSettings()){
+    Serial.println("Factory Reset incomplete; refusing to load owner settings.");
+    // Fail closed. No mining or network connection with partly erased credentials.
+    for(;;)delay(1000);
   }
   deviceType=(DeviceType)prefs.getUChar("devtype",DEVICE_UNKNOWN);
   if(deviceType!=DEVICE_TFT && deviceType!=DEVICE_HEADLESS)deviceType=DEVICE_UNKNOWN;
@@ -1358,6 +1379,7 @@ void loop() {
     LanDiagnostics::pause(true);
     if(!LanDiagnostics::isStopped()){delay(10);return;}
     if(!otaTransferReady) {
+      bootQrFinished=true;
       drop("OTA firmware transfer");
       otaTransferReady=true;
       Serial.printf("[OTA-DIAG] Mining stopped, Stratum closed; heap=%u maxAlloc=%u internalFree=%u\n",
@@ -1370,6 +1392,15 @@ void loop() {
     return;
   }
   LanDiagnostics::pause(false);
+  if(LanDiagnostics::resetRequested.exchange(false)){
+    if(prefs.putBool("reset_pending",true)==1){
+      drop("Factory Reset");clockOtaSuspend(true);
+      if(LanDiagnostics::suspendForSetup())eraseOwnerSettings();
+      ESP.restart();return;
+    }
+    Serial.println("Factory Reset marker write failed; no settings erased.");
+  }
+  if(LanDiagnostics::setupRequested.exchange(false)){drop("Web setup");startSetup();return;}
   if(WiFi.status()!=WL_CONNECTED){
     if(!wifiLostAt)wifiLostAt=millis();
     if(millis()-wifiLostAt>=WIFI_RECOVERY_MS && ssid.length() && wallet.length()){drop("Wi-Fi recovery");startSetup();return;}
@@ -1388,9 +1419,10 @@ void loop() {
   const bool workerHealthy=!active || !authorized || !online ||
     (probationSnapshot.lastHashAt && now-probationSnapshot.lastHashAt<30000UL);
   clockOtaHealthTick(healthy && miningTaskHandle && shareQueue && workerHealthy);
-  if(!bootQrFinished && displayEnabled() && WiFi.status()==WL_CONNECTED && LanDiagnostics::configured()){
+  if(bootQrShown && !bootQrFinished && now-bootQrAt>=15000UL){bootQrFinished=true;paintDisplay(true);}
+  if(!bootQrFinished && displayEnabled() && WiFi.status()==WL_CONNECTED && LanDiagnostics::configured() && clockOtaGetUiStage()==OTA_UI_IDLE){
     if(!bootQrShown){bootQrShown=true;bootQrAt=now;showBootAccess();}
-    else if(now-bootQrAt>=15000UL){bootQrFinished=true;paintDisplay(true);}
+
   }
   const bool bootOverlay=bootQrShown && !bootQrFinished;
   if(!bootOverlay && now-lastUiTick>=1000) {lastUiTick=now;paintDisplay();}
