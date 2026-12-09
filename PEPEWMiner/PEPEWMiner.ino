@@ -32,6 +32,7 @@
 #include "pool_rate_window.h"
 #include "web_theme.h"
 #include "pepew_qr.h"
+#include "pepew_timezone.h"
 #include <DNSServer.h>
 #include <esp_wifi.h>
 #include <esp_ota_ops.h>
@@ -76,6 +77,7 @@ WiFiClient pool;
 String ssid, password, wallet, worker, stratumWorker, poolHost, poolPassword, line, extra1, extra2, job, jobTime, status, setupKey;
 uint16_t poolPort=39333;
 String setupCsrf, setupSsid, setupSession, setupLoginNonce;
+String ownerTimezone;
 DNSServer setupDns;
 static uint32_t setupLastFailure=0, setupQrAt=0, bootQrAt=0, wifiLostAt=0;
 static bool setupLoginFailed=false, setupQrUrl=false, bootQrShown=false, bootQrFinished=false, setupDnsActive=false;
@@ -685,7 +687,9 @@ void startSetup() {
       h+=setupCsrf;
       h+=F("'><section class='step'><h2>1. Connect to Wi-Fi</h2><label>Wi-Fi network</label><input id='ssid' name='s' maxlength='32' required value='");
       h+=htmlEscape(ssid);
-      h+=F("'><button type='button' class='secondary' onclick='scan()'>Scan Wi-Fi Networks</button><div id='networks' aria-live='polite'></div><label>Wi-Fi password</label><input name='p' type='password' maxlength='63' autocomplete='new-password'><small>Leave blank to keep the password for the same network. Hidden networks can be entered manually.</small></section><section class='step'><h2>2. Mining Setup</h2><label>PEPEW wallet</label><input name='w' maxlength='80' required value='");
+      h+=F("'><button type='button' class='secondary' onclick='scan()'>Scan Wi-Fi Networks</button><div id='networks' aria-live='polite'></div><label>Wi-Fi password</label><input name='p' type='password' maxlength='63' autocomplete='new-password'><small>Leave blank to keep the password for the same network. Hidden networks can be entered manually.</small><h2>Clock time zone</h2><label for='timezone'>Time zone</label><input id='timezone' name='timezone' list='zones' maxlength='64' required autocomplete='off' value='");
+      h+=htmlEscape(ownerTimezone);
+      h+=F("'><datalist id='zones'></datalist><button type='button' class='secondary' onclick='usePhoneZone()'>Use phone time zone</button><button type='button' class='secondary' onclick='useFixedOffset()'>Use phone UTC offset only</button><small id='tznotice' aria-live='polite'>Choose a city/time zone. Fixed offsets do not adjust for daylight saving.</small></section><section class='step'><h2>2. Mining Setup</h2><label>PEPEW wallet</label><input name='w' maxlength='80' required value='");
       h+=htmlEscape(wallet);
       h+=F("'><label>Device / worker name</label><input name='worker' maxlength='24' value='");h+=htmlEscape(worker);
       h+=F("'><label>Mining pool</label><div id='pools'><label class='choice'><input type='radio' name='preset' value='lab'> Edison Lab</label><label class='choice'><input type='radio' name='preset' value='foztor'> Foztor (experimental)</label><label class='choice'><input type='radio' name='preset' value='bowser'> Bowserlab</label><label class='choice'><input type='radio' name='preset' value='zpool'> Zpool</label><label class='choice'><input type='radio' name='preset' value='custom'> Custom Stratum</label></div><details id='advanced'><summary>Advanced Settings</summary><label>Pool host</label><input id='host' name='host' maxlength='80' required value='");
@@ -698,7 +702,12 @@ const presets={lab:['pool.pepepow.net','39333','x'],foztor:['stratum-eu.pepepow.
 const radios=[...document.querySelectorAll('[name=preset]')];let current=Object.keys(presets).find(k=>presets[k][0]===$('host').value&&presets[k][1]===$('port').value)||'custom';
 radios.forEach(r=>{r.checked=r.value===current;r.onchange=()=>{const p=presets[r.value];if(p){$('host').value=p[0];$('port').value=p[1];$('poolpass').value=p[2]}$('advanced').open=!p;}});$('advanced').open=current==='custom';
 const steps=[...document.querySelectorAll('.step')];let idx=0;
-function paint(){steps.forEach((e,i)=>e.hidden=i!==idx);$('back').hidden=idx===0;$('next').hidden=idx===steps.length-1;if(idx===3)$('review').textContent='Wi-Fi: '+$('ssid').value+' | Wallet: '+document.querySelector('[name=w]').value+' | Pool: '+$('host').value+':'+$('port').value;}
+function paint(){steps.forEach((e,i)=>e.hidden=i!==idx);$('back').hidden=idx===0;$('next').hidden=idx===steps.length-1;if(idx===3)$('review').textContent='Wi-Fi: '+$('ssid').value+' | Time zone: '+$('timezone').value+' | Wallet: '+document.querySelector('[name=w]').value+' | Pool: '+$('host').value+':'+$('port').value;}
+function phoneOffset(){const n=-new Date().getTimezoneOffset();return 'UTC'+(n<0?'-':'+')+String(Math.floor(Math.abs(n)/60)).padStart(2,'0')+':'+String(Math.abs(n)%60).padStart(2,'0');}
+function useFixedOffset(){ $('timezone').value=phoneOffset();$('tznotice').textContent='Fixed offset selected. You must adjust it if the local time changes seasonally.'; }
+async function usePhoneZone(){let z;try{z=Intl.DateTimeFormat().resolvedOptions().timeZone;}catch(_){}if(!z){useFixedOffset();return;}try{const r=await fetch('/timezone/check',{method:'POST',body:new URLSearchParams({csrf,timezone:z})});if(r.ok){$('timezone').value=z;$('tznotice').textContent='Detected from this phone: '+z+'. Verify that this is where the clock will be used.';}else{useFixedOffset();$('tznotice').textContent='The zone '+z+' has no supported recurring rule. Using the phone current UTC offset; adjust it manually after a seasonal change.';}}catch(_){$('timezone').value=z;$('tznotice').textContent='Phone time zone suggested. Verify before saving.';}}
+let zoneNames=['UTC','Europe/Moscow','Europe/Kaliningrad','Europe/London','Europe/Paris','Europe/Berlin','Europe/Warsaw','Europe/Kyiv','America/New_York','America/Los_Angeles','Asia/Dubai','Asia/Kolkata','Asia/Tokyo','Australia/Sydney','Pacific/Auckland'];try{if(Intl.supportedValuesOf)zoneNames=[...new Set(zoneNames.concat(Intl.supportedValuesOf('timeZone')))];}catch(_){}for(const z of zoneNames){const o=document.createElement('option');o.value=z;$('zones').appendChild(o);}
+if(!$('timezone').value)usePhoneZone();
 function step(d){if(d>0)for(const e of steps[idx].querySelectorAll('input'))if(!e.checkValidity()){if(e.closest('details'))e.closest('details').open=true;e.reportValidity();return;}idx=Math.max(0,Math.min(steps.length-1,idx+d));paint();}
 $('setup').addEventListener('submit',e=>{for(let i=0;i<steps.length;i++)for(const x of steps[i].querySelectorAll('input'))if(!x.checkValidity()){e.preventDefault();idx=i;paint();if(x.closest('details'))x.closest('details').open=true;x.reportValidity();return;}});
 function show(id){const e=$(id);e.type=e.type==='password'?'text':'password';}
@@ -714,6 +723,13 @@ paint();
         h+=F("';document.getElementById('lantoken').value='");h+=LanDiagnostics::randomHex();h+=F("';</script>");
       }
       h+=pepewPageEnd();web.send(200,"text/html; charset=utf-8",h);
+    });
+    web.on("/timezone/check",HTTP_POST,[](){
+      if(!setupAccess())return;
+      if(!LanDiagnostics::sameSecret(web.arg("csrf"),setupCsrf)){web.send(403,"text/plain","Invalid token");return;}
+      char rule[96];const String zone=web.arg("timezone");
+      if(PepewTimezone::resolve(zone.c_str(),rule,sizeof(rule)))web.send(200,"text/plain","OK");
+      else web.send(400,"text/plain","Unsupported time zone");
     });
     web.on("/generate",HTTP_POST,[](){
       if(!setupAccess())return;
@@ -758,6 +774,8 @@ paint();
       const String lanAdmin=web.arg("lanadmin"),lanToken=web.arg("lantoken");
       const bool lanDisable=web.arg("landisable")=="1";
       if(!LanDiagnostics::validCredentialChange(lanAdmin,lanToken,lanDisable)) {setupMessage(400,"Check local access","Use a valid access password and monitoring key.");return;}
+      const String zone=web.arg("timezone");
+      char tzRule[96];if(!PepewTimezone::resolve(zone.c_str(),tzRule,sizeof(tzRule))){setupMessage(400,"Check time zone","Choose a supported city/time zone or the fixed UTC offset shown by your phone.");return;}
       // Check each NVS write; this does not make the multi-key operation atomic.
       bool saved=prefs.putString("ssid",s)==s.length();
       if(p.length() || s!=ssid) saved=(prefs.putString("pass",p)==p.length() && prefs.getString("pass","")==p) && saved;
@@ -766,6 +784,7 @@ paint();
       saved=(prefs.putString("pool",h)==h.length()) && saved;
       saved=(prefs.putUShort("port",requestedPort)==sizeof(uint16_t)) && saved;
       saved=(prefs.putString("poolpass",pp)==pp.length()) && saved;
+      saved=(prefs.putString("timezone",zone)==zone.length()) && saved;
       if(saved)saved=LanDiagnostics::configureCredentials(lanAdmin,lanToken,lanDisable);
       if(!saved) {setupMessage(500,"Settings not fully saved","Storage write failed. Verify settings and try again.");return;}
       setupCsrf="";
@@ -1273,7 +1292,7 @@ bool eraseOwnerSettings() {
   const bool wifiCleared=esp_wifi_restore()==ESP_OK;
   WiFi.mode(WIFI_OFF);
   if(!wifiCleared || !LanDiagnostics::clearOwnerCredentials())return false;
-  const char *keys[]={"ssid","pass","wallet","worker","pool","port","poolpass"};
+  const char *keys[]={"ssid","pass","wallet","worker","pool","port","poolpass","timezone"};
   for(const char *key:keys)if(prefs.isKey(key) && !prefs.remove(key))return false;
   return prefs.remove("reset_pending");
 }
@@ -1348,12 +1367,17 @@ void setup() {
   poolPassword=prefs.getString("poolpass","x");if(!poolPassword.length())poolPassword="x";
   priceLock=xSemaphoreCreateMutex();
   // POSIX TZ sign is inverted: MSK-3 == UTC+03:00, no DST.
-  configTzTime("MSK-3","pool.ntp.org","time.google.com","time.cloudflare.com");
+  // NTP supplies UTC; the saved IANA zone maps to local recurring POSIX rules.
+  // Existing units without a saved zone keep their historical Moscow display.
+  ownerTimezone=prefs.getString("timezone","");
+  char tzRule[96];
+  if(!PepewTimezone::resolve(ownerTimezone.c_str(),tzRule,sizeof(tzRule))){ownerTimezone="";strcpy(tzRule,"MSK-3");}
+  configTzTime(tzRule,"pool.ntp.org","time.google.com","time.cloudflare.com");
   WiFi.setAutoReconnect(true);
   if(ssid.length() && wallet.length()) {
     WiFi.mode(WIFI_STA);WiFi.begin(ssid.c_str(),password.c_str());
     note("Connecting WiFi");
-    LanDiagnostics::begin(FW_VERSION,deviceTypeName(),ssid,poolHost,poolPort,wallet,stratumWorker);
+    LanDiagnostics::begin(FW_VERSION,deviceTypeName(),ssid,poolHost,poolPort,wallet,stratumWorker,ownerTimezone);
   } else startSetup();
   if(xTaskCreatePinnedToCore(priceTask,"price",12288,nullptr,1,nullptr,0)!=pdPASS)
     Serial.println("Price background task creation failed");
