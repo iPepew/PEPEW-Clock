@@ -1,4 +1,4 @@
-// PEPEW Clock 1.6.3 signed OTA release candidate — ESP32-S3 N16R8 + 2.8" ILI9341 320x240
+// PEPEW Clock 1.6.4 Smart Setup development candidate — ESP32-S3 N16R8 + 2.8" ILI9341 320x240
 // Based on the PEPEW Miner v1.2 working Stratum/HooHash experimental source.
 // GPL-3.0-or-later. Preserve existing license notices; release via signed OTA only.
 #include <Arduino.h>
@@ -30,11 +30,14 @@
 #include "network_guard.h"
 #include "lan_diagnostics.h"
 #include "pool_rate_window.h"
+#include "web_theme.h"
+#include "pepew_qr.h"
+#include <DNSServer.h>
 #include <esp_ota_ops.h>
 #include <esp_heap_caps.h>
 #include <ctype.h>
 
-#define FW_VERSION "1.6.3"
+#define FW_VERSION "1.6.4"
 // The WORKING wiring verified with v1.4.x. DO NOT use the old v1.2 ZIP pin order.
 #define TFT_CS   10
 #define TFT_RST  11
@@ -71,7 +74,11 @@ static volatile bool priceFetching=false;
 WiFiClient pool;
 String ssid, password, wallet, worker, stratumWorker, poolHost, poolPassword, line, extra1, extra2, job, jobTime, status, setupKey;
 uint16_t poolPort=39333;
-String setupCsrf;
+String setupCsrf, setupSsid, setupSession, setupLoginNonce;
+DNSServer setupDns;
+static uint32_t setupLastFailure=0, setupQrAt=0, bootQrAt=0, wifiLostAt=0;
+static bool setupLoginFailed=false, setupQrUrl=false, bootQrShown=false, bootQrFinished=false, setupDnsActive=false;
+static constexpr uint32_t WIFI_RECOVERY_MS=180000UL;
 uint32_t setupStartedAt=0;
 bool setupWasConfigured=false;
 static constexpr uint32_t SETUP_TIMEOUT_MS=10UL*60UL*1000UL;
@@ -378,19 +385,44 @@ void logWifiTransition() {
 }
 
 // -------------------------- TFT: fixed layout, NO full-screen repaint per second.
+void drawDeviceQr(const String &payload,int x,int y) {
+  PepewQR::Code q;
+  if(!PepewQR::encode(payload.c_str(),q))return;
+  constexpr int scale=4, side=(PepewQR::N+8)*scale;
+  tft.fillRect(x,y,side,side,WHITE);
+  for(int j=0;j<PepewQR::N;j++)for(int i=0;i<PepewQR::N;i++)
+    if(q.m[j][i])tft.fillRect(x+(i+4)*scale,y+(j+4)*scale,scale,scale,BLACK);
+}
 void showSetupScreen() {
   if(!displayEnabled())return;
-  tft.fillScreen(BLACK);
-  tft.setTextWrap(false);
-  tft.setTextSize(3); tft.setTextColor(YELLOW);tft.setCursor(7,6);tft.print("PEPEW");
-  tft.drawFastHLine(7,34,306,GREEN);
-  tft.setTextSize(2); tft.setTextColor(WHITE);
-  tft.setCursor(7,49); tft.print("WiFi: PEPEW-Setup");
-  tft.setCursor(7,79); tft.print("Password:");
-  tft.setCursor(7,105); tft.print(setupKey);
-  tft.setCursor(7,141); tft.print("192.168.4.1");
-  tft.setCursor(7,170); tft.print("Login: admin");
-  tft.setCursor(7,200); tft.print("Same password");
+  tft.fillScreen(BLACK);tft.setTextWrap(false);
+  tft.setTextSize(2);tft.setTextColor(LIME);tft.setCursor(8,8);tft.print("PEPEW SMART SETUP");
+  tft.drawFastHLine(8,32,304,LIME);
+  drawDeviceQr(setupQrUrl?String("http://192.168.4.1"):String("WIFI:T:WPA;S:")+setupSsid+";P:"+setupKey+";;",8,43);
+  tft.setTextSize(1);tft.setTextColor(WHITE);
+  tft.setCursor(164,48);tft.print(setupQrUrl?"2. OPEN SETTINGS":"1. JOIN WI-FI");
+  tft.setCursor(164,66);tft.print("Scan with camera");
+  tft.setCursor(164,90);tft.print(setupSsid);
+  tft.setCursor(164,111);tft.print("Temporary password");
+  tft.setCursor(164,127);tft.setTextColor(LIME);tft.print(setupKey);
+  tft.setCursor(164,150);tft.setTextColor(WHITE);tft.print("Login: admin");
+  tft.setCursor(164,166);tft.print("Use same password");
+  tft.setCursor(164,182);tft.print("192.168.4.1");
+  tft.setCursor(8,218);tft.print("QR changes automatically. No app needed.");
+}
+void showBootAccess() {
+  if(!displayEnabled())return;
+  tft.fillScreen(BLACK);tft.setTextWrap(false);
+  tft.setTextSize(2);tft.setTextColor(LIME);tft.setCursor(8,8);tft.print("PEPEW LOCAL ACCESS");
+  tft.drawFastHLine(8,32,304,LIME);
+  const String ip=WiFi.localIP().toString();
+  drawDeviceQr(String("http://")+ip,8,43);
+  tft.setTextSize(1);tft.setTextColor(WHITE);
+  tft.setCursor(164,60);tft.print("Scan to open panel");
+  tft.setCursor(164,92);tft.print(ip);
+  tft.setCursor(164,118);tft.print("Same Wi-Fi network");
+  tft.setCursor(164,140);tft.print("Login: admin");
+  tft.setCursor(8,218);tft.print("Mining continues. Clock returns shortly.");
 }
 void wifiIcon(int x,int y,int level) {
   if(level<0)level=0;
@@ -578,66 +610,128 @@ void paintDisplay(bool all=false) {
 }
 
 // -------------------------- Setup portal (only active in AP mode)
-bool setupAccess() {
+// -------------------------- Setup portal (only active in AP mode)
+void setupHeaders() {
   web.sendHeader("Cache-Control","no-store");
   web.sendHeader("X-Content-Type-Options","nosniff");
   web.sendHeader("X-Frame-Options","DENY");
   web.sendHeader("Referrer-Policy","no-referrer");
-  if(!configure || !setupKey.length()) {
-    web.send(403,"text/plain","Setup unavailable");return false;
-  }
-  if(!web.authenticate("admin",setupKey.c_str())) {
-    web.requestAuthentication();return false;
-  }
-  return true;
+  web.sendHeader("Content-Security-Policy","default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
 }
+void setupMessage(int code,const char *title,const char *message) {
+  String h=pepewPage(title,FW_VERSION);h+=F("<section><h2>");h+=title;h+=F("</h2><p class='notice'>");h+=message;h+=F("</p>");
+  if(code!=200)h+=F("<p><a href='/'>Return to setup</a></p>");
+  h+=F("</section>");h+=pepewPageEnd();web.send(code,"text/html; charset=utf-8",h);
+}
+bool setupLocal() {
+  setupHeaders();
+  const IPAddress peer=web.client().remoteIP();
+  if(!configure || !setupKey.length() || peer[0]!=192 || peer[1]!=168 || peer[2]!=4 ||
+     (web.hostHeader()!="192.168.4.1" && web.hostHeader()!="192.168.4.1:80")) {
+    setupMessage(403,"Setup unavailable","Connect directly to the PEPEW setup Wi-Fi.");return false;
+  }return true;
+}
+void setupLoginPage(int code=200) {
+  String h=pepewPage("Sign in",FW_VERSION);
+  h+=F("<h2>Welcome to your device</h2><form method='post' action='/login'><input type='hidden' name='nonce' value='");
+  h+=setupLoginNonce;h+=F("'><label>Username</label><input name='user' value='admin' readonly><label>Temporary setup password</label><div class='row'><input id='pw' type='password' name='password' maxlength='64' required autocomplete='off'><button class='secondary' type='button' onclick=\"let p=document.getElementById('pw');p.type=p.type==='password'?'text':'password'\">Show</button></div><button>Sign in</button></form><section><h2>Where is my password?</h2><p>Use admin and the temporary password shown on your PEPEW Clock display. It is the same password as the setup Wi-Fi. For a headless device, use the USB serial console.</p></section>");
+  if(code!=200)h+=F("<p class='notice error'>Incorrect password or expired request. Wait a moment and try again.</p>");
+  h+=pepewPageEnd();web.send(code,"text/html; charset=utf-8",h);
+}
+bool setupAccess() {
+  if(!setupLocal())return false;
+  if(setupSession.length()!=32 || !LanDiagnostics::sameSecret(web.header("Cookie"),String("pepew_setup=")+setupSession)) {
+    setupLoginPage();return false;
+  }return true;
+}
+String setupRandomPassword() {return LanDiagnostics::randomHex().substring(0,12);}
 void startSetup() {
   if(configure) return;
   configure=true; clockOtaSuspend(true); online=authorized=subscribed=active=false; pauseMining(); pool.stop();
   if(!LanDiagnostics::suspendForSetup()){Serial.println("LAN task did not stop; rebooting safely");ESP.restart();return;}
   for(auto &slot:outstanding) slot.id=0; pendingCount=0;
-  char key[14];
-  snprintf(key,sizeof(key),"%08lx%04lx",(unsigned long)esp_random(),(unsigned long)(esp_random()&0xFFFF));
-  setupKey=key;
-  char csrf[33];
-  snprintf(csrf,sizeof(csrf),"%08lx%08lx%08lx%08lx",
-    (unsigned long)esp_random(),(unsigned long)esp_random(),
-    (unsigned long)esp_random(),(unsigned long)esp_random());
-  setupCsrf=csrf;
-  setupStartedAt=millis();
+  // Enable RF before drawing credentials from the hardware RNG.
+  WiFi.setAutoReconnect(false);WiFi.mode(WIFI_AP);
+  setupKey=setupRandomPassword();setupCsrf=LanDiagnostics::randomHex();setupLoginNonce=LanDiagnostics::randomHex();setupSession="";
+  char name[20];snprintf(name,sizeof(name),"PEPEW-%06lX",(unsigned long)(ESP.getEfuseMac()&0xffffff));setupSsid=name;
+  setupStartedAt=millis();setupQrAt=setupStartedAt;setupQrUrl=false;setupLoginFailed=false;
   setupWasConfigured=ssid.length()>0 && wallet.length()>0;
-  WiFi.mode(WIFI_AP);
-  if(!WiFi.softAP("PEPEW-Setup",setupKey.c_str(),1,0,1)) {
-    note("Setup AP failed");return;
-  }
-  // TFT boards display the one-time setup password locally. Headless boards need USB.
-  if(!displayEnabled())
-    Serial.printf("Setup AP PEPEW-Setup password=%s, URL http://192.168.4.1; login admin, same password\n",setupKey.c_str());
+  if(!WiFi.softAP(setupSsid.c_str(),setupKey.c_str(),1,0,1)) {note("Setup AP failed");return;}
+  setupDnsActive=setupDns.start(53,"*",WiFi.softAPIP());
+  if(!displayEnabled())Serial.printf("Setup AP %s password=%s, URL http://192.168.4.1; login admin, same password\n",setupSsid.c_str(),setupKey.c_str());
   else Serial.println("Setup AP active; credentials on TFT; login admin");
   if(!webStarted) {
+    const char *keys[]={"Cookie"};web.collectHeaders(keys,1);
+    web.on("/login",HTTP_POST,[](){
+      if(!setupLocal())return;
+      if(setupLoginFailed && millis()-setupLastFailure<3000UL){setupLoginPage(429);return;}
+      if(web.arg("user")!="admin" || !LanDiagnostics::sameSecret(web.arg("nonce"),setupLoginNonce) || !LanDiagnostics::sameSecret(web.arg("password"),setupKey)){
+        setupLoginFailed=true;setupLastFailure=millis();setupLoginPage(401);return;
+      }
+      setupLoginFailed=false;setupSession=LanDiagnostics::randomHex();setupCsrf=LanDiagnostics::randomHex();setupLoginNonce=LanDiagnostics::randomHex();
+      web.sendHeader("Set-Cookie","pepew_setup="+setupSession+"; Path=/; HttpOnly; SameSite=Strict");
+      web.sendHeader("Location","/");web.send(303,"text/plain","");
+    });
     web.on("/",HTTP_GET,[](){
       if(!setupAccess())return;
-      String h=R"HTML(<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PEPEW Clock Setup</title><style>*{box-sizing:border-box}body{margin:0;background:#0c1420;color:#edf4ff;font:16px system-ui,sans-serif;padding:22px}main{max-width:480px;margin:auto;background:#172438;border:1px solid #34465e;border-radius:22px;padding:26px;box-shadow:0 14px 38px #0005}.logo{text-align:center;font-size:38px;font-weight:900;letter-spacing:3px;color:#b9fa57}.sub{text-align:center;color:#afc1d5;margin:4px 0 24px}label{display:block;margin:15px 0 6px;font-weight:600}input,select{width:100%;padding:13px;border-radius:10px;border:1px solid #536a81;background:#0e192a;color:white;font:inherit}small{display:block;color:#b6c8d9;margin-top:6px}button{width:100%;margin-top:25px;border:0;border-radius:12px;padding:15px;background:#b9fa57;color:#17230b;font-size:17px;font-weight:800}</style></head><body><main><div class="logo">PEPEW</div><p class="sub">CLOCK v1.6.2 · Wi-Fi 2.4 GHz</p><form method="POST" action="/save"><input type="hidden" name="csrf" value=")HTML";
+      String h=pepewPage("Device setup",FW_VERSION);
+      h+=F("<p class='sub'>Smart Setup &middot; Wi-Fi 2.4 GHz</p><form method='POST' action='/save' id='setup'><input type='hidden' name='csrf' value='");
       h+=setupCsrf;
-      h+=R"HTML("><label>Wi-Fi SSID</label><input name="s" maxlength="32" required value=")HTML";
+      h+=F("'><section class='step'><h2>1. Connect to Wi-Fi</h2><label>Wi-Fi network</label><input id='ssid' name='s' maxlength='32' required value='");
       h+=htmlEscape(ssid);
-      h+=R"HTML("><label>Wi-Fi password</label><input name="p" type="password" maxlength="63" autocomplete="new-password"><small>Leave blank to keep the existing password</small><label>PEPEW wallet</label><input name="w" maxlength="80" required value=")HTML";
+      h+=F("'><button type='button' class='secondary' onclick='scan()'>Scan Wi-Fi Networks</button><div id='networks' aria-live='polite'></div><label>Wi-Fi password</label><input name='p' type='password' maxlength='63' autocomplete='new-password'><small>Leave blank to keep the password for the same network. Hidden networks can be entered manually.</small></section><section class='step'><h2>2. Mining Setup</h2><label>PEPEW wallet</label><input name='w' maxlength='80' required value='");
       h+=htmlEscape(wallet);
-      h+=R"HTML("><label>Worker</label><input name="worker" maxlength="24" value=")HTML";
-      h+=htmlEscape(worker);
-      h+=R"HTML("><label>Mining pool</label><select id="preset" onchange="choosePool()"><option value="custom">Custom Stratum</option><option value="lab">Edison Lab</option><option value="bowser">Bowserlab</option><option value="zpool">Zpool</option></select><label>Pool host</label><input id="host" name="host" maxlength="80" required value=")HTML";
+      h+=F("'><label>Device / worker name</label><input name='worker' maxlength='24' value='");h+=htmlEscape(worker);
+      h+=F("'><label>Mining pool</label><div id='pools'><label class='choice'><input type='radio' name='preset' value='lab'> Edison Lab</label><label class='choice'><input type='radio' name='preset' value='foztor'> Foztor (experimental)</label><label class='choice'><input type='radio' name='preset' value='bowser'> Bowserlab</label><label class='choice'><input type='radio' name='preset' value='zpool'> Zpool</label><label class='choice'><input type='radio' name='preset' value='custom'> Custom Stratum</label></div><details id='advanced'><summary>Advanced Settings</summary><label>Pool host</label><input id='host' name='host' maxlength='80' required value='");
       h+=htmlEscape(poolHost);
-      h+=R"HTML("><label>Pool port</label><input id="port" name="port" type="number" min="1" max="65535" required value=")HTML";
-      h+=String(poolPort);
-      h+=R"HTML("><label>Stratum password</label><input id="poolpass" name="poolpass" type="password" maxlength="128" autocomplete="new-password"><small>Blank keeps the password for the same pool; a changed pool uses x unless specified. Three pool presets; custom endpoint supported. SOLO is not configured.</small><h2>LAN Management</h2><small>Trusted private LAN only. Set both credentials once to enable the local panel. Leave blank to keep existing credentials. Use distinct random values.</small><label>LAN admin password (16-64 characters)</label><input name="lanadmin" type="password" maxlength="64" autocomplete="new-password"><label>Metrics API token (32-64 letters, digits, dot, underscore or hyphen)</label><input name="lantoken" type="password" maxlength="64" autocomplete="new-password"><label><input type="checkbox" name="landisable" value="1" style="width:auto"> Disable LAN management entirely</label><button type="submit">Save and restart</button></form></main><script>function choosePool(){const p={lab:['pool.pepepow.net',39333,'x'],bowser:['bowserlab.ddns.net',9912,'x'],zpool:['hoohash-pepew.sea.mine.zpool.ca',8335,'c=PEPEW,zap=PEPEW']}[document.getElementById('preset').value];if(p){document.getElementById('host').value=p[0];document.getElementById('port').value=p[1];document.getElementById('poolpass').value=p[2]}}if(document.getElementById('host').value==='pool.pepepow.net'&&document.getElementById('port').value==='39333')document.getElementById('preset').value='lab';</script></body></html>)HTML";
-      web.send(200,"text/html; charset=utf-8",h);
+      h+=F("'><label>Pool port</label><input id='port' name='port' type='number' min='1' max='65535' required value='");h+=String(poolPort);
+      h+=F("'><label>Stratum password</label><input id='poolpass' name='poolpass' type='password' maxlength='128' autocomplete='new-password'><small>Blank keeps the existing password for the same pool. SOLO is not configured.</small></details></section><section class='step'><h2>3. Local Access</h2><p>Access your clock from your phone or computer on the same trusted Wi-Fi. Monitoring key is used by Windows Monitor.</p><label>Access password (8-64 characters)</label><div class='row'><input id='lanadmin' name='lanadmin' type='password' maxlength='64' autocomplete='new-password'><button type='button' class='secondary' onclick=\"show('lanadmin')\">Show</button></div><button type='button' class='secondary' onclick=\"generate('lanadmin')\">Generate new password</button><button type='button' class='secondary' onclick=\"copyField('lanadmin')\">Copy password</button><label>Monitoring key</label><div class='row'><input id='lantoken' name='lantoken' type='password' maxlength='64' autocomplete='new-password'><button type='button' class='secondary' onclick=\"show('lantoken')\">Show</button></div><button type='button' class='secondary' onclick=\"generate('lantoken')\">Generate new key</button><button type='button' class='secondary' onclick=\"copyField('lantoken')\">Copy key</button><small>Blank fields preserve existing credentials. Changing the key requires updating Windows Monitor. Never expose this device to the Internet.</small><label class='choice'><input type='checkbox' name='landisable' value='1'> Disable local access</label><p id='feedback' aria-live='polite'></p></section><section class='step'><h2>4. Review settings</h2><p id='review'></p><p>Save only when your Wi-Fi, wallet and pool are correct. Your device will restart.</p><button type='submit'>Save &amp; Restart</button></section><div class='row'><button type='button' class='secondary' id='back' onclick='step(-1)'>Back</button><button type='button' id='next' onclick='step(1)'>Continue</button></div></form>");
+      h+=R"HTML(<script>
+const $=id=>document.getElementById(id), csrf=document.querySelector('[name=csrf]').value;
+const presets={lab:['pool.pepepow.net','39333','x'],foztor:['stratum-eu.pepepow.foztor.net','13232','x'],bowser:['bowserlab.ddns.net','9912','x'],zpool:['hoohash-pepew.sea.mine.zpool.ca','8335','c=PEPEW,zap=PEPEW']};
+const radios=[...document.querySelectorAll('[name=preset]')];let current=Object.keys(presets).find(k=>presets[k][0]===$('host').value&&presets[k][1]===$('port').value)||'custom';
+radios.forEach(r=>{r.checked=r.value===current;r.onchange=()=>{const p=presets[r.value];if(p){$('host').value=p[0];$('port').value=p[1];$('poolpass').value=p[2]}$('advanced').open=!p;}});$('advanced').open=current==='custom';
+const steps=[...document.querySelectorAll('.step')];let idx=0;
+function paint(){steps.forEach((e,i)=>e.hidden=i!==idx);$('back').hidden=idx===0;$('next').hidden=idx===steps.length-1;if(idx===3)$('review').textContent='Wi-Fi: '+$('ssid').value+' | Wallet: '+document.querySelector('[name=w]').value+' | Pool: '+$('host').value+':'+$('port').value;}
+function step(d){if(d>0)for(const e of steps[idx].querySelectorAll('input'))if(!e.checkValidity()){if(e.closest('details'))e.closest('details').open=true;e.reportValidity();return;}idx=Math.max(0,Math.min(steps.length-1,idx+d));paint();}
+$('setup').addEventListener('submit',e=>{for(let i=0;i<steps.length;i++)for(const x of steps[i].querySelectorAll('input'))if(!x.checkValidity()){e.preventDefault();idx=i;paint();if(x.closest('details'))x.closest('details').open=true;x.reportValidity();return;}});
+function show(id){const e=$(id);e.type=e.type==='password'?'text':'password';}
+function copyField(id){const e=$(id),old=e.type;e.type='text';e.select();try{if(!document.execCommand('copy'))throw Error();$('feedback').textContent='Copied';}catch(_){$('feedback').textContent='Select the value and copy manually.';return;}e.type=old;}
+async function generate(id){try{const r=await fetch('/generate',{method:'POST',body:new URLSearchParams({csrf,kind:id})});if(!r.ok)throw Error();$(id).value=await r.text();$(id).type='text';$('feedback').textContent='New value pending Save & Restart.';}catch(_){$('feedback').textContent='Generation failed. Try again.';}}
+let scanning=false;
+async function scan(){if(scanning)return;scanning=true;const out=$('networks');out.textContent='Scanning...';try{let r=await fetch('/scan',{method:'POST',body:new URLSearchParams({csrf})});for(let i=0;r.status===202&&i<15;i++){await new Promise(resolve=>setTimeout(resolve,700));r=await fetch('/scan',{method:'POST',body:new URLSearchParams({csrf})});}if(!r.ok)throw Error();const data=await r.json();out.textContent='';for(const n of data){const b=document.createElement('button');b.type='button';b.className='secondary';b.textContent=n.ssid+' · '+n.rssi+' dBm · '+(n.secure?'Protected':'Open');b.onclick=()=>{$('ssid').value=n.ssid;out.textContent='Selected: '+n.ssid;};out.appendChild(b)}if(!data.length)out.textContent='No networks found. Enter your network manually.';}catch(_){out.textContent='Scan unavailable. Enter your network manually.';}finally{scanning=false;}}
+paint();
+</script>)HTML";
+      h+=pepewPageEnd();web.send(200,"text/html; charset=utf-8",h);
+    });
+    web.on("/generate",HTTP_POST,[](){
+      if(!setupAccess())return;
+      if(!LanDiagnostics::sameSecret(web.arg("csrf"),setupCsrf)){web.send(403,"text/plain","Invalid token");return;}
+      const String k=web.arg("kind");
+      if(k=="lanadmin")web.send(200,"text/plain",setupRandomPassword());
+      else if(k=="lantoken")web.send(200,"text/plain",LanDiagnostics::randomHex());
+      else web.send(400,"text/plain","Unknown credential");
+    });
+    web.on("/scan",HTTP_POST,[](){
+      if(!setupAccess())return;
+      if(!LanDiagnostics::sameSecret(web.arg("csrf"),setupCsrf)){web.send(403,"text/plain","Invalid token");return;}
+      static bool pending=false;
+      if(!pending){WiFi.mode(WIFI_AP_STA);WiFi.setAutoReconnect(false);WiFi.disconnect(false,false);WiFi.scanDelete();const int n=WiFi.scanNetworks(true,false);if(n==WIFI_SCAN_FAILED){web.send(503,"text/plain","Scan unavailable");return;}pending=true;}
+      const int count=WiFi.scanComplete();
+      if(count==WIFI_SCAN_RUNNING){web.send(202,"text/plain","Scanning");return;}
+      pending=false;if(count<0){WiFi.scanDelete();web.send(503,"text/plain","Scan failed");return;}
+      cJSON *arr=cJSON_CreateArray();if(!arr){WiFi.scanDelete();web.send(503,"text/plain","Memory unavailable");return;}
+      int ids[32];const int limit=count<32?count:32;for(int i=0;i<limit;i++)ids[i]=i;
+      std::sort(ids,ids+limit,[](int a,int b){return WiFi.RSSI(a)>WiFi.RSSI(b);});
+      for(int j=0;j<limit;j++){const int i=ids[j];const String name=WiFi.SSID(i);if(!name.length())continue;cJSON *obj=cJSON_CreateObject();if(!obj)break;cJSON_AddStringToObject(obj,"ssid",name.c_str());cJSON_AddNumberToObject(obj,"rssi",WiFi.RSSI(i));cJSON_AddBoolToObject(obj,"secure",WiFi.encryptionType(i)!=WIFI_AUTH_OPEN);cJSON_AddItemToArray(arr,obj);}
+      char *json=cJSON_PrintUnformatted(arr);cJSON_Delete(arr);WiFi.scanDelete();if(json){web.send(200,"application/json",json);cJSON_free(json);}else web.send(503,"text/plain","Memory unavailable");
     });
     web.on("/save",HTTP_POST,[](){
       if(!setupAccess())return;
-      if(!web.hasArg("csrf") || setupCsrf.length()!=32 || web.arg("csrf")!=setupCsrf) {web.send(403,"text/plain","Invalid setup token");return;}
+      if(!web.hasArg("csrf") || setupCsrf.length()!=32 || web.arg("csrf")!=setupCsrf) {setupMessage(403,"Invalid setup token","Return to setup and try again.");return;}
       String s=web.arg("s"),p=web.arg("p"),w=web.arg("w");
       String wr=web.arg("worker"), h=web.arg("host"), pp=web.arg("poolpass");
-      s.trim();w.trim();wr.trim();h.trim();pp.trim();
+      w.trim();wr.trim();h.trim();pp.trim();
       uint16_t requestedPort=0;
       const String portText=web.arg("port");
       if(s.length()==0 || s.length()>32 || p.length()>63 || w.length()<20 || w.length()>80 ||
@@ -645,27 +739,28 @@ void startSetup() {
          wr.length()>24 || h.length()>80 || pp.length()>128 || pp.indexOf("m=solo")>=0 ||
          !pepewSafeIdentifier(wr.c_str(),wr.length()) || !pepewSafeHostname(h.c_str(),h.length()) ||
          !pepewPrintable(pp.c_str(),pp.length()) || !pepewParsePort(portText.c_str(),portText.length(),requestedPort)) {
-        web.send(400,"text/plain","Invalid configuration");return;
+        setupMessage(400,"Check your settings","The Wi-Fi name, wallet, worker or pool parameters are invalid.");return;
       }
       if(h.length()==0) h="pool.pepepow.net";
       if(wr.length()==0) wr="esp32";
       if(!pp.length()) pp=(h==poolHost && requestedPort==poolPort && poolPassword.length())?poolPassword:String("x");
       const String lanAdmin=web.arg("lanadmin"),lanToken=web.arg("lantoken");
       const bool lanDisable=web.arg("landisable")=="1";
-      if(!lanDisable && (lanAdmin.length() || lanToken.length()) && !LanDiagnostics::validCredentials(lanAdmin,lanToken)) {web.send(400,"text/plain","Invalid LAN credentials");return;}
+      if(!lanDisable && (lanAdmin.length() || lanToken.length()) && !LanDiagnostics::validCredentials(lanAdmin,lanToken)) {setupMessage(400,"Check local access","Use a valid access password and monitoring key.");return;}
       // Check each NVS write; this does not make the multi-key operation atomic.
       bool saved=prefs.putString("ssid",s)==s.length();
-      if(p.length()) saved=(prefs.putString("pass",p)==p.length()) && saved;
+      if(p.length() || s!=ssid) saved=(prefs.putString("pass",p)==p.length() && prefs.getString("pass","")==p) && saved;
       saved=(prefs.putString("wallet",w)==w.length()) && saved;
       saved=(prefs.putString("worker",wr)==wr.length()) && saved;
       saved=(prefs.putString("pool",h)==h.length()) && saved;
       saved=(prefs.putUShort("port",requestedPort)==sizeof(uint16_t)) && saved;
       saved=(prefs.putString("poolpass",pp)==pp.length()) && saved;
       if(saved)saved=LanDiagnostics::configureCredentials(lanAdmin,lanToken,lanDisable);
-      if(!saved) {web.send(500,"text/plain","Configuration write failed; verify settings and retry");return;}
+      if(!saved) {setupMessage(500,"Settings not fully saved","Storage write failed. Verify settings and try again.");return;}
       setupCsrf="";
-      web.send(200,"text/plain","Saved. Rebooting..."); delay(350);ESP.restart();
+      setupMessage(200,"Settings saved!","Your PEPEW Clock is restarting. Reconnect your phone to your home Wi-Fi. Check the clock display for its local IP and QR code. Mining will start after connection to the selected pool. You can close this page."); delay(800);ESP.restart();
     });
+    web.onNotFound([](){if(!configure){web.send(403,"text/plain","Unavailable");return;}web.sendHeader("Location","http://192.168.4.1/");web.send(302,"text/plain","Open PEPEW Setup");});
     web.begin();webStarted=true;
   }
   note("Setup mode");showSetupScreen();
@@ -1255,6 +1350,8 @@ void loop() {
   if(!healthy) {delay(500);return;}
   if(configure) {
     if(setupWasConfigured && millis()-setupStartedAt>=SETUP_TIMEOUT_MS) {WiFi.softAPdisconnect(true);ESP.restart();return;}
+    if(setupDnsActive)setupDns.processNextRequest();
+    if(displayEnabled() && millis()-setupQrAt>=12000UL){setupQrAt=millis();setupQrUrl=!setupQrUrl;showSetupScreen();}
     if(webStarted)web.handleClient();delay(2);return;
   }
   if(otaTransferRequested) {
@@ -1273,6 +1370,10 @@ void loop() {
     return;
   }
   LanDiagnostics::pause(false);
+  if(WiFi.status()!=WL_CONNECTED){
+    if(!wifiLostAt)wifiLostAt=millis();
+    if(millis()-wifiLostAt>=WIFI_RECOVERY_MS && ssid.length() && wallet.length()){drop("Wi-Fi recovery");startSetup();return;}
+  }else wifiLostAt=0;
   if(otaTransferReady) {
     otaTransferReady=false;
     retryAt=millis()+1000UL;
@@ -1287,14 +1388,19 @@ void loop() {
   const bool workerHealthy=!active || !authorized || !online ||
     (probationSnapshot.lastHashAt && now-probationSnapshot.lastHashAt<30000UL);
   clockOtaHealthTick(healthy && miningTaskHandle && shareQueue && workerHealthy);
-  if(now-lastUiTick>=1000) {lastUiTick=now;paintDisplay();}
+  if(!bootQrFinished && displayEnabled() && WiFi.status()==WL_CONNECTED && LanDiagnostics::configured()){
+    if(!bootQrShown){bootQrShown=true;bootQrAt=now;showBootAccess();}
+    else if(now-bootQrAt>=15000UL){bootQrFinished=true;paintDisplay(true);}
+  }
+  const bool bootOverlay=bootQrShown && !bootQrFinished;
+  if(!bootOverlay && now-lastUiTick>=1000) {lastUiTick=now;paintDisplay();}
   // Pick animation is driven by actual recent hashing, not just network/job status.
   MinerSnapshot ms=readMinerSnapshot();
   bool moving=(active && authorized && online && ms.lastHashAt>0 && now-ms.lastHashAt<1500);
-  if(moving && now-lastPickFrame>=330) {
+  if(!bootOverlay && moving && now-lastPickFrame>=330) {
     lastPickFrame=now;uint8_t frame=(now/330)%3;
     if(frame!=currentPickFrame) {currentPickFrame=frame;drawPick(frame,true);}
-  } else if(!moving && currentPickFrame!=1) {
+  } else if(!bootOverlay && !moving && currentPickFrame!=1) {
     currentPickFrame=1;drawPick(1,false);
   }
   if(WiFi.status()!=WL_CONNECTED && now-lastWifiTick>=15000) {
