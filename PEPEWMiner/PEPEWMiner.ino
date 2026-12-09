@@ -33,6 +33,7 @@
 #include "web_theme.h"
 #include "pepew_qr.h"
 #include <DNSServer.h>
+#include <esp_wifi.h>
 #include <esp_ota_ops.h>
 #include <esp_heap_caps.h>
 #include <ctype.h>
@@ -1265,7 +1266,13 @@ void publishLanSnapshot() {
 }
 
 bool eraseOwnerSettings() {
-  if(!LanDiagnostics::clearOwnerCredentials())return false;
+  // Older firmware can also have credentials in the Wi-Fi driver's NVS.
+  WiFi.setAutoReconnect(false);
+  if(!WiFi.mode(WIFI_STA))return false;
+  esp_wifi_disconnect();
+  const bool wifiCleared=esp_wifi_restore()==ESP_OK;
+  WiFi.mode(WIFI_OFF);
+  if(!wifiCleared || !LanDiagnostics::clearOwnerCredentials())return false;
   const char *keys[]={"ssid","pass","wallet","worker","pool","port","poolpass"};
   for(const char *key:keys)if(prefs.isKey(key) && !prefs.remove(key))return false;
   return prefs.remove("reset_pending");
@@ -1284,6 +1291,7 @@ void setup() {
     // Fail closed. No mining or network connection with partly erased credentials.
     for(;;)delay(1000);
   }
+  WiFi.persistent(false);
   deviceType=(DeviceType)prefs.getUChar("devtype",DEVICE_UNKNOWN);
   if(deviceType!=DEVICE_TFT && deviceType!=DEVICE_HEADLESS)deviceType=DEVICE_UNKNOWN;
   SerialTrace::event("DEVICE\tprofile=%s configured=%u command=DEVICE_TFT_or_DEVICE_HEADLESS",
