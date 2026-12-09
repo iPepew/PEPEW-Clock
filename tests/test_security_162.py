@@ -6,7 +6,11 @@ ota=(root/'PEPEWMiner/clock_ota.cpp').read_text()
 assert 'setInsecure()' not in src and 'setInsecure()' not in ota
 assert 'client.useBuiltinCACertBundle()' in src
 assert 'http.writeToStream(&sink)' in src and 'PriceBodySink::LIMIT' in src
-assert 'web.authenticate("admin",setupKey.c_str())' in src
+assert 'sameSecret(web.arg("password"),setupKey)' in src
+assert 'sameSecret(web.arg("nonce"),setupLoginNonce)' in src
+assert 'setupSession.length()!=32 || !authorizedCookie' in src
+assert 'HttpOnly; SameSite=Strict' in src and 'setupLocal()' in src
+assert 'setupLastFailure<3000UL' in src
 assert 'web.arg("csrf")!=setupCsrf' in src and 'htmlEscape(poolPassword)' not in src
 assert src.index('web.arg("csrf")!=setupCsrf') < src.index('prefs.putString("ssid",s)')
 assert 'setupWasConfigured && millis()-setupStartedAt>=SETUP_TIMEOUT_MS' in src
