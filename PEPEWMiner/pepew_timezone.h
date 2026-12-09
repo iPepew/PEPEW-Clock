@@ -1,24 +1,27 @@
 #pragma once
-// POSIX recurring rules derived from IANA tzdb 2025b (public domain).
+// POSIX recurring rules derived from IANA tzdb 2025b (public domain),
+// with post-2025 changes from IANA tzdb NEWS through 2026f (2026-10-27).
+// Future laws may change; not a historical timezone database.
 // Numeric abbreviations normalized to alphabetic STD/DST for embedded libc.
-// Morocco/El Aaiun and unknown zones use an explicit fixed UTC offset (not DST).
+// Unknown zones use an explicit fixed UTC offset (not DST).
+// Cuba has a one-time exception through 2027-11-07, refreshed after NTP.
 #include <stdio.h>
 #include <string.h>
 #include <stddef.h>
+#include <time.h>
 namespace PepewTimezone {
 struct ZoneGroup {const char *rule;const char *names;};
 static const ZoneGroup groups[]={
   {"UTC0"," UTC Etc/UTC Etc/UCT Etc/Universal Etc/Zulu UCT Universal Zulu "},
-  {"GMT0"," Africa/Abidjan Africa/Accra Africa/Bamako Africa/Banjul Africa/Bissau Africa/Conakry Africa/Dakar Africa/Freetown Africa/Lome Africa/Monrovia Africa/Nouakchott Africa/Ouagadougou Africa/Sao_Tome Africa/Timbuktu America/Danmarkshavn Atlantic/Reykjavik Atlantic/St_Helena Etc/GMT Etc/GMT+0 Etc/GMT-0 Etc/GMT0 Etc/Greenwich GMT GMT+0 GMT-0 GMT0 Greenwich "},
+  {"GMT0"," Africa/Casablanca Africa/El_Aaiun Africa/Abidjan Africa/Accra Africa/Bamako Africa/Banjul Africa/Bissau Africa/Conakry Africa/Dakar Africa/Freetown Africa/Lome Africa/Monrovia Africa/Nouakchott Africa/Ouagadougou Africa/Sao_Tome Africa/Timbuktu America/Danmarkshavn Atlantic/Reykjavik Atlantic/St_Helena Etc/GMT Etc/GMT+0 Etc/GMT-0 Etc/GMT0 Etc/Greenwich GMT GMT+0 GMT-0 GMT0 Greenwich "},
   {"GMT0BST,M3.5.0/1,M10.5.0"," Europe/Belfast Europe/Guernsey Europe/Isle_of_Man Europe/Jersey Europe/London GB GB-Eire "},
   {"GMT0IST,M3.5.0/1,M10.5.0/2"," Europe/Dublin Eire "},
   {"WET0WEST,M3.5.0/1,M10.5.0"," Atlantic/Canary Atlantic/Faroe Atlantic/Faeroe Atlantic/Madeira Europe/Lisbon Portugal "},
   {"CET-1"," Africa/Algiers Africa/Tunis "},
   {"CET-1CEST,M3.5.0,M10.5.0/3"," Africa/Ceuta Arctic/Longyearbyen Atlantic/Jan_Mayen Europe/Amsterdam Europe/Andorra Europe/Belgrade Europe/Berlin Europe/Bratislava Europe/Brussels Europe/Budapest Europe/Busingen Europe/Copenhagen Europe/Gibraltar Europe/Ljubljana Europe/Luxembourg Europe/Madrid Europe/Malta Europe/Monaco Europe/Oslo Europe/Paris Europe/Podgorica Europe/Prague Europe/Rome Europe/San_Marino Europe/Sarajevo Europe/Skopje Europe/Stockholm Europe/Tirane Europe/Vaduz Europe/Vatican Europe/Vienna Europe/Warsaw Europe/Zagreb Europe/Zurich CET MET Poland "},
   {"EET-2"," Africa/Tripoli Europe/Kaliningrad Libya "},
-  {"EET-2EEST,M3.5.0,M10.5.0/3"," Europe/Chisinau Europe/Tiraspol "},
   {"EET-2EEST,M3.5.0/0,M10.5.0/0"," Asia/Beirut "},
-  {"EET-2EEST,M3.5.0/3,M10.5.0/4"," Asia/Famagusta Asia/Nicosia Europe/Athens Europe/Bucharest Europe/Helsinki Europe/Kyiv Europe/Kiev Europe/Uzhgorod Europe/Zaporozhye Europe/Mariehamn Europe/Nicosia Europe/Riga Europe/Sofia Europe/Tallinn Europe/Vilnius EET "},
+  {"EET-2EEST,M3.5.0/3,M10.5.0/4"," Asia/Famagusta Asia/Nicosia Europe/Athens Europe/Chisinau Europe/Tiraspol Europe/Bucharest Europe/Helsinki Europe/Kyiv Europe/Kiev Europe/Uzhgorod Europe/Zaporozhye Europe/Mariehamn Europe/Nicosia Europe/Riga Europe/Sofia Europe/Tallinn Europe/Vilnius EET "},
   {"EET-2EEST,M4.5.5/0,M10.5.4/24"," Africa/Cairo Egypt "},
   {"EET-2EEST,M3.4.4/50,M10.4.4/50"," Asia/Gaza Asia/Hebron "},
   {"MSK-3"," Europe/Kirov Europe/Moscow Europe/Simferopol Europe/Volgograd W-SU "},
@@ -79,18 +82,18 @@ static const ZoneGroup groups[]={
   {"AST4"," America/Anguilla America/Antigua America/Aruba America/Barbados America/Blanc-Sablon America/Curacao America/Dominica America/Grenada America/Guadeloupe America/Kralendijk America/Lower_Princes America/Marigot America/Martinique America/Montserrat America/Port_of_Spain America/Puerto_Rico America/Santo_Domingo America/St_Barthelemy America/St_Kitts America/St_Lucia America/St_Thomas America/St_Vincent America/Tortola America/Virgin "},
   {"AST4ADT,M3.2.0,M11.1.0"," America/Glace_Bay America/Goose_Bay America/Halifax America/Moncton America/Thule Atlantic/Bermuda Canada/Atlantic "},
   {"STD5"," America/Bogota America/Eirunepe America/Guayaquil America/Lima America/Porto_Acre America/Rio_Branco Etc/GMT+5 Brazil/Acre "},
-  {"EST5"," America/Atikokan America/Cancun America/Cayman America/Coral_Harbour America/Jamaica America/Panama EST Jamaica "},
+  {"EST5"," America/Atikokan America/Winnipeg Canada/Central America/Rainy_River America/Cancun America/Cayman America/Coral_Harbour America/Jamaica America/Panama EST Jamaica "},
   {"EST5EDT,M3.2.0,M11.1.0"," America/Detroit America/Grand_Turk America/Indiana/Indianapolis America/Indiana/Marengo America/Indiana/Petersburg America/Indiana/Vevay America/Indiana/Vincennes America/Indiana/Winamac America/Indianapolis America/Iqaluit America/Kentucky/Louisville America/Kentucky/Monticello America/Louisville America/Montreal America/Nassau America/New_York America/Nipigon America/Pangnirtung America/Port-au-Prince America/Thunder_Bay America/Toronto EST5EDT Canada/Eastern US/Eastern US/East-Indiana US/Michigan "},
   {"CST5CDT,M3.2.0/0,M11.1.0/1"," America/Havana Cuba "},
   {"STD6"," Etc/GMT+6 Pacific/Galapagos "},
   {"STD6DST5,M9.1.6/22,M4.1.6/22"," Pacific/Easter Chile/EasterIsland "},
-  {"CST6"," America/Bahia_Banderas America/Belize America/Chihuahua America/Costa_Rica America/El_Salvador America/Guatemala America/Managua America/Merida America/Mexico_City America/Monterrey America/Regina America/Swift_Current America/Tegucigalpa Canada/Saskatchewan Mexico/General "},
-  {"CST6CDT,M3.2.0,M11.1.0"," America/Chicago America/Indiana/Knox America/Indiana/Tell_City America/Knox_IN America/Matamoros America/Menominee America/North_Dakota/Beulah America/North_Dakota/Center America/North_Dakota/New_Salem America/Ojinaga America/Rainy_River America/Rankin_Inlet America/Resolute America/Winnipeg CST6CDT Canada/Central US/Central US/Indiana-Starke "},
+  {"CST6"," America/Bahia_Banderas America/Edmonton America/Inuvik America/Yellowknife Canada/Mountain America/Belize America/Chihuahua America/Costa_Rica America/El_Salvador America/Guatemala America/Managua America/Merida America/Mexico_City America/Monterrey America/Regina America/Swift_Current America/Tegucigalpa Canada/Saskatchewan Mexico/General "},
+  {"CST6CDT,M3.2.0,M11.1.0"," America/Chicago America/Indiana/Knox America/Indiana/Tell_City America/Knox_IN America/Matamoros America/Menominee America/North_Dakota/Beulah America/North_Dakota/Center America/North_Dakota/New_Salem America/Ojinaga America/Rankin_Inlet America/Resolute CST6CDT US/Central US/Indiana-Starke "},
   {"STD7"," Etc/GMT+7 "},
-  {"MST7"," America/Creston America/Dawson America/Dawson_Creek America/Fort_Nelson America/Hermosillo America/Mazatlan America/Phoenix America/Whitehorse MST Canada/Yukon US/Arizona Mexico/BajaSur "},
-  {"MST7MDT,M3.2.0,M11.1.0"," America/Boise America/Cambridge_Bay America/Ciudad_Juarez America/Denver America/Edmonton America/Inuvik America/Shiprock America/Yellowknife MST7MDT Canada/Mountain US/Mountain Navajo "},
+  {"MST7"," America/Vancouver Canada/Pacific America/Creston America/Dawson America/Dawson_Creek America/Fort_Nelson America/Hermosillo America/Mazatlan America/Phoenix America/Whitehorse MST Canada/Yukon US/Arizona Mexico/BajaSur "},
+  {"MST7MDT,M3.2.0,M11.1.0"," America/Boise America/Cambridge_Bay America/Ciudad_Juarez America/Denver America/Shiprock MST7MDT US/Mountain Navajo "},
   {"STD8"," Etc/GMT+8 Pacific/Pitcairn "},
-  {"PST8PDT,M3.2.0,M11.1.0"," America/Ensenada America/Los_Angeles America/Santa_Isabel America/Tijuana America/Vancouver PST8PDT Canada/Pacific US/Pacific Mexico/BajaNorte "},
+  {"PST8PDT,M3.2.0,M11.1.0"," America/Ensenada America/Los_Angeles America/Santa_Isabel America/Tijuana PST8PDT US/Pacific Mexico/BajaNorte "},
   {"STD9"," Etc/GMT+9 Pacific/Gambier "},
   {"AKST9AKDT,M3.2.0,M11.1.0"," America/Anchorage America/Juneau America/Metlakatla America/Nome America/Sitka America/Yakutat US/Alaska "},
   {"STD9:30"," Pacific/Marquesas "},
@@ -108,13 +111,17 @@ inline bool fixedOffset(const char *name,char *rule,size_t size) {
   if(m>=60 || h>14 || h==14&&m || name[3]=='-'&&h>12 || name[3]=='-'&&h==12&&m)return false;
   int n=snprintf(rule,size,"UTC%c%d:%02d",name[3]=='+'?'-':'+',h,m);return n>0&&(size_t)n<size;
 }
-inline bool resolve(const char *name,char *rule,size_t size) {
+inline bool resolveAt(const char *name,char *rule,size_t size,time_t now) {
   if(!name||!rule||!size)return false;
   size_t n=strlen(name);if(!n||n>64)return false;
   if(fixedOffset(name,rule,size))return true;
+  // Cuba does not fall back in Nov 2026; -04 until 2027-11-07 05:00 UTC.
+  if((strcmp(name,"America/Havana")==0 || strcmp(name,"Cuba")==0) && now<1825563600LL){if(size<5)return false;strcpy(rule,"CDT4");return true;}
   for(size_t i=0;i<n;i++){char c=name[i];if(!((c>='A'&&c<='Z')||(c>='a'&&c<='z')||(c>='0'&&c<='9')||c=='/'||c=='_'||c=='-'||c=='+'))return false;}
   char needle[67];snprintf(needle,sizeof(needle)," %s ",name);
   for(const auto &g:groups)if(strstr(g.names,needle)){if(strlen(g.rule)>=size)return false;strcpy(rule,g.rule);return true;}
   return false;
 }
+inline bool resolve(const char *name,char *rule,size_t size){return resolveAt(name,rule,size,time(nullptr));}
+inline bool exceptional(const char *name){return name && (!strcmp(name,"America/Havana") || !strcmp(name,"Cuba"));}
 } // namespace PepewTimezone
