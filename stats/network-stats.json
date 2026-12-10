@@ -1,6 +1,11 @@
 {
   "schema": 1,
-  "status": "not_sampled",
-  "active_devices": null,
-  "estimated_pool_hps": null
+  "status": "ok",
+  "source": "Edison PPLNS",
+  "coverage": "tagged active snapshot workers only",
+  "sampled_at_utc": "2026-12-10T22:25:16.732951+00:00",
+  "activity_window_seconds": 900,
+  "active_devices": 0,
+  "estimated_pool_hps": 0,
+  "firmware_counts": {}
 }
