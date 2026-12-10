@@ -34,10 +34,11 @@ struct Snapshot {
   uint32_t notify_clean, notify_keep, cpu_mhz, reset_reason, matrix_ms, matrix_count;
   uint32_t tx_failures, last_job_ms, last_hash_ms, mining_stack_free, pool_window_ms;
   int32_t rssi_dbm;
-  bool pool_connected, fast, active, authorized;
+  bool pool_connected, fast, auto_pace, active, authorized;
 };
 static QueueHandle_t snapshots=nullptr;
 static std::atomic<uint8_t> mode{OFF};
+static std::atomic<int8_t> miningModeRequest{-1};
 static std::atomic<bool> started{false}, paused{false}, resetRequested{false}, setupRequested{false}, timezoneChanged{false};
 static String resetNonce;
 static uint32_t resetNonceAt=0, lastAuthFailure=0;
@@ -212,7 +213,7 @@ inline void serveHome() {
     html+=String(s.local_hps,2);html+=F(" H/s</dd><dt>Accepted / Rejected</dt><dd id='shares'>");html+=String(s.accepted);html+=" / ";html+=String(s.rejected);
     html+=F("</dd><dt>Uptime</dt><dd id='uptime'>");html+=String(s.uptime_s,0);html+=F("</dd><dt>Pool connected</dt><dd id='connected'>");html+=(s.pool_connected?"Yes":"No");html+="</dd></dl>";
   } else html+=F("<dl><dt>Estimated pool rate</dt><dd id='poolrate'>--</dd><dt>Physical rate</dt><dd id='physicalrate'>--</dd><dt>Accepted / Rejected</dt><dd id='shares'>--</dd><dt>Uptime</dt><dd id='uptime'>--</dd><dt>Pool connected</dt><dd id='connected'>--</dd></dl>");
-  html+=F("<p id='live-status' role='status'>Snapshot</p><h3>Physical hashrate history</h3><canvas id='ratechart' width='480' height='140' style='width:100%;height:auto' aria-label='Recent physical hashrate'></canvas><small id='ratechart-note'>Browser session only; no writes to flash.</small><h3>Mining cores</h3><dl><dt>Mode</dt><dd id='core-mode'>--</dd><dt>Core 0 / Core 1 completed hashes</dt><dd id='core-count'>--</dd></dl><h3>Boot benchmark</h3><dl><dt>Reference / optimized</dt><dd id='bench'>--</dd><dt>Matrix / BLAKE3 / preparation</dt><dd id='bench-stage'>--</dd></dl><p><a href='/snapshot.json?download=1'>Download device statistics (JSON)</a></p><script src='/panel.js' defer></script>");
+  html+=F("<p id='live-status' role='status'>Snapshot</p><h3>Physical hashrate history</h3><canvas id='ratechart' width='480' height='140' style='width:100%;height:auto' aria-label='Recent physical hashrate'></canvas><small id='ratechart-note'>Browser session only; no writes to flash.</small><h3>Mining cores</h3><dl><dt>Mode</dt><dd id='core-mode'>--</dd><dt>Core 0 / Core 1 completed hashes</dt><dd id='core-count'>--</dd></dl><form method='post' action='/miner-mode'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'><div class='row'><button class='secondary' name='mode' value='dual'>Dual (auto)</button><button class='secondary' name='mode' value='single'>Single</button></div></form><small>Single is saved across restarts. Dual is subject to available memory and network health.</small><h3>Boot benchmark</h3><dl><dt>Reference / optimized</dt><dd id='bench'>--</dd><dt>Matrix / BLAKE3 / preparation</dt><dd id='bench-stage'>--</dd></dl><p><a href='/snapshot.json?download=1'>Download device statistics (JSON)</a></p><script src='/panel.js' defer></script>");
   html+=F("</section><section id='settings'><h2>Settings (read only)</h2><dl><dt>Wi-Fi</dt><dd>");
   html+=escapeHtml(networkName);html+=F("</dd><dt>Wallet</dt><dd>");html+=escapeHtml(walletAddress);
   html+=F("</dd><dt>Pool</dt><dd>");html+=escapeHtml(poolName);html+=":";html+=String(stratumPort);
@@ -251,6 +252,13 @@ inline bool verifiedPost() {
   if(!adminAccess())return false;
   if(!sameSecret(management->arg("csrf"),csrf)){management->send(403,"text/plain","Invalid CSRF token");return false;}
   return true;
+}
+inline void saveMiningMode(){
+  if(!verifiedPost())return;
+  const String value=management->arg("mode");
+  if(value!="dual" && value!="single"){management->send(400,"text/plain","Invalid mining mode");return;}
+  miningModeRequest.store(value=="dual"?1:0);
+  management->sendHeader("Location","/#overview");management->send(303,"text/plain","Mining mode requested");
 }
 inline void logout(){
   if(!verifiedPost())return;
@@ -352,7 +360,7 @@ inline void sendSnapshot(WebServer &server,bool download) {
     deviceId.c_str(),bootId.c_str(),fw.c_str(),profile.c_str(),modeName(mode.load()),s.uptime_s,(unsigned long)s.cpu_mhz,s.local_hps,s.pool_mhs,(unsigned long long)s.hashes,
     (unsigned long)s.found,(unsigned long)s.submitted,(unsigned long)s.accepted,(unsigned long)s.rejected,s.accepted_wire_diff_sum,s.rejected_wire_diff_sum,
     (unsigned long)s.stale,(unsigned long)s.queue_dropped,(unsigned long)s.queue_depth,(unsigned long)s.ack_timeouts,(unsigned long)s.unmatched_acks,(unsigned long)s.abandoned,(unsigned long)s.inflight,
-    (unsigned long)s.ack_count,(unsigned long long)s.ack_latency_sum_ms,s.wire_diff,(unsigned long)s.gap_ms,s.fast?"FAST":"SAFE",(long)s.rssi_dbm,
+    (unsigned long)s.ack_count,(unsigned long long)s.ack_latency_sum_ms,s.wire_diff,(unsigned long)s.gap_ms,s.auto_pace?"AUTO":(s.fast?"FAST":"SAFE"),(long)s.rssi_dbm,
     (unsigned long)s.heap_free,(unsigned long)s.heap_min,(unsigned long)s.psram_free,(unsigned long)s.max_alloc,(unsigned long)s.reconnects,(unsigned long)s.wifi_reconnects,
     (unsigned long)s.notify_clean,(unsigned long)s.notify_keep,(unsigned long)s.reset_reason,s.pool_connected?"true":"false",s.active?"true":"false",s.authorized?"true":"false",
     (unsigned long)s.matrix_ms,(unsigned long)s.matrix_count,(unsigned long)s.tx_failures,(unsigned long)s.last_job_ms,(unsigned long)s.last_hash_ms,(unsigned long)s.mining_stack_free,(unsigned long)s.pool_window_ms,s.benchmark_hps,s.reference_hps,
@@ -398,7 +406,7 @@ inline void task(void*) {
     }
     if(!management){
       management=new(std::nothrow) WebServer(80);
-      if(management){management->collectHeaders(keys,2);management->on("/",HTTP_GET,serveHome);management->on("/login",HTTP_GET,loginPage);management->on("/login",HTTP_POST,loginSubmit);management->on("/login.js",HTTP_GET,loginScript);management->on("/logout",HTTP_POST,logout);management->on("/snapshot.json",HTTP_GET,serveAdminSnapshot);management->on("/panel.js",HTTP_GET,panelScript);management->on("/diagnostics",HTTP_POST,saveMode);management->on("/timezone",HTTP_GET,timezonePage);management->on("/timezone",HTTP_POST,saveTimezone);management->on("/timezone.js",HTTP_GET,timezoneScript);management->on("/setup",HTTP_POST,openSetup);management->on("/setup/confirm",HTTP_POST,confirmSetup);management->on("/key",HTTP_POST,viewKey);management->on("/key/rotate",HTTP_POST,rotateKey);management->on("/reset",HTTP_POST,resetWarning);management->on("/reset/review",HTTP_POST,resetReview);management->on("/reset/confirm",HTTP_POST,resetConfirm);management->begin();}
+      if(management){management->collectHeaders(keys,2);management->on("/",HTTP_GET,serveHome);management->on("/login",HTTP_GET,loginPage);management->on("/login",HTTP_POST,loginSubmit);management->on("/login.js",HTTP_GET,loginScript);management->on("/logout",HTTP_POST,logout);management->on("/miner-mode",HTTP_POST,saveMiningMode);management->on("/snapshot.json",HTTP_GET,serveAdminSnapshot);management->on("/panel.js",HTTP_GET,panelScript);management->on("/diagnostics",HTTP_POST,saveMode);management->on("/timezone",HTTP_GET,timezonePage);management->on("/timezone",HTTP_POST,saveTimezone);management->on("/timezone.js",HTTP_GET,timezoneScript);management->on("/setup",HTTP_POST,openSetup);management->on("/setup/confirm",HTTP_POST,confirmSetup);management->on("/key",HTTP_POST,viewKey);management->on("/key/rotate",HTTP_POST,rotateKey);management->on("/reset",HTTP_POST,resetWarning);management->on("/reset/review",HTTP_POST,resetReview);management->on("/reset/confirm",HTTP_POST,resetConfirm);management->begin();}
     }
     if(mode.load()==OFF)closeServer(metrics);
     else if(!metrics){

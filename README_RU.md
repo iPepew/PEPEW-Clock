@@ -20,7 +20,7 @@
 
 ### Возможности
 
-- v1.6.5: оптимизация одноядерного HooHash и сравнительный USB-бенчмарк. [Описание выпуска и статус аппаратных испытаний](docs/RELEASE_V165.md).
+- v1.6.6: автоматический двухъядерный HooHash с резервным Single, кэш BLAKE3, адаптивный Stratum, фирменный вход, график и JSON, добровольный Global Network. [Описание и ограничения](docs/RELEASE_V166.md).
 
 - Цифровые часы, индикатор Wi-Fi, номер прошивки и цветная графика на опциональном TFT-дисплее ILI9341.
 - Майнинг HooHash V110 через совместимые Stratum-пулы: предустановки Edison Lab, Bowserlab и Zpool, а также произвольный адрес пула.
@@ -73,3 +73,9 @@ OTA использует подпись манифеста ECDSA P-256, конт
 
 Прошивка распространяется по [GPL-3.0](LICENSE) с сохранением уведомлений сторонних компонентов; см. [лицензии](licenses/) и условия каждого набора графических ресурсов. Порядок сообщения об уязвимостях описан в [SECURITY.md](SECURITY.md).
 
+
+## Global Network
+
+![PEPEW Global Network](https://raw.githubusercontent.com/iPepew/PEPEW-Clock/network-stats/stats/network-stats.svg)
+
+[История](https://github.com/iPepew/PEPEW-Clock/blob/network-stats/stats/history.json). Добровольные участники Edison PPLNS, один снимок пула в сутки; не точный мировой онлайн и не физический хешрейт. При ошибке API сохраняется последний датированный снимок.

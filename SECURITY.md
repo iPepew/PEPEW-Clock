@@ -15,3 +15,6 @@ Please include firmware version, hardware profile, affected component, expected/
 OTA is authenticated by ECDSA P-256, SHA-256 and HTTPS. The public verification key is intentionally public. Keep the signing key offline and in the restricted OTA environment; never commit it. The hardware secure-boot/flash-encryption status must be verified per device. Stratum may be plaintext; use a trusted network until authenticated TLS is implemented and validated.
 
 See [security hardening notes](docs/SECURITY_HARDENING_RU.md).
+
+### Local Access from v1.6.6
+The branded LAN login uses a one-time HMAC-SHA256 challenge and an expiring HttpOnly/SameSite cookie bound to the peer IP; POST controls retain CSRF protection. The configured permanent password is not submitted in the form. This is still ordinary HTTP, not TLS: a hostile LAN can intercept the session cookie, tamper with JavaScript or attempt offline guesses against captured proof. It is not equivalent to HTTPS and must not be exposed outside a trusted private network. Use a strong random access password. Windows Monitor retains its separate Bearer key and local-only port.

@@ -21,8 +21,8 @@ checks = {
         "++rxByteCount;" in src and "++rxFrameCount;" in src,
     "late ACK tracking":
         "unmatchedAcks++;" in src,
-    "SAFE remains the default":
-        "bool pacingFast=false;" in src and "SHARE_MIN_GAP_FLOOR_MS=2500U" in src,
+    "AUTO default starts with the conservative SAFE gap":
+        "bool pacingAuto=true;" in src and "SHARE_MIN_GAP_FLOOR_MS=2500U" in src and "submitMinGapMs=SHARE_MIN_GAP_FLOOR_MS;" in src,
     "fast mode is explicit":
         '"PACE FAST"' in src and "pacingFloorMs=1200U" in src,
     "no change to two in-flight limit":

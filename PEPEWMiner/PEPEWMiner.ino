@@ -101,9 +101,11 @@ static const uint8_t MAX_CONSECUTIVE_ACK_TIMEOUTS = 3;
 static const uint32_t SHARE_ACK_TIMEOUT_MS=9000U;
 static const uint32_t SHARE_MIN_GAP_FLOOR_MS=2500U;
 static const uint32_t SHARE_MIN_GAP_CEIL_MS=5000U;
-// Optional USB-only experiment; SAFE preserves the original 1.5.8 pacing.
-uint32_t pacingFloorMs=SHARE_MIN_GAP_FLOOR_MS, pacingCeilMs=SHARE_MIN_GAP_CEIL_MS;
+// AUTO is conservative initially and can adapt down to the old FAST floor.
+uint32_t pacingFloorMs=1200U, pacingCeilMs=SHARE_MIN_GAP_CEIL_MS;
 bool pacingFast=false;
+bool pacingAuto=true;
+const char *pacingModeName(){return pacingAuto?"AUTO":(pacingFast?"FAST":"SAFE");}
 uint32_t submitMinGapMs=SHARE_MIN_GAP_FLOOR_MS;
 uint32_t shareTxFailures=0, shareAckCount=0;
 uint64_t totalAckLagMs=0;
@@ -335,7 +337,7 @@ void logShareFlow() {
       (unsigned long)(lastRxByteAt?now-lastRxByteAt:0U),
       (unsigned long)(lastRxFrameAt?now-lastRxFrameAt:0U),
       (unsigned)(WiFi.status()==WL_CONNECTED),(unsigned)pool.connected(),
-      (unsigned long)submitMinGapMs,pacingFast?"FAST":"SAFE",
+      (unsigned long)submitMinGapMs,pacingModeName(),
       (unsigned long)notifyClean,(unsigned long)notifyKeep);
 }
 
@@ -362,7 +364,7 @@ static bool tryEnableDual(){
 }
 void serialCommand(const char *cmd) {
   if(!strcmp(cmd,"HELP")) {
-    SerialTrace::event("COMMAND\thelp=HELP|STATUS|FLOW|PACE SAFE|PACE FAST|MINER SINGLE|MINER DUAL|DEVICE TFT|DEVICE HEADLESS|DEVICE STATUS|LOG NORMAL|LOG VERBOSE");
+    SerialTrace::event("COMMAND\thelp=HELP|STATUS|FLOW|PACE AUTO|PACE SAFE|PACE FAST|MINER SINGLE|MINER DUAL|DEVICE TFT|DEVICE HEADLESS|DEVICE STATUS|LOG NORMAL|LOG VERBOSE");
   } else if(!strcmp(cmd,"STATUS") || !strcmp(cmd,"DEVICE STATUS")) {
     logSystemStatus("usb_command");
   } else if(!strcmp(cmd,"FLOW")) {
@@ -373,14 +375,17 @@ void serialCommand(const char *cmd) {
   } else if(!strcmp(cmd,"MINER DUAL")) {
     dualWanted=true;prefs.putBool("dual_off",false);
     tryEnableDual();
+  } else if(!strcmp(cmd,"PACE AUTO")) {
+    pacingAuto=true;pacingFast=false;pacingFloorMs=1200U;pacingCeilMs=SHARE_MIN_GAP_CEIL_MS;submitMinGapMs=SHARE_MIN_GAP_FLOOR_MS;replySuccessStreak=0;
+    SerialTrace::event("PACE\tmode=AUTO");
   } else if(!strcmp(cmd,"PACE FAST")) {
     pacingFloorMs=1200U;pacingCeilMs=3000U;submitMinGapMs=pacingFloorMs;
-    pacingFast=true;replySuccessStreak=0;
+    pacingAuto=false;pacingFast=true;replySuccessStreak=0;
     SerialTrace::event("PACE\tmode=FAST gapMs=%lu capMs=%lu usbOnly=1",
         (unsigned long)submitMinGapMs,(unsigned long)pacingCeilMs);
   } else if(!strcmp(cmd,"PACE SAFE")) {
     pacingFloorMs=SHARE_MIN_GAP_FLOOR_MS;pacingCeilMs=SHARE_MIN_GAP_CEIL_MS;
-    submitMinGapMs=pacingFloorMs;pacingFast=false;replySuccessStreak=0;
+    submitMinGapMs=pacingFloorMs;pacingAuto=false;pacingFast=false;replySuccessStreak=0;
     SerialTrace::event("PACE\tmode=SAFE gapMs=%lu capMs=%lu usbOnly=1",
         (unsigned long)submitMinGapMs,(unsigned long)pacingCeilMs);
   } else if(!strcmp(cmd,"LOG VERBOSE")) {
@@ -1345,7 +1350,7 @@ void publishLanSnapshot() {
   s.accepted_wire_diff_sum=acceptedWireDiffSum;s.rejected_wire_diff_sum=rejectedWireDiffSum;
   s.stale=staleCandidates;s.queue_dropped=m.queueDropped;s.queue_depth=shareQueue?uxQueueMessagesWaiting(shareQueue):0;
   s.ack_timeouts=shareReplyTimeouts;s.unmatched_acks=unmatchedAcks;s.abandoned=discardedInflight;s.inflight=pendingCount;
-  s.ack_count=shareAckCount;s.ack_latency_sum_ms=totalAckLagMs;s.wire_diff=jobDiff;s.gap_ms=submitMinGapMs;s.fast=pacingFast;
+  s.ack_count=shareAckCount;s.ack_latency_sum_ms=totalAckLagMs;s.wire_diff=jobDiff;s.gap_ms=submitMinGapMs;s.fast=pacingFast;s.auto_pace=pacingAuto;
   s.cpu_mhz=ESP.getCpuFreqMHz();s.rssi_dbm=WiFi.status()==WL_CONNECTED?WiFi.RSSI():0;
   s.heap_free=ESP.getFreeHeap();s.heap_min=ESP.getMinFreeHeap();s.psram_free=ESP.getFreePsram();s.max_alloc=ESP.getMaxAllocHeap();
   s.reconnects=lanPoolConnections?lanPoolConnections-1:0;s.wifi_reconnects=lanWifiConnections?lanWifiConnections-1:0;
@@ -1447,7 +1452,7 @@ void setup() {
   SerialTrace::event("BOOT\tproduct=PEPEW_CLOCK firmware=%s serial=USB_CDC baud=115200",FW_VERSION);
   SerialTrace::event("HARDWARE\tchip=ESP32-S3 flashBytes=%u psramBytes=%u resetReason=%d cpuMhz=%u",
     ESP.getFlashChipSize(),ESP.getPsramSize(),(int)esp_reset_reason(),ESP.getCpuFreqMHz());
-  SerialTrace::event("MINING\tmethod=HooHash workerCore=1+0_auto ackTimeoutMs=9000 maxInflight=2 pacingMs=2500..5000");
+  SerialTrace::event("MINING\tmethod=HooHash workerCore=1+0_auto ackTimeoutMs=9000 maxInflight=2 pacingMs=1200..5000 initialGapMs=2500");
   if(!prefs.begin("pepew",false)) {
     SerialTrace::event("ERROR\tpreferences_open_failed; profile defaults to TFT compatible");
   }
@@ -1575,6 +1580,12 @@ void loop() {
     return;
   }
   LanDiagnostics::pause(false);
+  const int8_t miningMode=LanDiagnostics::miningModeRequest.exchange(-1);
+  if(miningMode>=0){
+    dualWanted=miningMode==1;prefs.putBool("dual_off",!dualWanted);
+    if(!dualWanted){dualMiningEnabled.store(false);dualRetire.store(true);}
+    else tryEnableDual();
+  }
   if(LanDiagnostics::timezoneChanged.exchange(false)){
     const String next=prefs.getString("timezone","");char rule[96];
     if(PepewTimezone::resolve(next.c_str(),rule,sizeof(rule))){

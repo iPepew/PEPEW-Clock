@@ -1,3 +1,10 @@
+# PEPEW Clock 1.6.6 — Performance & Community Update
+
+Полное описание: [1.6.6 RU/EN](docs/RELEASE_V166.md). Фактическая доступность: [Stable OTA](ota/stable.json).
+Аппаратная стабильность нового двухъядерного режима и LAN-входа ещё не подтверждена.
+
+---
+
 # PEPEW Clock 1.6.5 — оптимизация HooHash
 
 Описание выпуска и ограничения: [1.6.5 RU/EN](docs/RELEASE_V165.md).

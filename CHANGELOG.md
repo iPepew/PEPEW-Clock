@@ -1,3 +1,13 @@
+# v1.6.6 — Performance & Community update
+
+- Automatic dual-core mining with independent contexts, even/odd nonce partition, cooperative resource retirement, single-core fallback and USB/LAN mode selection.
+- Cached BLAKE3 header state, measured optional primary matrix coefficient cache, FP64 retained.
+- AUTO Stratum pacing starts at 2500 ms, adapts down to 1200 ms after positive ACKs, backs off to 5000 ms; SAFE/FAST manual modes retained. Stale queue cleanup and bounded session recovery.
+- Branded local sign-in, one-time HMAC-SHA256 proof, expiring IP-bound session, logout, CSRF, trusted-LAN HTTP only.
+- Live dashboard, navigation, browser graph, benchmark, device JSON and manual Edison JSON export.
+- Opt-in Edison worker tagging, daily GitHub aggregate SVG/JSON and history. No additional device requests or GitHub token in firmware.
+- Hardware validation and live mining speedup pending; see [release notes](docs/RELEASE_V166.md).
+
 # v1.6.5 — Performance update
 
 - Optimized HooHash matrix loop: bounded floor-free threshold comparison, zero-nibble skipping, one-time vector conversion and row-local accumulation.

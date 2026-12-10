@@ -24,6 +24,7 @@ python3 "$root/tests/test_v166_experiments.py"
 c++ -std=c++11 "$root/tests/test_lan_auth.cpp" sha256_compat.o -o lan_auth
 python3 "$root/tests/test_lan_login.py"
 python3 "$root/tests/test_global_network_stats.py"
+python3 "$root/tests/test_global_network_render.py"
 c++ -std=c++11 "$root/tests/sha256_vectors.cpp" ./*.o -lm -o sha256_vectors
 ./sha256_vectors
 c++ -std=c++11 "$root/tests/test_network_guard.cpp" -o network_guard

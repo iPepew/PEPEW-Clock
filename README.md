@@ -26,7 +26,7 @@ The project is intended for learning, experimentation and participation in the P
 
 ### Features
 
-- v1.6.5: optimized single-core HooHash and USB reference/optimized benchmark. See [release notes and hardware-validation status](docs/RELEASE_V165.md).
+- v1.6.6: automatic dual-core HooHash with single-core fallback, cached BLAKE3, adaptive Stratum, branded LAN login, live diagnostics, JSON export and voluntary Global Network. See [release notes and validation limits](docs/RELEASE_V166.md).
 
 - Digital clock, Wi-Fi status, firmware version and color graphics on an optional ILI9341 TFT.
 - HooHash V110 mining through compatible Stratum pools; presets for Edison Lab, Bowserlab and Zpool, plus a custom endpoint.
