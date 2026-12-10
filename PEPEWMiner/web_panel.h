@@ -52,6 +52,7 @@ async function refresh(){
  const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),3500);
  try{
   const response=await fetch('/snapshot.json',{cache:'no-store',credentials:'same-origin',signal:controller.signal});
+  if(response.status===401){location.replace('/login');return;}
   if(!response.ok)throw Error('HTTP '+response.status);
   const s=await response.json();
   set('poolrate',Number(s.pool_mhs).toFixed(3)+' MH/s');

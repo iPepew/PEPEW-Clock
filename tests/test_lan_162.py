@@ -9,7 +9,8 @@ assert 'LanDiagnostics::publish(s);' in src
 assert 'xQueueOverwrite(snapshots,&s)' in lan and 'xQueuePeek(snapshots,&s,0)' in lan
 assert 'xTaskCreatePinnedToCore(task,"lan_diag",12288,nullptr,1,nullptr,0)' in lan
 assert 'mode.load()==OFF)closeServer(metrics)' in lan
-assert 'management->authenticate("admin",adminPassword.c_str())' in lan
+assert 'pepewLoginProof(' in lan and 'cookieSession()' in lan and 'loginNonce=""; // consume' in lan
+assert 'HttpOnly; SameSite=Strict' in lan and 'sessionPeer' in lan and 'requestAuthentication' not in lan
 assert 'sameSecret(supplied,csrf)' in lan and 'sameSecret(metrics->header("Authorization")' in lan
 assert 's.hostHeader()' in lan and 'privateAddress(peer)' in lan
 assert 'LanDiagnostics::suspendForSetup()' in src and 'LanDiagnostics::pause(true)' in src

@@ -15,6 +15,8 @@
 #include "network_guard.h"
 #include "web_theme.h"
 #include "web_panel.h"
+#include "web_login.h"
+#include "lan_auth_crypto.h"
 #include "pepew_timezone.h"
 
 namespace LanDiagnostics {
@@ -40,6 +42,8 @@ static std::atomic<bool> started{false}, paused{false}, resetRequested{false}, s
 static String resetNonce;
 static uint32_t resetNonceAt=0, lastAuthFailure=0;
 static bool authFailed=false;
+static String loginNonce,sessionToken;
+static uint32_t loginNonceAt=0,loginPeer=0,sessionPeer=0,sessionBorn=0,sessionSeen=0;
 static std::atomic<uint32_t> pauseEpoch{0}, acknowledgedEpoch{0};
 static String adminPassword, apiToken, csrf, deviceId, bootId;
 static String fw, profile, networkName, poolName, walletAddress, workerName, timezoneName;
@@ -136,15 +140,66 @@ inline String escapeHtml(String s) {
   s.replace("&","&amp;");s.replace("<","&lt;");s.replace(">","&gt;");
   s.replace("\"","&quot;");s.replace("'","&#39;");return s;
 }
-inline bool adminAccess() {
+inline bool localAdminRequest(){
   headers(*management);
   if(!localRequest(*management,80)){management->send(403,"text/plain","Local IPv4 only");return false;}
-  const bool supplied=management->header("Authorization").startsWith("Digest ");
-  if(supplied && authFailed && millis()-lastAuthFailure<3000UL){management->send(429,"text/plain","Wait before trying again");return false;}
-  if(!supplied || !management->authenticate("admin",adminPassword.c_str())) {
-    if(supplied){authFailed=true;lastAuthFailure=millis();}
-    management->requestAuthentication(DIGEST_AUTH,"PEPEW Clock","Authentication required");return false;
-  }authFailed=false;return true;
+  return true;
+}
+inline bool cookieSession(){
+  if(sessionToken.length()!=32 || sessionPeer!=(uint32_t)management->client().remoteIP())return false;
+  const uint32_t now=millis();
+  if(now-sessionSeen>=1800000U || now-sessionBorn>=28800000U)return false;
+  String cookies=management->header("Cookie");if(cookies.length()>1024)return false;
+  while(cookies.length()){
+    int sep=cookies.indexOf(';');String part=sep<0?cookies:cookies.substring(0,sep);part.trim();
+    if(part.startsWith("pepew_lan=") && sameSecret(part.substring(10),sessionToken)){sessionSeen=now;return true;}
+    if(sep<0)break;cookies=cookies.substring(sep+1);
+  }
+  return false;
+}
+inline void clearSession(){sessionToken="";csrf="";loginNonce="";}
+inline bool adminAccess(){
+  if(!localAdminRequest())return false;
+  if(cookieSession())return true;
+  if(management->method()==HTTP_GET && management->uri()=="/"){
+    management->sendHeader("Location","/login");management->send(303,"text/plain","Sign in");
+  }else management->send(401,"text/plain","Sign in required");
+  return false;
+}
+inline void loginPage(){
+  if(!localAdminRequest())return;
+  if(cookieSession()){management->sendHeader("Location","/");management->send(303,"text/plain","");return;}
+  loginNonce=randomHex();loginNonceAt=millis();loginPeer=(uint32_t)management->client().remoteIP();
+  String h=pepewPage("Sign in",fw.c_str());
+  h+=F("<p class='sub'>Local Access</p><section><h2>Sign in</h2><form id='login-form' method='post' action='/login' data-nonce='");h+=loginNonce;
+  h+=F("'><label for='username'>Username</label><input id='username' autocomplete='username' value='admin' maxlength='16' required><label for='password'>Password</label><div class='row'><input id='password' type='password' autocomplete='current-password' minlength='8' maxlength='64' required><button type='button' class='secondary' id='show-password'>Show</button></div><button id='login-submit' disabled>Sign in</button><p id='login-status' role='status'></p><noscript>JavaScript is required for password proof.</noscript></form><small>Trusted local network only. Password proof is challenge-based; HTTP is not encrypted. Never expose ports to the Internet.</small></section><script src='/login.js' defer></script>");
+  h+=pepewPageEnd();management->send(200,"text/html; charset=utf-8",h);
+}
+inline void loginScript(){
+  if(!localAdminRequest())return;
+  management->send(200,"application/javascript",FPSTR(PEPEW_LOGIN_JS));
+}
+inline void loginSubmit(){
+  if(!localAdminRequest())return;
+  const uint32_t now=millis();
+  if(authFailed && now-lastAuthFailure<3000U){management->send(429,"text/plain","Wait before retrying");return;}
+  const String nonce=management->arg("nonce"),proof=management->arg("proof");
+  const bool valid=loginNonce.length()==32 && loginPeer==(uint32_t)management->client().remoteIP() &&
+    now-loginNonceAt<60000U && sameSecret(nonce,loginNonce);
+  loginNonce=""; // consume on every attempt, including failures
+  uint8_t digest[32];char expected[65]={};
+  if(valid && proof.length()==64 && management->arg("user")=="admin"){
+    pepewLoginProof((const uint8_t*)adminPassword.c_str(),adminPassword.length(),nonce.c_str(),digest);
+    const char digits[]="0123456789abcdef";
+    for(unsigned i=0;i<32;++i){expected[2*i]=digits[digest[i]>>4];expected[2*i+1]=digits[digest[i]&15];}
+    if(sameSecret(proof,String(expected))){
+      authFailed=false;sessionToken=randomHex();csrf=randomHex();sessionPeer=(uint32_t)management->client().remoteIP();sessionBorn=sessionSeen=now;
+      resetNonce="";
+      management->sendHeader("Set-Cookie","pepew_lan="+sessionToken+"; Path=/; HttpOnly; SameSite=Strict");
+      management->sendHeader("Location","/");management->send(303,"text/plain","");return;
+    }
+  }
+  authFailed=true;lastAuthFailure=now;management->send(401,"text/plain","Invalid sign-in");
 }
 inline void serveHome() {
   if(!adminAccess())return;
@@ -174,7 +229,7 @@ inline void serveHome() {
   if(current!=OFF){html+=F("<p>API: ");html+=WiFi.localIP().toString();html+=F(":8080/api/v1/metrics</p>");}
   html+=F("</section><section id='system'><h2>System</h2><dl><dt>Profile</dt><dd>");html+=escapeHtml(profile);
   html+=F("</dd><dt>Device ID</dt><dd>");html+=deviceId;html+=F("</dd><dt>IP</dt><dd>");html+=WiFi.localIP().toString();
-  html+=F("</dd></dl><small>Security: individual access password and monitoring key; no Internet exposure. <a href='/'>Refresh</a></small></section><section><h2>Factory Reset</h2><p>Erase personal settings and return to the setup screen. Firmware and OTA protection are preserved.</p><form method='post' action='/reset'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'><button class='danger'>Factory Reset</button></form></section>");html+=pepewPageEnd();
+  html+=F("</dd></dl><small>Security: individual access password and monitoring key; no Internet exposure. <a href='/'>Refresh</a></small><form method='post' action='/logout'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'><button class='secondary'>Logout</button></form></section><section><h2>Factory Reset</h2><p>Erase personal settings and return to the setup screen. Firmware and OTA protection are preserved.</p><form method='post' action='/reset'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'><button class='danger'>Factory Reset</button></form></section>");html+=pepewPageEnd();
   management->send(200,"text/html; charset=utf-8",html);
 }
 inline void saveMode() {
@@ -196,6 +251,12 @@ inline bool verifiedPost() {
   if(!adminAccess())return false;
   if(!sameSecret(management->arg("csrf"),csrf)){management->send(403,"text/plain","Invalid CSRF token");return false;}
   return true;
+}
+inline void logout(){
+  if(!verifiedPost())return;
+  clearSession();resetNonce="";
+  management->sendHeader("Set-Cookie","pepew_lan=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict");
+  management->sendHeader("Location","/login");management->send(303,"text/plain","");
 }
 inline void localMessage(int code,const char *title,const char *message) {
   String h=pepewPage(title,fw.c_str());h+=F("<h2>");h+=title;h+=F("</h2><p class='notice'>");h+=message;h+=F("</p><a href='/'>Return to panel</a>");h+=pepewPageEnd();management->send(code,"text/html; charset=utf-8",h);
@@ -322,10 +383,10 @@ inline void serveMetrics() {
 }
 
 inline void closeServer(WebServer *&server) {
-  if(server){server->stop();delete server;server=nullptr;}
+  if(server){if(server==management)clearSession();server->stop();delete server;server=nullptr;}
 }
 inline void task(void*) {
-  const char *keys[]={"Authorization"};
+  const char *keys[]={"Authorization","Cookie"};
   for(;;) {
     if(paused.load()) {
       const uint32_t epoch=pauseEpoch.load();
@@ -337,7 +398,7 @@ inline void task(void*) {
     }
     if(!management){
       management=new(std::nothrow) WebServer(80);
-      if(management){management->collectHeaders(keys,1);management->on("/",HTTP_GET,serveHome);management->on("/snapshot.json",HTTP_GET,serveAdminSnapshot);management->on("/panel.js",HTTP_GET,panelScript);management->on("/diagnostics",HTTP_POST,saveMode);management->on("/timezone",HTTP_GET,timezonePage);management->on("/timezone",HTTP_POST,saveTimezone);management->on("/timezone.js",HTTP_GET,timezoneScript);management->on("/setup",HTTP_POST,openSetup);management->on("/setup/confirm",HTTP_POST,confirmSetup);management->on("/key",HTTP_POST,viewKey);management->on("/key/rotate",HTTP_POST,rotateKey);management->on("/reset",HTTP_POST,resetWarning);management->on("/reset/review",HTTP_POST,resetReview);management->on("/reset/confirm",HTTP_POST,resetConfirm);management->begin();}
+      if(management){management->collectHeaders(keys,2);management->on("/",HTTP_GET,serveHome);management->on("/login",HTTP_GET,loginPage);management->on("/login",HTTP_POST,loginSubmit);management->on("/login.js",HTTP_GET,loginScript);management->on("/logout",HTTP_POST,logout);management->on("/snapshot.json",HTTP_GET,serveAdminSnapshot);management->on("/panel.js",HTTP_GET,panelScript);management->on("/diagnostics",HTTP_POST,saveMode);management->on("/timezone",HTTP_GET,timezonePage);management->on("/timezone",HTTP_POST,saveTimezone);management->on("/timezone.js",HTTP_GET,timezoneScript);management->on("/setup",HTTP_POST,openSetup);management->on("/setup/confirm",HTTP_POST,confirmSetup);management->on("/key",HTTP_POST,viewKey);management->on("/key/rotate",HTTP_POST,rotateKey);management->on("/reset",HTTP_POST,resetWarning);management->on("/reset/review",HTTP_POST,resetReview);management->on("/reset/confirm",HTTP_POST,resetConfirm);management->begin();}
     }
     if(mode.load()==OFF)closeServer(metrics);
     else if(!metrics){
