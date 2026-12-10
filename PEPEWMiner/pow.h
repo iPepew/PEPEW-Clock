@@ -3,6 +3,13 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+// Independent, caller-owned work contexts; never share a mutable context.
+typedef struct {
+    double matrix[64][64];
+    uint8_t header[80];
+} pow_context;
+void pow_context_prepare(pow_context *ctx,const uint8_t prefix[76]);
+void pow_context_nonce(pow_context *ctx,uint32_t nonce,uint8_t digest[32]);
 void pow_prepare(const uint8_t prefix[76]);
 void pow_nonce(uint32_t nonce, uint8_t digest[32]);
 // Diagnostic baseline matrix loop; same exclusive job ownership.

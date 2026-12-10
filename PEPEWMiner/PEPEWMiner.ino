@@ -237,6 +237,8 @@ uint32_t lastSubmitWindow=0;
 uint32_t lastMinerStatus=0;
 uint32_t hashAuditBeganAt=0, lastHashAuditAt=0;
 double nextDiff=0, jobDiff=0, realRate=0, benchmarkRate=0;
+static double benchmarkReferenceRate=0;
+static uint64_t benchmarkPrepareUs=0, benchmarkFirstUs=0, benchmarkMatrixUs=0, benchmarkFinalUs=0;
 double acceptedWireDiffSum=0, rejectedWireDiffSum=0;
 // Local hashes are physical computations; pool H/s is an independent
 // share-difficulty estimate and may diverge due to luck and reporting windows.
@@ -1283,6 +1285,8 @@ void publishLanSnapshot() {
   LanDiagnostics::Snapshot s={};const MinerSnapshot m=readMinerSnapshot();
   s.uptime_s=(double)esp_timer_get_time()/1000000.0;
   s.local_hps=realRate;s.pool_mhs=poolRateMhs;s.hashes=m.hashes;s.found=m.found;
+  s.benchmark_hps=benchmarkRate;s.reference_hps=benchmarkReferenceRate;
+  s.bench_prepare_us=benchmarkPrepareUs;s.bench_first_us=benchmarkFirstUs;s.bench_matrix_us=benchmarkMatrixUs;s.bench_final_us=benchmarkFinalUs;
   s.submitted=submittedShares;s.accepted=accepted;s.rejected=rejected;
   s.accepted_wire_diff_sum=acceptedWireDiffSum;s.rejected_wire_diff_sum=rejectedWireDiffSum;
   s.stale=staleCandidates;s.queue_dropped=m.queueDropped;s.queue_depth=shareQueue?uxQueueMessagesWaiting(shareQueue):0;
@@ -1348,6 +1352,8 @@ static bool runOfflineBenchmark() {
   const uint64_t wallUs=benchmarkClockUs()-wallStart;
   if(!rawUs || !referenceUs)return false;
   benchmarkRate=samples*1000000.0/(double)rawUs;
+  benchmarkReferenceRate=samples*1000000.0/(double)referenceUs;
+  benchmarkPrepareUs=prepareUs;benchmarkFirstUs=firstUs;benchmarkMatrixUs=matrixUs;benchmarkFinalUs=finalUs;
   SerialTrace::event("BENCHMARK\tbuild=%s algorithm=HooHash samples=%lu raw_us=%llu offlineRate=%.2f H/s cpu_mhz=%u note=not_pool_hashrate",
     PEPEW_BENCHMARK_BUILD,(unsigned long)samples,(unsigned long long)rawUs,benchmarkRate,ESP.getCpuFreqMHz());
   SerialTrace::event("BENCH_COMPARE\treference_us=%llu optimized_us=%llu reference_hps=%.2f optimized_hps=%.2f gain_pct=%.2f digest_match=PASS",

@@ -110,7 +110,8 @@ static double IntermediateComplexNonLinear(double x) {
     if (fabs(x - PI / 2) < EPS || fabs(x - 3 * PI / 2) < EPS) {
         return 0; // Avoid singularity
     }
-    return sin(x) * sin(x);
+    const double s = sin(x);
+    return s * s;
 }
 
 static double HighComplexNonLinear(double x) {
@@ -118,8 +119,10 @@ static double HighComplexNonLinear(double x) {
 }
 
 static double ComplexNonLinear(double x) {
-    double transformFactorOne = (x * COMPLEX_TRANSFORM_MULTIPLIER) / 8.0 - floor((x * COMPLEX_TRANSFORM_MULTIPLIER) / 8.0);
-    double transformFactorTwo = (x * COMPLEX_TRANSFORM_MULTIPLIER) / 4.0 - floor((x * COMPLEX_TRANSFORM_MULTIPLIER) / 4.0);
+    const double scaled = x * COMPLEX_TRANSFORM_MULTIPLIER;
+    const double one = scaled / 8.0, two = scaled / 4.0;
+    double transformFactorOne = one - floor(one);
+    double transformFactorTwo = two - floor(two);
 
     if (transformFactorOne < 0.33) {
         if (transformFactorTwo < 0.25) {
@@ -276,37 +279,42 @@ static void HoohashMatrixMultiplication(double mat[64][64], const uint8_t *hashB
 
 
 // ESP32 port: one active job, matrix in static RAM, never on the task stack.
-static double matrix[64][64];
-static uint8_t header[80];
+static pow_context default_context;
 static void hash_bytes(const uint8_t *data, size_t len, uint8_t out[32]) {
     blake3_hasher h;
     blake3_hasher_init(&h);
     blake3_hasher_update(&h, data, len);
     blake3_hasher_finalize(&h, out, 32);
 }
-void pow_prepare(const uint8_t prefix[76]) {
+void pow_context_prepare(pow_context *ctx,const uint8_t prefix[76]) {
     uint8_t seed[32];
-    memcpy(header, prefix, 76);
-    memset(header + 76, 0, 4);
-    hash_bytes(header, 80, seed);
-    generateHoohashMatrix(seed, matrix);
+    memcpy(ctx->header, prefix, 76);
+    memset(ctx->header + 76, 0, 4);
+    hash_bytes(ctx->header, 80, seed);
+    generateHoohashMatrix(seed, ctx->matrix);
 }
-static void pow_nonce_impl(uint32_t nonce, uint8_t digest[32],
+void pow_prepare(const uint8_t prefix[76]) {
+    pow_context_prepare(&default_context,prefix);
+}
+static void pow_nonce_impl(pow_context *ctx,uint32_t nonce, uint8_t digest[32],
                            pow_clock_us_fn clock_us, pow_profile_sample *sample, int reference) {
     uint8_t first[32], raw[32];
-    for (int i=0; i<4; i++) header[76+i]=(uint8_t)(nonce >> (8*i));
+    for (int i=0; i<4; i++) ctx->header[76+i]=(uint8_t)(nonce >> (8*i));
     const uint64_t first_start = sample ? clock_us() : 0;
-    hash_bytes(header, 80, first);
+    hash_bytes(ctx->header, 80, first);
     const uint64_t matrix_start = sample ? clock_us() : 0;
     if (sample) sample->first_blake3_us = matrix_start - first_start;
-    HoohashMatrixMultiplication(matrix, first, raw, nonce, clock_us, sample, matrix_start, reference);
+    HoohashMatrixMultiplication(ctx->matrix, first, raw, nonce, clock_us, sample, matrix_start, reference);
     memcpy(digest, raw, 32);
 }
+void pow_context_nonce(pow_context *ctx,uint32_t nonce,uint8_t digest[32]) {
+    pow_nonce_impl(ctx,nonce,digest,NULL,NULL,0);
+}
 void pow_nonce(uint32_t nonce, uint8_t digest[32]) {
-    pow_nonce_impl(nonce, digest, NULL, NULL, 0);
+    pow_context_nonce(&default_context,nonce,digest);
 }
 void pow_nonce_reference(uint32_t nonce, uint8_t digest[32]) {
-    pow_nonce_impl(nonce, digest, NULL, NULL, 1);
+    pow_nonce_impl(&default_context,nonce, digest, NULL, NULL, 1);
 }
 void pow_nonce_profile(uint32_t nonce, uint8_t digest[32],
                        pow_clock_us_fn clock_us, pow_profile_sample *sample) {
@@ -314,5 +322,5 @@ void pow_nonce_profile(uint32_t nonce, uint8_t digest[32],
         pow_nonce(nonce, digest);
         return;
     }
-    pow_nonce_impl(nonce, digest, clock_us, sample, 0);
+    pow_nonce_impl(&default_context,nonce, digest, clock_us, sample, 0);
 }
