@@ -39,6 +39,7 @@
 #include <esp_ota_ops.h>
 #include <esp_heap_caps.h>
 #include <ctype.h>
+#include <atomic>
 
 #define FW_VERSION "1.6.6"
 #define PEPEW_BENCHMARK_BUILD FW_VERSION
@@ -128,6 +129,9 @@ static WorkSnapshot sharedWork={};
 static portMUX_TYPE miningMux=portMUX_INITIALIZER_UNLOCKED;
 static QueueHandle_t shareQueue=nullptr;
 static TaskHandle_t miningTaskHandle=nullptr;
+static TaskHandle_t secondMiningTaskHandle=nullptr;
+static std::atomic<bool> dualMiningEnabled{false};
+static uint64_t workerCoreHashes[2]={0,0};
 static uint64_t workerHashes=0;
 static uint32_t workerLastHashAt=0, workerFound=0, workerQueueDropped=0;
 static uint32_t workerMatrixMs=0, workerMatrixCount=0;
@@ -157,6 +161,7 @@ bool otaTransferHook(bool start) {
     otaTransferRequested=false;
     return true;
   }
+  dualMiningEnabled.store(false); // manual opt-in is required again after an OTA attempt
   otaTransferRequested=true;
   const uint32_t began=millis();
   while(millis()-began<18000UL) {
@@ -183,7 +188,9 @@ void authorizeMiningWork() {
   if(active && online && authorized) { sharedWork.enabled=true;sharedWork.generation++; }
   portEXIT_CRITICAL(&miningMux);
 }
-void miningTask(void*) {
+void miningTask(void *arg) {
+  pow_context *context=static_cast<pow_context*>(arg);
+  const bool secondary=context!=nullptr;
   uint32_t seenGeneration=UINT32_MAX, nextNonce=0;
   uint8_t targetLocal[32]={};uint8_t headerLocal[76]={};
   uint32_t batch=0;
@@ -192,25 +199,26 @@ void miningTask(void*) {
     portENTER_CRITICAL(&miningMux);
     snapshot=sharedWork;
     portEXIT_CRITICAL(&miningMux);
-    if(!snapshot.enabled) {vTaskDelay(pdMS_TO_TICKS(20));continue;}
+    if(!snapshot.enabled || (secondary && !dualMiningEnabled.load())) {vTaskDelay(pdMS_TO_TICKS(20));continue;}
     if(snapshot.generation!=seenGeneration) {
       memcpy(headerLocal,snapshot.header,76);
       memcpy(targetLocal,snapshot.target,32);
       uint32_t start=millis();
-      pow_prepare(headerLocal); // NEVER called by the networking task after startup.
+      if(secondary)pow_context_prepare(context,headerLocal);
+      else pow_prepare(headerLocal); // exclusive primary worker context after boot.
       portENTER_CRITICAL(&miningMux);
       workerMatrixMs=millis()-start;++workerMatrixCount;
       portEXIT_CRITICAL(&miningMux);
-      seenGeneration=snapshot.generation;nextNonce=esp_random();
+      seenGeneration=snapshot.generation;nextNonce=(esp_random() & ~1U) | (secondary?1U:0U);
       SerialTrace::event("WORK_START\tgen=%lu\tmatrix_ms=%lu\tcore=%d",
         (unsigned long)seenGeneration,(unsigned long)(millis()-start),xPortGetCoreID());
     }
-    const uint32_t nonceToHash=nextNonce++;
-    uint8_t digest[32];pow_nonce(nonceToHash,digest);
+    const uint32_t nonceToHash=nextNonce;nextNonce+=2U;
+    uint8_t digest[32];if(secondary)pow_context_nonce(context,nonceToHash,digest);else pow_nonce(nonceToHash,digest);
     const bool found=(memcmp(digest,targetLocal,32)<=0);
     const uint32_t now=millis();
     portENTER_CRITICAL(&miningMux);
-    ++workerHashes;workerLastHashAt=now;if(found)++workerFound;
+    ++workerHashes;++workerCoreHashes[secondary?0:1];workerLastHashAt=now;if(found)++workerFound;
     portEXIT_CRITICAL(&miningMux);
     if(found && shareQueue) {
       ShareCandidate candidate={seenGeneration,nonceToHash};
@@ -219,7 +227,7 @@ void miningTask(void*) {
       }
     }
     // Cooperative scheduling: the display/network loop must never be starved.
-    if(++batch>=16) {batch=0;vTaskDelay(1);}
+    if(secondary || ++batch>=16) {batch=0;vTaskDelay(1);}
   }
 }
 // Actual completed hashes sampled in ~1 s buckets over a true 30 s time window.
@@ -323,11 +331,29 @@ void logShareFlow() {
 
 void serialCommand(const char *cmd) {
   if(!strcmp(cmd,"HELP")) {
-    SerialTrace::event("COMMAND\thelp=HELP|STATUS|FLOW|PACE SAFE|PACE FAST|DEVICE TFT|DEVICE HEADLESS|DEVICE STATUS|LOG NORMAL|LOG VERBOSE");
+    SerialTrace::event("COMMAND\thelp=HELP|STATUS|FLOW|PACE SAFE|PACE FAST|MINER SINGLE|MINER DUAL|DEVICE TFT|DEVICE HEADLESS|DEVICE STATUS|LOG NORMAL|LOG VERBOSE");
   } else if(!strcmp(cmd,"STATUS") || !strcmp(cmd,"DEVICE STATUS")) {
     logSystemStatus("usb_command");
   } else if(!strcmp(cmd,"FLOW")) {
     logShareFlow();
+  } else if(!strcmp(cmd,"MINER SINGLE")) {
+    dualMiningEnabled.store(false);
+    SerialTrace::event("MINER_MODE\trequested=SINGLE");
+  } else if(!strcmp(cmd,"MINER DUAL")) {
+    // Explicit USB experiment only. No NVS persistence and no automatic activation.
+    if(!healthy || !miningTaskHandle || configure || otaTransferRequested || ESP.getFreeHeap()<100000U || ESP.getFreePsram()<sizeof(pow_context)+65536U){
+      SerialTrace::event("MINER_MODE\trequested=DUAL result=refused_memory_or_state");return;
+    }
+    if(!secondMiningTaskHandle){
+      pow_context *ctx=static_cast<pow_context*>(heap_caps_malloc(sizeof(pow_context),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
+      if(!ctx){SerialTrace::event("MINER_MODE\trequested=DUAL result=allocation_failed");return;}
+      if(xTaskCreatePinnedToCore(miningTask,"hoohash_exp",12288,ctx,1,&secondMiningTaskHandle,0)!=pdPASS){
+        heap_caps_free(ctx);secondMiningTaskHandle=nullptr;
+        SerialTrace::event("MINER_MODE\trequested=DUAL result=task_failed");return;
+      }
+    }
+    dualMiningEnabled.store(true);
+    SerialTrace::event("MINER_MODE\trequested=DUAL result=experimental_enabled");
   } else if(!strcmp(cmd,"PACE FAST")) {
     pacingFloorMs=1200U;pacingCeilMs=3000U;submitMinGapMs=pacingFloorMs;
     pacingFast=true;replySuccessStreak=0;
@@ -697,7 +723,9 @@ void startSetup() {
       h+=F("'><datalist id='zones'></datalist><button type='button' class='secondary' onclick='usePhoneZone()'>Use phone time zone</button><button type='button' class='secondary' onclick='useFixedOffset()'>Use phone UTC offset only</button><small id='tznotice' aria-live='polite'>Choose a city/time zone. Fixed offsets do not adjust for daylight saving.</small></section><section class='step'><h2>2. Mining Setup</h2><label>PEPEW wallet</label><input name='w' maxlength='80' required value='");
       h+=htmlEscape(wallet);
       h+=F("'><label>Device / worker name</label><input name='worker' maxlength='24' value='");h+=htmlEscape(worker);
-      h+=F("'><label>Mining pool</label><div id='pools'><label class='choice'><input type='radio' name='preset' value='lab'> Edison Lab</label><label class='choice'><input type='radio' name='preset' value='foztor'> Foztor (experimental)</label><label class='choice'><input type='radio' name='preset' value='bowser'> Bowserlab</label><label class='choice'><input type='radio' name='preset' value='zpool'> Zpool</label><label class='choice'><input type='radio' name='preset' value='custom'> Custom Stratum</label></div><details id='advanced'><summary>Advanced Settings</summary><label>Pool host</label><input id='host' name='host' maxlength='80' required value='");
+      h+=F("'><label class='choice'><input type='checkbox' name='globalstats' value='1'");
+      if(prefs.getString("global_id","").length()==32)h+=F(" checked");
+      h+=F("> Participate in PEPEW Global Network (Edison PPLNS only)</label><small>Optional: the pool receives a random persistent worker ID instead of your custom worker name. GitHub will publish aggregate counts and estimated pool rate, never wallet addresses or IDs. No extra requests from the clock. Uncheck to opt out.</small><label>Mining pool</label><div id='pools'><label class='choice'><input type='radio' name='preset' value='lab'> Edison Lab</label><label class='choice'><input type='radio' name='preset' value='foztor'> Foztor (experimental)</label><label class='choice'><input type='radio' name='preset' value='bowser'> Bowserlab</label><label class='choice'><input type='radio' name='preset' value='zpool'> Zpool</label><label class='choice'><input type='radio' name='preset' value='custom'> Custom Stratum</label></div><details id='advanced'><summary>Advanced Settings</summary><label>Pool host</label><input id='host' name='host' maxlength='80' required value='");
       h+=htmlEscape(poolHost);
       h+=F("'><label>Pool port</label><input id='port' name='port' type='number' min='1' max='65535' required value='");h+=String(poolPort);
       h+=F("'><label>Stratum password</label><input id='poolpass' name='poolpass' type='password' maxlength='128' autocomplete='new-password'><small>Blank keeps the existing password for the same pool. SOLO is not configured.</small></details></section><section class='step'><h2>3. Local Access</h2><p>Access your clock from your phone or computer on the same trusted Wi-Fi. Monitoring key is used by Windows Monitor.</p><label>Access password (8-64 characters)</label><div class='row'><input id='lanadmin' name='lanadmin' type='password' maxlength='64' autocomplete='new-password'><button type='button' class='secondary' onclick=\"show('lanadmin')\">Show</button></div><button type='button' class='secondary' onclick=\"generate('lanadmin')\">Generate new password</button><button type='button' class='secondary' onclick=\"copyField('lanadmin')\">Copy password</button><label>Monitoring key</label><div class='row'><input id='lantoken' name='lantoken' type='password' maxlength='64' autocomplete='new-password'><button type='button' class='secondary' onclick=\"show('lantoken')\">Show</button></div><button type='button' class='secondary' onclick=\"generate('lantoken')\">Generate new key</button><button type='button' class='secondary' onclick=\"copyField('lantoken')\">Copy key</button><small>Blank fields preserve existing credentials. Changing the key requires updating Windows Monitor. Never expose this device to the Internet.</small><label class='choice'><input type='checkbox' name='landisable' value='1'> Disable local access</label><p id='feedback' aria-live='polite'></p></section><section class='step'><h2>4. Review settings</h2><p id='review'></p><p>Save only when your Wi-Fi, wallet and pool are correct. Your device will restart.</p><button type='submit'>Save &amp; Restart</button></section><div class='row'><button type='button' class='secondary' id='back' onclick='step(-1)'>Back</button><button type='button' id='next' onclick='step(1)'>Continue</button></div></form>");
@@ -790,6 +818,13 @@ paint();
       saved=(prefs.putUShort("port",requestedPort)==sizeof(uint16_t)) && saved;
       saved=(prefs.putString("poolpass",pp)==pp.length()) && saved;
       saved=(prefs.putString("timezone",zone)==zone.length()) && saved;
+      if(saved){
+        if(web.arg("globalstats")=="1"){
+          String gid=prefs.getString("global_id","");
+          if(gid.length()!=32 || strspn(gid.c_str(),"0123456789abcdef")!=32)gid=LanDiagnostics::randomHex();
+          saved=gid.length()==32 && prefs.putString("global_id",gid)==gid.length();
+        }else if(prefs.isKey("global_id"))saved=prefs.remove("global_id");
+      }
       if(saved)saved=LanDiagnostics::configureCredentials(lanAdmin,lanToken,lanDisable);
       if(!saved) {setupMessage(500,"Settings not fully saved","Storage write failed. Verify settings and try again.");return;}
       setupCsrf="";
@@ -1299,7 +1334,8 @@ void publishLanSnapshot() {
   s.pool_connected=online;s.active=active;s.authorized=authorized;s.tx_failures=shareTxFailures;
   s.last_job_ms=lastJobAt?now-lastJobAt:0;s.last_hash_ms=m.lastHashAt?now-m.lastHashAt:0;s.pool_window_ms=poolRateWindowMs;
   s.mining_stack_free=miningTaskHandle?uxTaskGetStackHighWaterMark(miningTaskHandle):0;
-  portENTER_CRITICAL(&miningMux);s.matrix_ms=workerMatrixMs;s.matrix_count=workerMatrixCount;portEXIT_CRITICAL(&miningMux);
+  s.dual_requested=dualMiningEnabled.load();
+  portENTER_CRITICAL(&miningMux);s.matrix_ms=workerMatrixMs;s.matrix_count=workerMatrixCount;s.core0_hashes=workerCoreHashes[0];s.core1_hashes=workerCoreHashes[1];portEXIT_CRITICAL(&miningMux);
   LanDiagnostics::publish(s);
 }
 
@@ -1311,7 +1347,7 @@ bool eraseOwnerSettings() {
   const bool wifiCleared=esp_wifi_restore()==ESP_OK;
   WiFi.mode(WIFI_OFF);
   if(!wifiCleared || !LanDiagnostics::clearOwnerCredentials())return false;
-  const char *keys[]={"ssid","pass","wallet","worker","pool","port","poolpass","timezone"};
+  const char *keys[]={"ssid","pass","wallet","worker","pool","port","poolpass","timezone","global_id"};
   for(const char *key:keys)if(prefs.isKey(key) && !prefs.remove(key))return false;
   return prefs.remove("reset_pending");
 }
@@ -1427,10 +1463,13 @@ void setup() {
   // The pool labels workers from mining.authorize, NOT mining.subscribe.
   // Keep the configured base name intact in NVS and advertise version on every update.
   stratumWorker=worker+"-v" FW_VERSION;
-  SerialTrace::event("WORKER_ID\tconfigured=%s\tpool=%s",worker.c_str(),stratumWorker.c_str());
   poolHost=prefs.getString("pool","pool.pepepow.net");
   if(!poolHost.length())poolHost="pool.pepepow.net";
   poolPort=prefs.getUShort("port",39333);if(!poolPort)poolPort=39333;
+  const String globalId=prefs.getString("global_id","");
+  if(poolHost=="pool.pepepow.net" && poolPort==39333 && globalId.length()==32 && strspn(globalId.c_str(),"0123456789abcdef")==32)
+    stratumWorker=String("pepewclock-")+globalId+"-v" FW_VERSION;
+  SerialTrace::event("WORKER_ID\tconfigured=%s\tpool=%s",worker.c_str(),stratumWorker.c_str());
   poolPassword=prefs.getString("poolpass","x");if(!poolPassword.length())poolPassword="x";
   priceLock=xSemaphoreCreateMutex();
   // POSIX TZ sign is inverted: MSK-3 == UTC+03:00, no DST.

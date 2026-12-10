@@ -1,0 +1,23 @@
+name: PEPEW Global Network - live API probe
+on:
+  push:
+    branches: ['dev/v1.6.6-alpha.2']
+    paths:
+      - 'tools/global_network_stats.py'
+      - '.github/workflows/global-network-probe.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Verify live public data without retaining worker identifiers
+        run: |
+          python3 tests/test_global_network_stats.py
+          python3 tools/global_network_stats.py --output /tmp/network-stats.json
+          cat /tmp/network-stats.json

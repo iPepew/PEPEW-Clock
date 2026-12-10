@@ -22,6 +22,8 @@ enum Mode : uint8_t { OFF=0, ECO=1, NORMAL=2, DEBUG=3 };
 struct Snapshot {
   double uptime_s, local_hps, pool_mhs, accepted_wire_diff_sum, rejected_wire_diff_sum, wire_diff;
   uint64_t hashes, ack_latency_sum_ms;
+  uint64_t core0_hashes, core1_hashes;
+  bool dual_requested;
   double benchmark_hps, reference_hps;
   uint64_t bench_prepare_us, bench_first_us, bench_matrix_us, bench_final_us;
   uint32_t found, submitted, accepted, rejected, stale, queue_dropped, queue_depth;
@@ -285,7 +287,7 @@ inline void sendSnapshot(WebServer &server,bool download) {
     "\"ack_count\":%lu,\"ack_latency_sum_ms\":%llu,\"wire_diff\":%.12g,\"gap_ms\":%lu,\"pace\":\"%s\",\"rssi_dbm\":%ld,"
     "\"heap_free\":%lu,\"heap_min\":%lu,\"psram_free\":%lu,\"max_alloc\":%lu,\"reconnects\":%lu,\"wifi_reconnects\":%lu,"
     "\"notify_clean\":%lu,\"notify_keep\":%lu,\"reset_reason\":%lu,\"pool_connected\":%s,\"active\":%s,\"authorized\":%s,"
-    "\"matrix_ms\":%lu,\"matrix_count\":%lu,\"tx_failures\":%lu,\"last_job_ms\":%lu,\"last_hash_ms\":%lu,\"mining_stack_free\":%lu,\"pool_window_ms\":%lu,\"benchmark_hps\":%.5f,\"reference_hps\":%.5f,\"bench_prepare_us\":%llu,\"bench_first_us\":%llu,\"bench_matrix_us\":%llu,\"bench_final_us\":%llu}",
+    "\"matrix_ms\":%lu,\"matrix_count\":%lu,\"tx_failures\":%lu,\"last_job_ms\":%lu,\"last_hash_ms\":%lu,\"mining_stack_free\":%lu,\"pool_window_ms\":%lu,\"benchmark_hps\":%.5f,\"reference_hps\":%.5f,\"bench_prepare_us\":%llu,\"bench_first_us\":%llu,\"bench_matrix_us\":%llu,\"bench_final_us\":%llu,\"core0_hashes\":%llu,\"core1_hashes\":%llu,\"dual_requested\":%s}",
     deviceId.c_str(),bootId.c_str(),fw.c_str(),profile.c_str(),modeName(mode.load()),s.uptime_s,(unsigned long)s.cpu_mhz,s.local_hps,s.pool_mhs,(unsigned long long)s.hashes,
     (unsigned long)s.found,(unsigned long)s.submitted,(unsigned long)s.accepted,(unsigned long)s.rejected,s.accepted_wire_diff_sum,s.rejected_wire_diff_sum,
     (unsigned long)s.stale,(unsigned long)s.queue_dropped,(unsigned long)s.queue_depth,(unsigned long)s.ack_timeouts,(unsigned long)s.unmatched_acks,(unsigned long)s.abandoned,(unsigned long)s.inflight,
@@ -293,7 +295,8 @@ inline void sendSnapshot(WebServer &server,bool download) {
     (unsigned long)s.heap_free,(unsigned long)s.heap_min,(unsigned long)s.psram_free,(unsigned long)s.max_alloc,(unsigned long)s.reconnects,(unsigned long)s.wifi_reconnects,
     (unsigned long)s.notify_clean,(unsigned long)s.notify_keep,(unsigned long)s.reset_reason,s.pool_connected?"true":"false",s.active?"true":"false",s.authorized?"true":"false",
     (unsigned long)s.matrix_ms,(unsigned long)s.matrix_count,(unsigned long)s.tx_failures,(unsigned long)s.last_job_ms,(unsigned long)s.last_hash_ms,(unsigned long)s.mining_stack_free,(unsigned long)s.pool_window_ms,s.benchmark_hps,s.reference_hps,
-    (unsigned long long)s.bench_prepare_us,(unsigned long long)s.bench_first_us,(unsigned long long)s.bench_matrix_us,(unsigned long long)s.bench_final_us);
+    (unsigned long long)s.bench_prepare_us,(unsigned long long)s.bench_first_us,(unsigned long long)s.bench_matrix_us,(unsigned long long)s.bench_final_us,
+    (unsigned long long)s.core0_hashes,(unsigned long long)s.core1_hashes,s.dual_requested?"true":"false");
   if(len<0 || (size_t)len>=sizeof(json)){server.send(500,"text/plain","Snapshot too large");return;}
   if(download)server.sendHeader("Content-Disposition","attachment; filename=pepew-device-statistics.json");
   server.send(200,"application/json",json);

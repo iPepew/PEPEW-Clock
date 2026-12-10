@@ -12,7 +12,7 @@ checks={
  'OTA module linked': '#include "clock_ota.h"' in s and 'clockOtaStart();' in s,
  'Icons retained': '#include "pepew_icons.h"' in s and (Path(__file__).resolve().parent.parent/'PEPEWMiner'/'pepew_icons.h').exists(),
  '30-second true hashrate': 'RATE_BUCKETS=30' in s and 'const uint64_t completed=readMinerSnapshot().hashes' in s,
- 'Mining worker isolated': 'xTaskCreatePinnedToCore(miningTask' in s and 'void miningTask(void*)' in s,
+ 'Mining worker isolated': 'xTaskCreatePinnedToCore(miningTask' in s and 'void miningTask(void *arg)' in s,
  'Work copied under lock': 'snapshot=sharedWork' in s and 'memcpy(sharedWork.header,header,76)' in s,
  'Async nonblocking share queue': 'xQueueSend(shareQueue,&candidate,0)' in s and 'xQueueReceive(shareQueue,&candidate,0)' in s,
  'Job generation matching': 'candidate.generation!=activeGeneration()' in s,
