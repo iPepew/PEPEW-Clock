@@ -148,7 +148,7 @@ inline bool localAdminRequest(){
 inline bool cookieSession(){
   if(sessionToken.length()!=32 || sessionPeer!=(uint32_t)management->client().remoteIP())return false;
   const uint32_t now=millis();
-  if(now-sessionSeen>=1800000U || now-sessionBorn>=28800000U)return false;
+  if(now-sessionSeen>=1800000U || now-sessionBorn>=28800000U){sessionToken="";csrf="";return false;}
   String cookies=management->header("Cookie");if(cookies.length()>1024)return false;
   while(cookies.length()){
     int sep=cookies.indexOf(';');String part=sep<0?cookies:cookies.substring(0,sep);part.trim();
@@ -405,6 +405,7 @@ inline void task(void*) {
       metrics=new(std::nothrow) WebServer(8080);
       if(metrics){metrics->collectHeaders(keys,1);metrics->on("/api/v1/metrics",HTTP_GET,serveMetrics);metrics->begin();}
     }
+    if(sessionToken.length() && (millis()-sessionSeen>=1800000U || millis()-sessionBorn>=28800000U)){sessionToken="";csrf="";}
     if(management)management->handleClient();
     if(metrics && mode.load()!=OFF)metrics->handleClient();
     vTaskDelay(pdMS_TO_TICKS(10));

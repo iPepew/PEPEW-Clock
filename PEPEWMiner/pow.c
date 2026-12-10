@@ -195,7 +195,7 @@ static void ConvertBytesToUint32Array(uint32_t *H, const uint8_t *bytes) {
 }
 
 static void HoohashMatrixMultiplication(double mat[64][64], const uint8_t *hashBytes, uint8_t *output, uint64_t nonce,
-                                        pow_clock_us_fn clock_us, pow_profile_sample *sample, uint64_t matrix_start, int reference) {
+                                        pow_clock_us_fn clock_us, pow_profile_sample *sample, uint64_t matrix_start, int reference,const double *linear_cache) {
     uint8_t scaledValues[32] = {0};
     uint8_t vector[64] = {0};
     double product[64] = {0};
@@ -248,7 +248,7 @@ static void HoohashMatrixMultiplication(double mat[64][64], const uint8_t *hashB
                     const double input = mat[i][j] * hashXor * v[j] + nonceMod;
                     acc += SafeComplexTransform(input) * v[j] * multiplier;
                 } else {
-                    acc += mat[i][j] * divider * v[j];
+                    acc += (linear_cache ? linear_cache[i*64+j] : mat[i][j] * divider) * v[j];
                 }
                 small = pow_small_fraction(acc);
             }
@@ -286,15 +286,23 @@ static void hash_bytes(const uint8_t *data, size_t len, uint8_t out[32]) {
     blake3_hasher_update(&h, data, len);
     blake3_hasher_finalize(&h, out, 32);
 }
-void pow_context_prepare(pow_context *ctx,const uint8_t prefix[76]) {
+void pow_context_prepare_cached(pow_context *ctx,const uint8_t prefix[76],double *cache) {
     uint8_t seed[32];
     memcpy(ctx->header, prefix, 76);
     memset(ctx->header + 76, 0, 4);
     hash_bytes(ctx->header, 80, seed);
     generateHoohashMatrix(seed, ctx->matrix);
+    ctx->linear_cache=cache;
+    if(cache)for(int i=0;i<64;++i)for(int j=0;j<64;++j)cache[i*64+j]=ctx->matrix[i][j]*0.0001;
     memset(&ctx->prefix_state,0,sizeof(ctx->prefix_state));
     blake3_hasher_init(&ctx->prefix_state);
     blake3_hasher_update(&ctx->prefix_state,ctx->header,76);
+}
+void pow_context_prepare(pow_context *ctx,const uint8_t prefix[76]) {
+    pow_context_prepare_cached(ctx,prefix,NULL);
+}
+void pow_prepare_cached(const uint8_t prefix[76],double *cache) {
+    pow_context_prepare_cached(&default_context,prefix,cache);
 }
 void pow_prepare(const uint8_t prefix[76]) {
     pow_context_prepare(&default_context,prefix);
@@ -312,7 +320,7 @@ static void pow_nonce_impl(pow_context *ctx,uint32_t nonce, uint8_t digest[32],
     }
     const uint64_t matrix_start = sample ? clock_us() : 0;
     if (sample) sample->first_blake3_us = matrix_start - first_start;
-    HoohashMatrixMultiplication(ctx->matrix, first, raw, nonce, clock_us, sample, matrix_start, reference);
+    HoohashMatrixMultiplication(ctx->matrix, first, raw, nonce, clock_us, sample, matrix_start, reference,ctx->linear_cache);
     memcpy(digest, raw, 32);
 }
 void pow_context_nonce(pow_context *ctx,uint32_t nonce,uint8_t digest[32]) {

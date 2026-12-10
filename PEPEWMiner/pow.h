@@ -9,8 +9,12 @@ typedef struct {
     double matrix[64][64];
     uint8_t header[80];
     blake3_hasher prefix_state;
+    double *linear_cache;
 } pow_context;
 void pow_context_prepare(pow_context *ctx,const uint8_t prefix[76]);
+// Optional caller-owned 4096-double cache, disjoint from context and other workers.
+void pow_context_prepare_cached(pow_context *ctx,const uint8_t prefix[76],double *cache);
+void pow_prepare_cached(const uint8_t prefix[76],double *cache);
 void pow_context_nonce(pow_context *ctx,uint32_t nonce,uint8_t digest[32]);
 void pow_prepare(const uint8_t prefix[76]);
 void pow_nonce(uint32_t nonce, uint8_t digest[32]);

@@ -132,6 +132,8 @@ static TaskHandle_t miningTaskHandle=nullptr;
 static TaskHandle_t secondMiningTaskHandle=nullptr;
 static std::atomic<bool> dualMiningEnabled{false};
 static bool dualWanted=true;
+static std::atomic<bool> dualRetire{false},dualRetired{false};
+static double *primaryLinearCache=nullptr;
 static uint32_t dualEnabledAt=0;
 static uint32_t workerCoreLastHash[2]={0,0};
 static uint64_t workerCoreHashes[2]={0,0};
@@ -165,6 +167,7 @@ bool otaTransferHook(bool start) {
     return true;
   }
   dualMiningEnabled.store(false); // quiesce secondary during OTA; loop may resume after abort
+  dualRetire.store(true);
   otaTransferRequested=true;
   const uint32_t began=millis();
   while(millis()-began<18000UL) {
@@ -198,6 +201,9 @@ void miningTask(void *arg) {
   uint8_t targetLocal[32]={};uint8_t headerLocal[76]={};
   uint32_t batch=0;
   for(;;) {
+    if(secondary && dualRetire.load()){
+      heap_caps_free(context);dualRetired.store(true);vTaskDelete(nullptr);return;
+    }
     WorkSnapshot snapshot;
     portENTER_CRITICAL(&miningMux);
     snapshot=sharedWork;
@@ -208,6 +214,7 @@ void miningTask(void *arg) {
       memcpy(targetLocal,snapshot.target,32);
       uint32_t start=millis();
       if(secondary)pow_context_prepare(context,headerLocal);
+      else if(primaryLinearCache)pow_prepare_cached(headerLocal,primaryLinearCache);
       else pow_prepare(headerLocal); // exclusive primary worker context after boot.
       portENTER_CRITICAL(&miningMux);
       workerMatrixMs=millis()-start;++workerMatrixCount;
@@ -335,6 +342,8 @@ void logShareFlow() {
 // Main-loop owned controller. Keep Wi-Fi, TLS and LAN headroom.
 static bool tryEnableDual(){
   if(dualMiningEnabled.load())return true;
+  if(dualRetired.exchange(false)){secondMiningTaskHandle=nullptr;dualRetire.store(false);}
+  if(dualRetire.load() && secondMiningTaskHandle)return false;
   if(!dualWanted || !healthy || !miningTaskHandle || configure || otaTransferRequested || !online || !authorized || !active)return false;
   const size_t internal=heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT);
   if(internal<(secondMiningTaskHandle?85000U:100000U))return false;
@@ -342,10 +351,12 @@ static bool tryEnableDual(){
     if(ESP.getFreePsram()<sizeof(pow_context)+65536U)return false;
     pow_context *ctx=static_cast<pow_context*>(heap_caps_malloc(sizeof(pow_context),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
     if(!ctx)return false;
+    dualRetire.store(false);dualRetired.store(false);
     if(xTaskCreatePinnedToCore(miningTask,"hoohash_core0",12288,ctx,1,&secondMiningTaskHandle,0)!=pdPASS){
       heap_caps_free(ctx);secondMiningTaskHandle=nullptr;return false;
     }
   }
+  if(otaTransferRequested){dualRetire.store(true);return false;}
   dualEnabledAt=millis();dualMiningEnabled.store(true);
   SerialTrace::event("MINER_MODE\trequested=DUAL result=enabled");return true;
 }
@@ -357,7 +368,7 @@ void serialCommand(const char *cmd) {
   } else if(!strcmp(cmd,"FLOW")) {
     logShareFlow();
   } else if(!strcmp(cmd,"MINER SINGLE")) {
-    dualWanted=false;dualMiningEnabled.store(false);prefs.putBool("dual_off",true);
+    dualWanted=false;dualMiningEnabled.store(false);dualRetire.store(true);prefs.putBool("dual_off",true);
     SerialTrace::event("MINER_MODE\trequested=SINGLE");
   } else if(!strcmp(cmd,"MINER DUAL")) {
     dualWanted=true;prefs.putBool("dual_off",false);
@@ -1365,10 +1376,33 @@ static uint64_t benchmarkClockUs() {return (uint64_t)esp_timer_get_time();}
 // Run before the mining worker exists: the
 // current PoW context is not reentrant. No network, shares or meter updates.
 static bool runOfflineBenchmark() {
+  if(ESP.getFreePsram()>=4096U*sizeof(double)+131072U){
+    double *cache=static_cast<double*>(heap_caps_malloc(4096U*sizeof(double),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
+    if(cache){
+      uint8_t expected[16][32];uint64_t plain=0,cached=0;
+      for(unsigned pass=0;pass<2;++pass){
+        for(unsigned option=0;option<2;++option){
+          const bool useCache=(option^pass)!=0;
+          if(useCache)pow_prepare_cached(chainHeader,cache);else pow_prepare(chainHeader);
+          for(unsigned n=0;n<8;++n){
+            uint8_t digest[32];const unsigned nonce=pass*8+n;const uint64_t start=benchmarkClockUs();
+            pow_nonce(nonce,digest);const uint64_t elapsed=benchmarkClockUs()-start;
+            if(useCache)cached+=elapsed;else plain+=elapsed;
+            if(option==0)memcpy(expected[nonce],digest,32);
+            else if(memcmp(expected[nonce],digest,32)!=0){pow_prepare(chainHeader);heap_caps_free(cache);return false;}
+            if((n&3U)==3U)delay(1);
+          }
+        }
+      }
+      if(cached && (double)plain/(double)cached>1.05)primaryLinearCache=cache;
+      else {pow_prepare(chainHeader);heap_caps_free(cache);}
+      SerialTrace::event("MATRIX_CACHE\tplain_us=%llu cached_us=%llu enabled=%u",(unsigned long long)plain,(unsigned long long)cached,(unsigned)(primaryLinearCache!=nullptr));
+    }
+  }
   const uint32_t samples=32;
   uint64_t rawUs=0, referenceUs=0, firstUs=0, matrixUs=0, finalUs=0;
   const uint64_t prepareStart=benchmarkClockUs();
-  pow_prepare(chainHeader);
+  if(primaryLinearCache)pow_prepare_cached(chainHeader,primaryLinearCache);else pow_prepare(chainHeader);
   const uint64_t prepareUs=benchmarkClockUs()-prepareStart;
   const uint64_t wallStart=benchmarkClockUs();
   for(uint32_t nonce=0;nonce<samples;++nonce) {
@@ -1525,6 +1559,8 @@ void loop() {
   if(otaTransferRequested) {
     LanDiagnostics::pause(true);
     if(!LanDiagnostics::isStopped()){delay(10);return;}
+    if(dualRetired.exchange(false)){secondMiningTaskHandle=nullptr;}
+    if(secondMiningTaskHandle){delay(10);return;} // release secondary context and task before TLS
     if(!otaTransferReady) {
       bootQrFinished=true;
       drop("OTA firmware transfer");
@@ -1580,11 +1616,12 @@ void loop() {
   static uint32_t lastDualCheck=0;
   if(now-lastDualCheck>=5000U){
     lastDualCheck=now;
+    if(dualRetired.exchange(false)){secondMiningTaskHandle=nullptr;dualRetire.store(false);}
     if(dualMiningEnabled.load()){
       uint32_t last0;portENTER_CRITICAL(&miningMux);last0=workerCoreLastHash[0];portEXIT_CRITICAL(&miningMux);
       if(heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)<65000U ||
          (active && authorized && online && now-dualEnabledAt>=30000U && (!last0 || now-last0>=30000U))){
-        dualWanted=false;dualMiningEnabled.store(false);
+        dualWanted=false;dualMiningEnabled.store(false);dualRetire.store(true);
         SerialTrace::event("MINER_MODE\tresult=SINGLE_AUTO_FALLBACK");
       }
     }else if(dualWanted)tryEnableDual();

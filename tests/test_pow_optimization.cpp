@@ -32,11 +32,12 @@ int main() {
     using clock=std::chrono::steady_clock;
     uint64_t baseline_ns=0, optimized_ns=0;
     unsigned tested=0;
+    static double cache[4096];
     const uint32_t edges[]={0,1,255,256,0x339d6da9U,0x7fffffffU,0xfffffffeU,0xffffffffU};
     for(unsigned job=0;job<100;++job) {
         uint8_t prefix[76];std::memcpy(prefix,chainHeader,sizeof(prefix));
         if(job)for(auto &b:prefix)b=uint8_t(random32());
-        pow164_prepare(prefix);pow_prepare(prefix);
+        pow164_prepare(prefix);if(job&1U)pow_prepare_cached(prefix,cache);else pow_prepare(prefix);
         for(unsigned i=0;i<1000;++i) {
             const uint32_t nonce=i<sizeof(edges)/sizeof(edges[0])?edges[i]:random32();
             uint8_t a[32],b[32];
