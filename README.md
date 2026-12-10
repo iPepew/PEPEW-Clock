@@ -143,3 +143,13 @@ OTA использует подпись манифеста ECDSA P-256, конт
 
 Прошивка распространяется по [GPL-3.0](LICENSE) с сохранением уведомлений сторонних компонентов; см. [лицензии](licenses/) и условия каждого набора графических ресурсов. Порядок сообщения об уязвимостях описан в [SECURITY.md](SECURITY.md).
 
+
+## Global Network / Глобальная статистика
+
+![PEPEW Global Network daily snapshot](https://raw.githubusercontent.com/iPepew/PEPEW-Clock/network-stats/stats/network-stats.svg)
+
+[Daily aggregate JSON](https://github.com/iPepew/PEPEW-Clock/blob/network-stats/stats/network-stats.json) · [Daily history](https://github.com/iPepew/PEPEW-Clock/blob/network-stats/stats/history.json)
+
+Voluntary Edison PPLNS participants only; sampled once daily from public pool data, not a worldwide census or physical ESP32 speed. No additional device telemetry. Failed or stale pool reads leave the previous timestamped sample unchanged. GitHub image caching may delay display.
+
+Только добровольные участники Edison PPLNS; один снимок в сутки, а не число всех устройств мира или физическая скорость ESP32. Дополнительных запросов от часов нет. При недоступности API сохраняется предыдущий снимок с датой. Кэш GitHub может задерживать отображение.
