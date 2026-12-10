@@ -14,6 +14,7 @@
 #include <new>
 #include "network_guard.h"
 #include "web_theme.h"
+#include "web_panel.h"
 #include "pepew_timezone.h"
 
 namespace LanDiagnostics {
@@ -125,7 +126,7 @@ inline void headers(WebServer &s) {
   s.sendHeader("X-Content-Type-Options","nosniff");
   s.sendHeader("X-Frame-Options","DENY");
   s.sendHeader("Referrer-Policy","no-referrer");
-  s.sendHeader("Content-Security-Policy","default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
+  s.sendHeader("Content-Security-Policy","default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
 }
 inline String escapeHtml(String s) {
   s.replace("&","&amp;");s.replace("<","&lt;");s.replace(">","&gt;");
@@ -146,12 +147,13 @@ inline void serveHome() {
   Snapshot s={};const bool ready=xQueuePeek(snapshots,&s,0)==pdTRUE;
   String html;html.reserve(3600);
   html=pepewPage("PEPEW Clock Local Access",fw.c_str());
-  html+=F("<p class='sub'>Local Access</p><nav><a href='#overview'>Overview</a><a href='#settings'>Settings</a><a href='#diagnostics'>Monitoring</a><a href='#system'>System</a></nav><section id='overview'><h2>Overview</h2>");
+  html+=F("<p class='sub'>Local Access</p><nav aria-label='Sections'><a href='#overview' aria-current='location'>Overview</a><a href='#settings'>Settings</a><a href='#diagnostics'>Monitoring</a><a href='#system'>System</a></nav><section id='overview'><h2>Overview</h2>");
   if(ready) {
-    html+=F("<dl><dt>Estimated pool rate</dt><dd>");html+=String(s.pool_mhs,3);html+=F(" MH/s</dd><dt>Physical rate</dt><dd>");
-    html+=String(s.local_hps,2);html+=F(" H/s</dd><dt>Accepted / Rejected</dt><dd>");html+=String(s.accepted);html+=" / ";html+=String(s.rejected);
-    html+=F("</dd><dt>Uptime (seconds)</dt><dd>");html+=String(s.uptime_s,0);html+=F("</dd><dt>Pool connected</dt><dd>");html+=(s.pool_connected?"Yes":"No");html+="</dd></dl>";
-  } else html+=F("<p>Waiting for first snapshot.</p>");
+    html+=F("<dl><dt>Estimated pool rate</dt><dd id='poolrate'>");html+=String(s.pool_mhs,3);html+=F(" MH/s</dd><dt>Physical rate</dt><dd id='physicalrate'>");
+    html+=String(s.local_hps,2);html+=F(" H/s</dd><dt>Accepted / Rejected</dt><dd id='shares'>");html+=String(s.accepted);html+=" / ";html+=String(s.rejected);
+    html+=F("</dd><dt>Uptime</dt><dd id='uptime'>");html+=String(s.uptime_s,0);html+=F("</dd><dt>Pool connected</dt><dd id='connected'>");html+=(s.pool_connected?"Yes":"No");html+="</dd></dl>";
+  } else html+=F("<dl><dt>Estimated pool rate</dt><dd id='poolrate'>--</dd><dt>Physical rate</dt><dd id='physicalrate'>--</dd><dt>Accepted / Rejected</dt><dd id='shares'>--</dd><dt>Uptime</dt><dd id='uptime'>--</dd><dt>Pool connected</dt><dd id='connected'>--</dd></dl>");
+  html+=F("<p id='live-status' role='status'>Snapshot</p><p><a href='/snapshot.json?download=1'>Download device statistics (JSON)</a></p><script src='/panel.js' defer></script>");
   html+=F("</section><section id='settings'><h2>Settings (read only)</h2><dl><dt>Wi-Fi</dt><dd>");
   html+=escapeHtml(networkName);html+=F("</dd><dt>Wallet</dt><dd>");html+=escapeHtml(walletAddress);
   html+=F("</dd><dt>Pool</dt><dd>");html+=escapeHtml(poolName);html+=":";html+=String(stratumPort);
@@ -266,13 +268,8 @@ inline void resetConfirm(){
   resetNonce="";localMessage(202,"Factory Reset requested","The device will erase personal settings and restart. Wait for the Smart Setup screen on the display.");
   resetRequested.store(true);
 }
-inline void serveMetrics() {
-  headers(*metrics);
-  if(!localRequest(*metrics,8080) || mode.load()==OFF){metrics->send(403,"text/plain","Unavailable");return;}
-  if(!sameSecret(metrics->header("Authorization"),String("Bearer ")+apiToken)){metrics->send(401,"text/plain","Unauthorized");return;}
-  static uint32_t last=0;static bool seen=false;const uint32_t now=millis();
-  if(seen && now-last<500){metrics->send(429,"text/plain","Rate limited");return;}last=now;seen=true;
-  Snapshot s={};if(xQueuePeek(snapshots,&s,0)!=pdTRUE){metrics->send(503,"text/plain","Snapshot not ready");return;}
+inline void sendSnapshot(WebServer &server,bool download) {
+  Snapshot s={};if(xQueuePeek(snapshots,&s,0)!=pdTRUE){server.send(503,"text/plain","Snapshot not ready");return;}
   // All strings here are fixed firmware/profile labels or hex identifiers. No user credentials.
   char json[2400];
   const int len=snprintf(json,sizeof(json),
@@ -291,9 +288,30 @@ inline void serveMetrics() {
     (unsigned long)s.heap_free,(unsigned long)s.heap_min,(unsigned long)s.psram_free,(unsigned long)s.max_alloc,(unsigned long)s.reconnects,(unsigned long)s.wifi_reconnects,
     (unsigned long)s.notify_clean,(unsigned long)s.notify_keep,(unsigned long)s.reset_reason,s.pool_connected?"true":"false",s.active?"true":"false",s.authorized?"true":"false",
     (unsigned long)s.matrix_ms,(unsigned long)s.matrix_count,(unsigned long)s.tx_failures,(unsigned long)s.last_job_ms,(unsigned long)s.last_hash_ms,(unsigned long)s.mining_stack_free,(unsigned long)s.pool_window_ms);
-  if(len<0 || (size_t)len>=sizeof(json)){metrics->send(500,"text/plain","Snapshot too large");return;}
-  metrics->send(200,"application/json",json);
+  if(len<0 || (size_t)len>=sizeof(json)){server.send(500,"text/plain","Snapshot too large");return;}
+  if(download)server.sendHeader("Content-Disposition","attachment; filename=pepew-device-statistics.json");
+  server.send(200,"application/json",json);
 }
+
+inline void serveAdminSnapshot(){
+  if(!adminAccess())return;
+  static uint32_t last=0;static bool seen=false;const uint32_t now=millis();
+  if(seen && now-last<1000U){management->send(429,"text/plain","Rate limited");return;}last=now;seen=true;
+  sendSnapshot(*management,management->arg("download")=="1");
+}
+inline void panelScript(){
+  if(!adminAccess())return;
+  management->send(200,"application/javascript",FPSTR(PEPEW_PANEL_JS));
+}
+inline void serveMetrics() {
+  headers(*metrics);
+  if(!localRequest(*metrics,8080) || mode.load()==OFF){metrics->send(403,"text/plain","Unavailable");return;}
+  if(!sameSecret(metrics->header("Authorization"),String("Bearer ")+apiToken)){metrics->send(401,"text/plain","Unauthorized");return;}
+  static uint32_t last=0;static bool seen=false;const uint32_t now=millis();
+  if(seen && now-last<500){metrics->send(429,"text/plain","Rate limited");return;}last=now;seen=true;
+  sendSnapshot(*metrics,false);
+}
+
 inline void closeServer(WebServer *&server) {
   if(server){server->stop();delete server;server=nullptr;}
 }
@@ -310,7 +328,7 @@ inline void task(void*) {
     }
     if(!management){
       management=new(std::nothrow) WebServer(80);
-      if(management){management->collectHeaders(keys,1);management->on("/",HTTP_GET,serveHome);management->on("/diagnostics",HTTP_POST,saveMode);management->on("/timezone",HTTP_GET,timezonePage);management->on("/timezone",HTTP_POST,saveTimezone);management->on("/timezone.js",HTTP_GET,timezoneScript);management->on("/setup",HTTP_POST,openSetup);management->on("/setup/confirm",HTTP_POST,confirmSetup);management->on("/key",HTTP_POST,viewKey);management->on("/key/rotate",HTTP_POST,rotateKey);management->on("/reset",HTTP_POST,resetWarning);management->on("/reset/review",HTTP_POST,resetReview);management->on("/reset/confirm",HTTP_POST,resetConfirm);management->begin();}
+      if(management){management->collectHeaders(keys,1);management->on("/",HTTP_GET,serveHome);management->on("/snapshot.json",HTTP_GET,serveAdminSnapshot);management->on("/panel.js",HTTP_GET,panelScript);management->on("/diagnostics",HTTP_POST,saveMode);management->on("/timezone",HTTP_GET,timezonePage);management->on("/timezone",HTTP_POST,saveTimezone);management->on("/timezone.js",HTTP_GET,timezoneScript);management->on("/setup",HTTP_POST,openSetup);management->on("/setup/confirm",HTTP_POST,confirmSetup);management->on("/key",HTTP_POST,viewKey);management->on("/key/rotate",HTTP_POST,rotateKey);management->on("/reset",HTTP_POST,resetWarning);management->on("/reset/review",HTTP_POST,resetReview);management->on("/reset/confirm",HTTP_POST,resetConfirm);management->begin();}
     }
     if(mode.load()==OFF)closeServer(metrics);
     else if(!metrics){

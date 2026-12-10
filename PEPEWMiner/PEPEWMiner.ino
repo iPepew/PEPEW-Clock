@@ -1,4 +1,4 @@
-// PEPEW Clock 1.6.5 performance update — ESP32-S3 N16R8 + 2.8" ILI9341 320x240
+// PEPEW Clock 1.6.6 development candidate — ESP32-S3 N16R8 + 2.8" ILI9341 320x240
 // Based on the PEPEW Miner v1.2 working Stratum/HooHash experimental source.
 // GPL-3.0-or-later. Preserve existing license notices; release via signed OTA only.
 #include <Arduino.h>
@@ -30,6 +30,7 @@
 #include "network_guard.h"
 #include "lan_diagnostics.h"
 #include "pool_rate_window.h"
+#include "stratum_recovery.h"
 #include "web_theme.h"
 #include "pepew_qr.h"
 #include "pepew_timezone.h"
@@ -39,7 +40,7 @@
 #include <esp_heap_caps.h>
 #include <ctype.h>
 
-#define FW_VERSION "1.6.5"
+#define FW_VERSION "1.6.6"
 #define PEPEW_BENCHMARK_BUILD FW_VERSION
 // The WORKING wiring verified with v1.4.x. DO NOT use the old v1.2 ZIP pin order.
 #define TFT_CS   10
@@ -106,6 +107,7 @@ uint32_t submitMinGapMs=SHARE_MIN_GAP_FLOOR_MS;
 uint32_t shareTxFailures=0, shareAckCount=0;
 uint64_t totalAckLagMs=0;
 uint8_t replySuccessStreak=0;
+uint32_t lastMatchedAckAt=0;
 OutstandingShare outstanding[MAX_OUTSTANDING_SHARES] = {};
 uint8_t pendingCount = 0;
 uint32_t lastSubmitAt=0, lastReplyAt=0, lastJobAt=0;
@@ -883,7 +885,7 @@ void drop(const char *reason) {
   // Preserve adaptive pacing through reconnects. Previous versions reset it
   // immediately, cancelling every backoff adjustment after an ACK timeout.
   replySuccessStreak=0;
-  lastSubmitAt=0;sessionConnectedAt=0;
+  lastSubmitAt=0;sessionConnectedAt=0;lastMatchedAckAt=0;
   // Do NOT zero the hashrate meter on a network event. Its real-hash
   // 30s window naturally decays while the mining worker is paused.
   nextDiff=jobDiff=0;line="";extra1="";extra2="";
@@ -993,8 +995,10 @@ void message(cJSON *root) {
     totalAckLagMs+=elapsed;shareAckCount++;
     SerialTrace::event("ACK_LATENCY\tid=%lu\tms=%lu",
       (unsigned long)id,(unsigned long)elapsed);
-    clearOutstanding(index);consecutiveReplyTimeouts=0;
-    if(++replySuccessStreak>=12) {
+    clearOutstanding(index);consecutiveReplyTimeouts=0;lastMatchedAckAt=millis();
+    // Recover pacing after four consecutive positive ACKs, never after rejects.
+    if(!(ok&&cJSON_IsTrue(res)))replySuccessStreak=0;
+    else if(++replySuccessStreak>=4) {
       replySuccessStreak=0;
       if(submitMinGapMs>pacingFloorMs)
         submitMinGapMs=std::max(pacingFloorMs,submitMinGapMs-250U);
@@ -1065,6 +1069,9 @@ void runPool() {
     drop("Stratum silent after share ACK timeout");return;
   }
   if(consecutiveReplyTimeouts>=MAX_CONSECUTIVE_ACK_TIMEOUTS) {
+    // Fresh notifications alone are insufficient: require an actual recent
+    // matched ACK before keeping a partially responsive session alive.
+    if(pepewRecentAck(millis(),lastMatchedAckAt,sessionConnectedAt))return;
     Serial.printf("[POOL] %lu consecutive unanswered shares; reconnect; gap=%lums\n",
       (unsigned long)consecutiveReplyTimeouts,(unsigned long)submitMinGapMs);
     drop("Repeated Stratum share ACK timeouts; reconnect");return;
@@ -1073,6 +1080,13 @@ void runPool() {
 void flushFoundShares() {
   if(!shareQueue || !active || !authorized || !online)return;
   const uint32_t now=millis();
+  // Drain expired generations even while pacing or pending slots block TX.
+  // Only the loop consumes the queue; the mining worker only appends.
+  ShareCandidate head;
+  for(unsigned i=0;i<12 && xQueuePeek(shareQueue,&head,0)==pdTRUE;++i){
+    if(head.generation==activeGeneration())break;
+    if(xQueueReceive(shareQueue,&head,0)==pdTRUE)++staleCandidates;
+  }
   // Preserve valid queued candidates while pending slots or pacing limit submissions.
   if(pendingCount>=MAX_OUTSTANDING_SHARES)return;
   if(lastSubmitAt && now-lastSubmitAt<submitMinGapMs)return;
