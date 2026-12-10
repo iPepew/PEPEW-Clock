@@ -131,6 +131,9 @@ static QueueHandle_t shareQueue=nullptr;
 static TaskHandle_t miningTaskHandle=nullptr;
 static TaskHandle_t secondMiningTaskHandle=nullptr;
 static std::atomic<bool> dualMiningEnabled{false};
+static bool dualWanted=true;
+static uint32_t dualEnabledAt=0;
+static uint32_t workerCoreLastHash[2]={0,0};
 static uint64_t workerCoreHashes[2]={0,0};
 static uint64_t workerHashes=0;
 static uint32_t workerLastHashAt=0, workerFound=0, workerQueueDropped=0;
@@ -161,7 +164,7 @@ bool otaTransferHook(bool start) {
     otaTransferRequested=false;
     return true;
   }
-  dualMiningEnabled.store(false); // manual opt-in is required again after an OTA attempt
+  dualMiningEnabled.store(false); // quiesce secondary during OTA; loop may resume after abort
   otaTransferRequested=true;
   const uint32_t began=millis();
   while(millis()-began<18000UL) {
@@ -218,7 +221,7 @@ void miningTask(void *arg) {
     const bool found=(memcmp(digest,targetLocal,32)<=0);
     const uint32_t now=millis();
     portENTER_CRITICAL(&miningMux);
-    ++workerHashes;++workerCoreHashes[secondary?0:1];workerLastHashAt=now;if(found)++workerFound;
+    ++workerHashes;++workerCoreHashes[secondary?0:1];workerCoreLastHash[secondary?0:1]=now;workerLastHashAt=now;if(found)++workerFound;
     portEXIT_CRITICAL(&miningMux);
     if(found && shareQueue) {
       ShareCandidate candidate={seenGeneration,nonceToHash};
@@ -329,6 +332,23 @@ void logShareFlow() {
       (unsigned long)notifyClean,(unsigned long)notifyKeep);
 }
 
+// Main-loop owned controller. Keep Wi-Fi, TLS and LAN headroom.
+static bool tryEnableDual(){
+  if(dualMiningEnabled.load())return true;
+  if(!dualWanted || !healthy || !miningTaskHandle || configure || otaTransferRequested || !online || !authorized || !active)return false;
+  const size_t internal=heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT);
+  if(internal<(secondMiningTaskHandle?85000U:100000U))return false;
+  if(!secondMiningTaskHandle){
+    if(ESP.getFreePsram()<sizeof(pow_context)+65536U)return false;
+    pow_context *ctx=static_cast<pow_context*>(heap_caps_malloc(sizeof(pow_context),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
+    if(!ctx)return false;
+    if(xTaskCreatePinnedToCore(miningTask,"hoohash_core0",12288,ctx,1,&secondMiningTaskHandle,0)!=pdPASS){
+      heap_caps_free(ctx);secondMiningTaskHandle=nullptr;return false;
+    }
+  }
+  dualEnabledAt=millis();dualMiningEnabled.store(true);
+  SerialTrace::event("MINER_MODE\trequested=DUAL result=enabled");return true;
+}
 void serialCommand(const char *cmd) {
   if(!strcmp(cmd,"HELP")) {
     SerialTrace::event("COMMAND\thelp=HELP|STATUS|FLOW|PACE SAFE|PACE FAST|MINER SINGLE|MINER DUAL|DEVICE TFT|DEVICE HEADLESS|DEVICE STATUS|LOG NORMAL|LOG VERBOSE");
@@ -337,23 +357,11 @@ void serialCommand(const char *cmd) {
   } else if(!strcmp(cmd,"FLOW")) {
     logShareFlow();
   } else if(!strcmp(cmd,"MINER SINGLE")) {
-    dualMiningEnabled.store(false);
+    dualWanted=false;dualMiningEnabled.store(false);prefs.putBool("dual_off",true);
     SerialTrace::event("MINER_MODE\trequested=SINGLE");
   } else if(!strcmp(cmd,"MINER DUAL")) {
-    // Explicit USB experiment only. No NVS persistence and no automatic activation.
-    if(!healthy || !miningTaskHandle || configure || otaTransferRequested || ESP.getFreeHeap()<100000U || ESP.getFreePsram()<sizeof(pow_context)+65536U){
-      SerialTrace::event("MINER_MODE\trequested=DUAL result=refused_memory_or_state");return;
-    }
-    if(!secondMiningTaskHandle){
-      pow_context *ctx=static_cast<pow_context*>(heap_caps_malloc(sizeof(pow_context),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
-      if(!ctx){SerialTrace::event("MINER_MODE\trequested=DUAL result=allocation_failed");return;}
-      if(xTaskCreatePinnedToCore(miningTask,"hoohash_exp",12288,ctx,1,&secondMiningTaskHandle,0)!=pdPASS){
-        heap_caps_free(ctx);secondMiningTaskHandle=nullptr;
-        SerialTrace::event("MINER_MODE\trequested=DUAL result=task_failed");return;
-      }
-    }
-    dualMiningEnabled.store(true);
-    SerialTrace::event("MINER_MODE\trequested=DUAL result=experimental_enabled");
+    dualWanted=true;prefs.putBool("dual_off",false);
+    tryEnableDual();
   } else if(!strcmp(cmd,"PACE FAST")) {
     pacingFloorMs=1200U;pacingCeilMs=3000U;submitMinGapMs=pacingFloorMs;
     pacingFast=true;replySuccessStreak=0;
@@ -1347,7 +1355,7 @@ bool eraseOwnerSettings() {
   const bool wifiCleared=esp_wifi_restore()==ESP_OK;
   WiFi.mode(WIFI_OFF);
   if(!wifiCleared || !LanDiagnostics::clearOwnerCredentials())return false;
-  const char *keys[]={"ssid","pass","wallet","worker","pool","port","poolpass","timezone","global_id"};
+  const char *keys[]={"ssid","pass","wallet","worker","pool","port","poolpass","timezone","global_id","dual_off"};
   for(const char *key:keys)if(prefs.isKey(key) && !prefs.remove(key))return false;
   return prefs.remove("reset_pending");
 }
@@ -1405,7 +1413,7 @@ void setup() {
   SerialTrace::event("BOOT\tproduct=PEPEW_CLOCK firmware=%s serial=USB_CDC baud=115200",FW_VERSION);
   SerialTrace::event("HARDWARE\tchip=ESP32-S3 flashBytes=%u psramBytes=%u resetReason=%d cpuMhz=%u",
     ESP.getFlashChipSize(),ESP.getPsramSize(),(int)esp_reset_reason(),ESP.getCpuFreqMHz());
-  SerialTrace::event("MINING\tmethod=HooHash workerCore=1 ackTimeoutMs=9000 maxInflight=2 pacingMs=2500..5000");
+  SerialTrace::event("MINING\tmethod=HooHash workerCore=1+0_auto ackTimeoutMs=9000 maxInflight=2 pacingMs=2500..5000");
   if(!prefs.begin("pepew",false)) {
     SerialTrace::event("ERROR\tpreferences_open_failed; profile defaults to TFT compatible");
   }
@@ -1442,6 +1450,7 @@ void setup() {
     SerialTrace::event("FATAL\tselftest_failed=1");
     clockOtaFatalBootFailure();return;
   }
+  dualWanted=!prefs.getBool("dual_off",false);
   if(!runOfflineBenchmark()) {
     healthy=false;
     SerialTrace::event("FATAL\tbenchmark_validation_failed=1");
@@ -1568,6 +1577,18 @@ void loop() {
   runPool();
   flushFoundShares();
   uint32_t now=millis();
+  static uint32_t lastDualCheck=0;
+  if(now-lastDualCheck>=5000U){
+    lastDualCheck=now;
+    if(dualMiningEnabled.load()){
+      uint32_t last0;portENTER_CRITICAL(&miningMux);last0=workerCoreLastHash[0];portEXIT_CRITICAL(&miningMux);
+      if(heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)<65000U ||
+         (active && authorized && online && now-dualEnabledAt>=30000U && (!last0 || now-last0>=30000U))){
+        dualWanted=false;dualMiningEnabled.store(false);
+        SerialTrace::event("MINER_MODE\tresult=SINGLE_AUTO_FALLBACK");
+      }
+    }else if(dualWanted)tryEnableDual();
+  }
   updateRate();
   publishLanSnapshot();
   const MinerSnapshot probationSnapshot=readMinerSnapshot();

@@ -292,6 +292,9 @@ void pow_context_prepare(pow_context *ctx,const uint8_t prefix[76]) {
     memset(ctx->header + 76, 0, 4);
     hash_bytes(ctx->header, 80, seed);
     generateHoohashMatrix(seed, ctx->matrix);
+    memset(&ctx->prefix_state,0,sizeof(ctx->prefix_state));
+    blake3_hasher_init(&ctx->prefix_state);
+    blake3_hasher_update(&ctx->prefix_state,ctx->header,76);
 }
 void pow_prepare(const uint8_t prefix[76]) {
     pow_context_prepare(&default_context,prefix);
@@ -301,7 +304,12 @@ static void pow_nonce_impl(pow_context *ctx,uint32_t nonce, uint8_t digest[32],
     uint8_t first[32], raw[32];
     for (int i=0; i<4; i++) ctx->header[76+i]=(uint8_t)(nonce >> (8*i));
     const uint64_t first_start = sample ? clock_us() : 0;
-    hash_bytes(ctx->header, 80, first);
+    if(reference)hash_bytes(ctx->header,80,first);
+    else {
+        blake3_hasher state=ctx->prefix_state;
+        blake3_hasher_update(&state,ctx->header+76,4);
+        blake3_hasher_finalize(&state,first,32);
+    }
     const uint64_t matrix_start = sample ? clock_us() : 0;
     if (sample) sample->first_blake3_us = matrix_start - first_start;
     HoohashMatrixMultiplication(ctx->matrix, first, raw, nonce, clock_us, sample, matrix_start, reference);

@@ -61,6 +61,7 @@ async function refresh(){
   const ref=Number(s.reference_hps),opt=Number(s.benchmark_hps);
   if(ref>0&&opt>0)set('bench',ref.toFixed(2)+' / '+opt.toFixed(2)+' H/s ('+((opt/ref-1)*100).toFixed(2)+'%)');
   set('bench-stage','Matrix '+(Number(s.bench_matrix_us)/1000).toFixed(1)+' ms; BLAKE3 '+((Number(s.bench_first_us)+Number(s.bench_final_us))/1000).toFixed(1)+' ms; prepare '+(Number(s.bench_prepare_us)/1000).toFixed(1)+' ms');
+  set('core-mode',s.dual_requested?'Dual core':'Single core');set('core-count',s.core0_hashes+' / '+s.core1_hashes);
   plot(s);
  }catch(e){set('live-status','Snapshot unavailable; retrying');}
  finally{clearTimeout(timeout);busy=false;}

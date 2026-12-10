@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include "blake3.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -7,6 +8,7 @@ extern "C" {
 typedef struct {
     double matrix[64][64];
     uint8_t header[80];
+    blake3_hasher prefix_state;
 } pow_context;
 void pow_context_prepare(pow_context *ctx,const uint8_t prefix[76]);
 void pow_context_nonce(pow_context *ctx,uint32_t nonce,uint8_t digest[32]);
