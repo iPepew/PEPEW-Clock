@@ -8,10 +8,16 @@ workflow=(root/'.github/workflows/auto-ota-stable.yml').read_text()
 assert 'LanDiagnostics::publish(s);' in src
 assert 'xQueueOverwrite(snapshots,&s)' in lan and 'xQueuePeek(snapshots,&s,0)' in lan
 assert 'xTaskCreatePinnedToCore(task,"lan_diag",12288,nullptr,1,nullptr,0)' in lan
-assert 'mode.load()==OFF)closeServer(metrics)' in lan
+assert 'WebServer(8080)' not in lan and '/api/v1/metrics' not in lan and 'WebServer(80)' in lan
+assert 'history.append(s)' in lan and 'xSemaphoreTake(historyLock,0)' in lan
+assert 'management->on("/history.csv",HTTP_GET,serveHistoryCsv)' in lan
+assert 'management->on("/history.jsonl",HTTP_GET,serveHistoryJsonl)' in lan
+assert 'management->on("/stratum-events.csv",HTTP_GET,serveStratumEvents)' in lan
+assert 'history.pin(range)' in lan and 'history.unpin()' in lan
 assert 'pepewLoginProof(' in lan and 'cookieSession()' in lan and 'loginNonce=""; // consume' in lan
 assert 'HttpOnly; SameSite=Strict' in lan and 'sessionPeer' in lan and 'requestAuthentication' not in lan
-assert 'sameSecret(supplied,csrf)' in lan and 'sameSecret(metrics->header("Authorization")' in lan
+assert 'sameSecret(supplied,csrf)' in lan and 'if(!verifiedPost())return;' in lan
+assert 'apiToken' not in lan and 'lantoken' not in src
 assert 's.hostHeader()' in lan and 'privateAddress(peer)' in lan
 assert 'LanDiagnostics::suspendForSetup()' in src and 'LanDiagnostics::pause(true)' in src
 formatter=lan[lan.index('inline int formatSnapshotJson'):lan.index('inline void sendSnapshot')]

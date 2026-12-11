@@ -20,13 +20,14 @@
 #include "web_panel.h"
 #include "web_login.h"
 #include "lan_auth_crypto.h"
+#include "lan_owner_record.h"
 #include "pepew_timezone.h"
 
 namespace LanDiagnostics {
 enum Mode : uint8_t { OFF=0, ECO=1, NORMAL=2, DEBUG=3 };
 struct Snapshot {
   double uptime_s, local_hps, pool_mhs, accepted_wire_diff_sum, rejected_wire_diff_sum, wire_diff;
-  uint64_t hashes, ack_latency_sum_ms;
+  uint64_t hashes, ack_latency_sum_ms, sample_unix_s;
   uint64_t core0_hashes, core1_hashes;
   bool dual_requested,dual_wanted;
   uint32_t dual_reason,dual_fallbacks,core0_found,core1_found,core0_accepted,core1_accepted;
@@ -73,10 +74,10 @@ static bool authFailed=false;
 static String loginNonce,sessionToken;
 static uint32_t loginNonceAt=0,loginPeer=0,sessionPeer=0,sessionBorn=0,sessionSeen=0;
 static std::atomic<uint32_t> pauseEpoch{0}, acknowledgedEpoch{0};
-static String adminPassword, apiToken, csrf, deviceId, bootId;
+static String adminPassword, csrf, deviceId, bootId;
 static String fw, profile, networkName, poolName, walletAddress, workerName, timezoneName;
 static uint16_t stratumPort=0;
-static WebServer *management=nullptr, *metrics=nullptr;
+static WebServer *management=nullptr;
 
 inline String randomHex() {
   char b[33];
@@ -84,33 +85,37 @@ inline String randomHex() {
     (unsigned long)esp_random(),(unsigned long)esp_random(),(unsigned long)esp_random());
   return String(b);
 }
-inline bool validCredentials(const String &password,const String &token) {
-  return password.length()>=8 && password.length()<=64 &&
-    pepewPrintable(password.c_str(),password.length()) && token.length()>=32 &&
-    token.length()<=64 && pepewSafeIdentifier(token.c_str(),token.length()) && password!=token;
-}
-inline bool loadCredentials(String &password,String &token) {
+inline bool loadCredentials(String &password) {
   Preferences p;if(!p.begin("pepewlan",true))return false;
-  const String creds=p.getString("auth","");p.end();
-  const int sep=creds.indexOf('\n');if(sep<0)return false;
-  password=creds.substring(0,sep);token=creds.substring(sep+1);return validCredentials(password,token);
+  const bool modern=p.isKey("owner_auth");const String value=p.getString(modern?"owner_auth":"auth","");p.end();
+  char decoded[65];const bool ok=pepewDecodeOwnerRecord(value.c_str(),value.length(),modern,decoded);
+  if(ok)password=decoded;memset(decoded,0,sizeof(decoded));return ok;
 }
-inline bool configureCredentials(const String &password,const String &token,bool disable) {
-  if(!disable && !password.length() && !token.length())return true;
-  String oldPass,oldToken;const bool existing=loadCredentials(oldPass,oldToken);
-  const String nextPass=password.length()?password:oldPass;
-  const String nextToken=token.length()?token:oldToken;
-  if(!disable && !validCredentials(nextPass,nextToken))return false;
+inline void migrateOwnerRecord(const String &password){
+  // Keep the legacy NVS entry untouched during automatic migration, allowing
+  // signed OTA rollback. No runtime use of its token. Explicit credential
+  // changes disable the old entry to avoid re-enabling obsolete access.
+  Preferences p;if(!p.begin("pepewlan",false))return;
+  if(!p.isKey("owner_auth")){const String value=String("P:")+password;p.putString("owner_auth",value);}
+  p.end();
+}
+inline bool configureCredentials(const String &password,bool disable) {
+  if(!disable && !password.length())return true;
+  if(!disable && !pepewOwnerPassword(password.c_str(),password.length()))return false;
+  String oldPass;const bool existing=loadCredentials(oldPass);
   Preferences p;if(!p.begin("pepewlan",false))return false;
-  const String value=disable?String("disabled"):nextPass+"\n"+nextToken;
-  bool ok=true;if(disable || !existing)ok=p.putUChar("mode",OFF)==sizeof(uint8_t);
-  if(ok)ok=p.putString("auth",value)==value.length();
+  const String value=disable?String("D"):String("P:")+password;
+  bool ok=true;
+  if(disable || !existing){
+    const uint8_t selected=(!disable&&ESP.getFreePsram()>=2U*1024U*1024U)?NORMAL:OFF;
+    ok=p.putUChar("mode",selected)==sizeof(uint8_t);
+  }
+  if(ok)ok=p.putString("owner_auth",value)==value.length();
+  if(ok&&p.isKey("auth"))ok=p.putString("auth","disabled")==8U;
   p.end();return ok;
 }
-inline bool validCredentialChange(const String &password,const String &token,bool disable) {
-  if(disable || (!password.length() && !token.length()))return true;
-  String oldPass,oldToken;loadCredentials(oldPass,oldToken);
-  return validCredentials(password.length()?password:oldPass,token.length()?token:oldToken);
+inline bool validCredentialChange(const String &password,bool disable) {
+  return disable||!password.length()||pepewOwnerPassword(password.c_str(),password.length());
 }
 inline bool clearOwnerCredentials() {
   Preferences p;if(!p.begin("pepewlan",false))return false;
@@ -212,7 +217,7 @@ inline void historySummary(String &html){
     if(count&&history.read(r.first,first)&&history.read(r.end-1,last))seconds=last.uptime_s-first.uptime_s;
     xSemaphoreGive(historyLock);
   }
-  html+=F("<h3>Built-in Data Logger (preview)</h3><dl><dt>History samples</dt><dd>");
+  html+=F("<h3>Built-in Data Logger</h3><dl><dt>History samples</dt><dd>");
   html+=String((unsigned long)count);html+=" / ";html+=String((unsigned long)capacity);
   html+=F("</dd><dt>Recorded span (minutes)</dt><dd>");html+=String(seconds/60.0,1);
   html+=F("</dd><dt>Allocated PSRAM (KiB)</dt><dd>");html+=String((unsigned long)((capacity*sizeof(Snapshot)+eventCapacity*sizeof(StratumEvent))/1024U));
@@ -330,19 +335,18 @@ inline void serveHome() {
   html+=F("</dd><dt>Worker</dt><dd>");html+=escapeHtml(workerName);html+=F("</dd><dt>Clock time zone</dt><dd>");html+=escapeHtml(timezoneName.length()?timezoneName:String("Europe/Moscow (legacy default)"));html+=F("</dd></dl><p><a href='/timezone'>Change time zone</a></p><small>Open the setup wizard to change Wi-Fi, wallet or pool.</small><form method='post' action='/setup'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'><button class='secondary'>Open Setup Wizard</button></form></section><section id='diagnostics'><h2>Monitoring</h2><p>Current mode: <strong>");
   const uint8_t current=mode.load();html+=modeName(current);
   html+=F("</strong></p><form method='post' action='/diagnostics'><input type='hidden' name='csrf' value='");html+=csrf;
-  html+=F("'><fieldset><legend>Monitoring mode</legend>");
+  html+=F("'><fieldset><legend>Data Logger mode</legend>");
   const char *labels[]={"OFF - disabled","ECO - 60 seconds / up to 7 days","NORMAL - 10 seconds / up to 24 hours","DEBUG - 1 second / up to 1 hour"};
   for(uint8_t i=0;i<4;i++){html+=F("<label class='choice'><input type='radio' name='mode' value='");html+=String(i);html+="'";if(current==i)html+=" checked";html+="> ";html+=labels[i];html+="</label>";}
-  html+=F("</fieldset><button type='submit'>Save &amp; Apply</button></form><small>Applies without restarting mining. HTTP on trusted LAN only; never forward ports. Windows Monitor uses a separate key.</small><form method='post' action='/key'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'><button class='secondary'>View / change monitoring key</button></form>");
+  html+=F("</fieldset><button type='submit'>Save &amp; Apply</button></form><small>Applies without restarting mining. HTTP on trusted LAN only; never forward ports.</small>");
   historySummary(html);
   if(poolName=="pool.pepepow.net" && walletAddress.length() && walletAddress.length()<=128 && pepewSafeIdentifier(walletAddress.c_str(),walletAddress.length())){
     html+=F("<p><button type='button' class='secondary' id='edison-download' data-wallet='");html+=escapeHtml(walletAddress);html+=F("'>Download Pool Statistics (JSON)</button><small id='edison-status' role='status'>Manual request from your browser.</small><a target='_blank' rel='noopener noreferrer' href='https://pool.pepepow.net/api/miner/");html+=escapeHtml(walletAddress);html+=F("'>Open Pool API directly</a></p>");
   }
   else html+=F("<p>Public statistics API is not available for the selected pool. Device history works independently of the pool.</p>");
-  if(current!=OFF){html+=F("<p>API: ");html+=WiFi.localIP().toString();html+=F(":8080/api/v1/metrics</p>");}
   html+=F("</section><section id='system'><h2>System</h2><dl><dt>Profile</dt><dd>");html+=escapeHtml(profile);
   html+=F("</dd><dt>Device ID</dt><dd>");html+=deviceId;html+=F("</dd><dt>IP</dt><dd>");html+=WiFi.localIP().toString();
-  html+=F("</dd></dl><small>Security: individual access password and monitoring key; no Internet exposure. <a href='/'>Refresh</a></small><form method='post' action='/logout'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'><button class='secondary'>Logout</button></form></section><section><h2>Factory Reset</h2><p>Erase personal settings and return to the setup screen. Firmware and OTA protection are preserved.</p><form method='post' action='/reset'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'><button class='danger'>Factory Reset</button></form></section>");html+=pepewPageEnd();
+  html+=F("</dd></dl><small>Security: individual access password; no Internet exposure. <a href='/'>Refresh</a></small><form method='post' action='/logout'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'><button class='secondary'>Logout</button></form></section><section><h2>Factory Reset</h2><p>Erase personal settings and return to the setup screen. Firmware and OTA protection are preserved.</p><form method='post' action='/reset'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'><button class='danger'>Factory Reset</button></form></section>");html+=pepewPageEnd();
   management->send(200,"text/html; charset=utf-8",html);
 }
 inline void saveMode() {
@@ -421,26 +425,10 @@ inline void confirmSetup(){
   localMessage(200,"Opening Setup Wizard","Reconnect to the temporary PEPEW Wi-Fi shown on the clock. Mining will pause until setup ends.");
   setupRequested.store(true);
 }
-inline void keyPage(bool changed=false){
-  String h=pepewPage("Monitoring key",fw.c_str());
-  h+=F("<h2>Monitoring key</h2><p>Copy this key into Windows Monitor. It does not change automatically.</p><input readonly value='");h+=escapeHtml(apiToken);h+=F("'>");
-  if(changed)h+=F("<p class='notice'>New key saved. The old key no longer works. Update Windows Monitor now.</p>");
-  h+=F("<form method='post' action='/key/rotate'><input type='hidden' name='csrf' value='");h+=csrf;h+=F("'><label class='choice'><input type='checkbox' name='confirm' value='1' required> I understand that Windows Monitor needs the new key.</label><button class='secondary'>Generate new key</button></form><p><a href='/'>Return to panel</a></p>");h+=pepewPageEnd();management->send(200,"text/html; charset=utf-8",h);
-}
-inline void viewKey(){if(verifiedPost())keyPage();}
-inline void rotateKey(){
-  if(!verifiedPost())return;
-  if(management->arg("confirm")!="1"){localMessage(400,"Confirmation required","Confirm that you will update Windows Monitor.");return;}
-  const String next=randomHex(), value=adminPassword+"\n"+next;
-  Preferences p;if(!p.begin("pepewlan",false)){localMessage(500,"Storage error","The existing key has not been changed.");return;}
-  const bool saved=p.putString("auth",value)==value.length();p.end();
-  if(!saved){localMessage(500,"Storage error","The new key could not be saved.");return;}
-  apiToken=next;keyPage(true);
-}
 inline void resetWarning(){
   if(!verifiedPost())return;
   resetNonce="";String h=pepewPage("Factory Reset",fw.c_str());
-  h+=F("<h2>Factory Reset</h2><p class='notice error'>This will permanently remove Wi-Fi, wallet, pool, worker, time zone, access password, monitoring key and monitoring mode. Firmware, device profile and OTA protection remain.</p><form method='post' action='/reset/review'><input type='hidden' name='csrf' value='");h+=csrf;h+=F("'><label class='choice'><input type='checkbox' name='understood' value='1' required> I understand that my personal settings will be removed.</label><button class='danger'>Continue</button></form><p><a href='/'>Cancel</a></p>");h+=pepewPageEnd();management->send(200,"text/html; charset=utf-8",h);
+  h+=F("<h2>Factory Reset</h2><p class='notice error'>This will permanently remove Wi-Fi, wallet, pool, worker, time zone, access password and logger mode. Firmware, device profile and OTA protection remain.</p><form method='post' action='/reset/review'><input type='hidden' name='csrf' value='");h+=csrf;h+=F("'><label class='choice'><input type='checkbox' name='understood' value='1' required> I understand that my personal settings will be removed.</label><button class='danger'>Continue</button></form><p><a href='/'>Cancel</a></p>");h+=pepewPageEnd();management->send(200,"text/html; charset=utf-8",h);
 }
 inline void resetReview(){
   if(!verifiedPost())return;
@@ -460,14 +448,14 @@ inline int formatSnapshotJson(const Snapshot &s,char *json,size_t capacity) {
   // All strings here are fixed firmware/profile labels or hex identifiers.
   return snprintf(json,capacity,
     "{\"schema\":1,\"device_id\":\"%s\",\"boot_id\":\"%s\",\"firmware\":\"%s\",\"profile\":\"%s\",\"mode\":\"%s\","
-    "\"uptime_s\":%.3f,\"cpu_mhz\":%lu,\"local_hps\":%.5f,\"pool_mhs\":%.7f,\"hashes\":%llu,"
+    "\"sample_unix_s\":%llu,\"uptime_s\":%.3f,\"cpu_mhz\":%lu,\"local_hps\":%.5f,\"pool_mhs\":%.7f,\"hashes\":%llu,"
     "\"found\":%lu,\"submitted\":%lu,\"accepted\":%lu,\"rejected\":%lu,\"accepted_wire_diff_sum\":%.12g,\"rejected_wire_diff_sum\":%.12g,"
     "\"stale\":%lu,\"queue_dropped\":%lu,\"queue_depth\":%lu,\"ack_timeouts\":%lu,\"unmatched_acks\":%lu,\"abandoned\":%lu,\"inflight\":%lu,"
     "\"ack_count\":%lu,\"ack_latency_sum_ms\":%llu,\"wire_diff\":%.12g,\"gap_ms\":%lu,\"pace\":\"%s\",\"rssi_dbm\":%ld,"
     "\"heap_free\":%lu,\"heap_min\":%lu,\"psram_free\":%lu,\"max_alloc\":%lu,\"reconnects\":%lu,\"wifi_reconnects\":%lu,"
     "\"notify_clean\":%lu,\"notify_keep\":%lu,\"reset_reason\":%lu,\"pool_connected\":%s,\"active\":%s,\"authorized\":%s,"
     "\"matrix_ms\":%lu,\"matrix_count\":%lu,\"tx_failures\":%lu,\"last_job_ms\":%lu,\"last_hash_ms\":%lu,\"mining_stack_free\":%lu,\"pool_window_ms\":%lu,\"benchmark_hps\":%.5f,\"reference_hps\":%.5f,\"bench_prepare_us\":%llu,\"bench_first_us\":%llu,\"bench_matrix_us\":%llu,\"bench_final_us\":%llu,\"core0_hashes\":%llu,\"core1_hashes\":%llu,\"dual_requested\":%s,\"dual_wanted\":%s,\"dual_reason\":%lu,\"dual_fallbacks\":%lu,\"core0_found\":%lu,\"core1_found\":%lu,\"core0_accepted\":%lu,\"core1_accepted\":%lu,\"core0_hps\":%.4f,\"core1_hps\":%.4f,\"late_resolved\":%lu,\"tx_lost_candidates\":%lu,\"inflight_limit\":%lu,\"queue_age_count\":%lu,\"queue_age_max_ms\":%lu,\"queue_age_sum_ms\":%llu,\"stale_clean\":%lu,\"stale_session\":%lu,\"stale_evicted\":%lu,\"stale_reused\":%lu,\"stale_invalid\":%lu,\"stale_unknown\":%lu,\"ack_min_ms\":%lu,\"ack_max_ms\":%lu,\"ack_p95_upper_ms\":%lu,\"ack_p99_upper_ms\":%lu,\"reject_stale\":%lu,\"reject_duplicate\":%lu,\"reject_low_diff\":%lu,\"reject_rate_limit\":%lu,\"reject_other\":%lu,\"disconnect_ack_silent\":%lu,\"disconnect_ack_stall\":%lu,\"disconnect_tcp\":%lu,\"disconnect_handshake\":%lu,\"disconnect_wifi\":%lu}",
-    deviceId.c_str(),bootId.c_str(),fw.c_str(),profile.c_str(),modeName(mode.load()),s.uptime_s,(unsigned long)s.cpu_mhz,s.local_hps,s.pool_mhs,(unsigned long long)s.hashes,
+    deviceId.c_str(),bootId.c_str(),fw.c_str(),profile.c_str(),modeName(mode.load()),(unsigned long long)s.sample_unix_s,s.uptime_s,(unsigned long)s.cpu_mhz,s.local_hps,s.pool_mhs,(unsigned long long)s.hashes,
     (unsigned long)s.found,(unsigned long)s.submitted,(unsigned long)s.accepted,(unsigned long)s.rejected,s.accepted_wire_diff_sum,s.rejected_wire_diff_sum,
     (unsigned long)s.stale,(unsigned long)s.queue_dropped,(unsigned long)s.queue_depth,(unsigned long)s.ack_timeouts,(unsigned long)s.unmatched_acks,(unsigned long)s.abandoned,(unsigned long)s.inflight,
     (unsigned long)s.ack_count,(unsigned long long)s.ack_latency_sum_ms,s.wire_diff,(unsigned long)s.gap_ms,s.auto_pace?"AUTO":(s.fast?"FAST":"SAFE"),(long)s.rssi_dbm,
@@ -494,7 +482,7 @@ inline void sendSnapshot(WebServer &server,bool download) {
 }
 
 inline int formatHistoryCsv(const Snapshot &s,char *buffer,size_t size){
-  return snprintf(buffer,size,"%.3f,%.5f,%.7f,%.4f,%.4f,%llu,%llu,%llu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%llu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%llu,%.12g,%.12g,%.12g,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%ld,%u,%u,%u,%.5f,%.5f",s.uptime_s,s.local_hps,s.pool_mhs,s.core0_hps,s.core1_hps,(unsigned long long)s.hashes,(unsigned long long)s.core0_hashes,(unsigned long long)s.core1_hashes,(unsigned long)s.found,(unsigned long)s.submitted,(unsigned long)s.accepted,(unsigned long)s.rejected,(unsigned long)s.stale,(unsigned long)s.queue_dropped,(unsigned long)s.queue_depth,(unsigned long)s.ack_timeouts,(unsigned long)s.late_resolved,(unsigned long)s.abandoned,(unsigned long)s.inflight,(unsigned long)s.inflight_limit,(unsigned long)s.gap_ms,(unsigned long)s.ack_count,(unsigned long long)s.ack_latency_sum_ms,(unsigned long)s.ack_min_ms,(unsigned long)s.ack_max_ms,(unsigned long)s.ack_p95_upper_ms,(unsigned long)s.ack_p99_upper_ms,(unsigned long)s.stale_clean,(unsigned long)s.stale_session,(unsigned long)s.stale_evicted,(unsigned long)s.stale_reused,(unsigned long)s.stale_invalid,(unsigned long)s.stale_unknown,(unsigned long)s.reject_stale,(unsigned long)s.reject_duplicate,(unsigned long)s.reject_low_diff,(unsigned long)s.reject_rate_limit,(unsigned long)s.reject_other,(unsigned long)s.core0_found,(unsigned long)s.core1_found,(unsigned long)s.core0_accepted,(unsigned long)s.core1_accepted,(unsigned long)s.dual_reason,(unsigned long)s.dual_fallbacks,(unsigned long)s.reconnects,(unsigned long)s.wifi_reconnects,(unsigned long)s.disconnect_ack_silent,(unsigned long)s.disconnect_ack_stall,(unsigned long)s.disconnect_tcp,(unsigned long)s.disconnect_handshake,(unsigned long)s.disconnect_wifi,(unsigned long)s.notify_clean,(unsigned long)s.notify_keep,(unsigned long)s.tx_failures,(unsigned long)s.tx_lost_candidates,(unsigned long)s.queue_age_count,(unsigned long)s.queue_age_max_ms,(unsigned long long)s.queue_age_sum_ms,s.wire_diff,s.accepted_wire_diff_sum,s.rejected_wire_diff_sum,(unsigned long)s.heap_free,(unsigned long)s.heap_min,(unsigned long)s.psram_free,(unsigned long)s.max_alloc,(unsigned long)s.matrix_ms,(unsigned long)s.matrix_count,(unsigned long)s.last_job_ms,(unsigned long)s.last_hash_ms,(unsigned long)s.mining_stack_free,(unsigned long)s.cpu_mhz,(long)s.rssi_dbm,(unsigned)s.dual_requested,(unsigned)s.pool_connected,(unsigned)s.active,s.benchmark_hps,s.reference_hps);
+  return snprintf(buffer,size,"%s,%s,%llu,%.3f,%.5f,%.7f,%.4f,%.4f,%llu,%llu,%llu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%llu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%llu,%.12g,%.12g,%.12g,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%ld,%u,%u,%u,%.5f,%.5f",fw.c_str(),bootId.c_str(),(unsigned long long)s.sample_unix_s,s.uptime_s,s.local_hps,s.pool_mhs,s.core0_hps,s.core1_hps,(unsigned long long)s.hashes,(unsigned long long)s.core0_hashes,(unsigned long long)s.core1_hashes,(unsigned long)s.found,(unsigned long)s.submitted,(unsigned long)s.accepted,(unsigned long)s.rejected,(unsigned long)s.stale,(unsigned long)s.queue_dropped,(unsigned long)s.queue_depth,(unsigned long)s.ack_timeouts,(unsigned long)s.late_resolved,(unsigned long)s.abandoned,(unsigned long)s.inflight,(unsigned long)s.inflight_limit,(unsigned long)s.gap_ms,(unsigned long)s.ack_count,(unsigned long long)s.ack_latency_sum_ms,(unsigned long)s.ack_min_ms,(unsigned long)s.ack_max_ms,(unsigned long)s.ack_p95_upper_ms,(unsigned long)s.ack_p99_upper_ms,(unsigned long)s.stale_clean,(unsigned long)s.stale_session,(unsigned long)s.stale_evicted,(unsigned long)s.stale_reused,(unsigned long)s.stale_invalid,(unsigned long)s.stale_unknown,(unsigned long)s.reject_stale,(unsigned long)s.reject_duplicate,(unsigned long)s.reject_low_diff,(unsigned long)s.reject_rate_limit,(unsigned long)s.reject_other,(unsigned long)s.core0_found,(unsigned long)s.core1_found,(unsigned long)s.core0_accepted,(unsigned long)s.core1_accepted,(unsigned long)s.dual_reason,(unsigned long)s.dual_fallbacks,(unsigned long)s.reconnects,(unsigned long)s.wifi_reconnects,(unsigned long)s.disconnect_ack_silent,(unsigned long)s.disconnect_ack_stall,(unsigned long)s.disconnect_tcp,(unsigned long)s.disconnect_handshake,(unsigned long)s.disconnect_wifi,(unsigned long)s.notify_clean,(unsigned long)s.notify_keep,(unsigned long)s.tx_failures,(unsigned long)s.tx_lost_candidates,(unsigned long)s.queue_age_count,(unsigned long)s.queue_age_max_ms,(unsigned long long)s.queue_age_sum_ms,s.wire_diff,s.accepted_wire_diff_sum,s.rejected_wire_diff_sum,(unsigned long)s.heap_free,(unsigned long)s.heap_min,(unsigned long)s.psram_free,(unsigned long)s.max_alloc,(unsigned long)s.matrix_ms,(unsigned long)s.matrix_count,(unsigned long)s.last_job_ms,(unsigned long)s.last_hash_ms,(unsigned long)s.mining_stack_free,(unsigned long)s.cpu_mhz,(long)s.rssi_dbm,(unsigned)s.dual_requested,(unsigned)s.pool_connected,(unsigned)s.active,s.benchmark_hps,s.reference_hps);
 }
 inline void exportHistory(bool csv){
   if(!adminAccess())return;
@@ -505,7 +493,7 @@ inline void exportHistory(bool csv){
   management->sendHeader("Content-Disposition",csv?"attachment; filename=pepew-history.csv":"attachment; filename=pepew-history.jsonl");
   management->setContentLength(CONTENT_LENGTH_UNKNOWN);
   management->send(200,csv?"text/csv; charset=utf-8":"application/x-ndjson","");
-  if(csv)management->sendContent("uptime_s,local_hps,pool_mhs,core0_hps,core1_hps,hashes,core0_hashes,core1_hashes,found,submitted,accepted,rejected,stale,queue_dropped,queue_depth,ack_timeouts,late_resolved,abandoned,inflight,inflight_limit,gap_ms,ack_count,ack_latency_sum_ms,ack_min_ms,ack_max_ms,ack_p95_upper_ms,ack_p99_upper_ms,stale_clean,stale_session,stale_evicted,stale_reused,stale_invalid,stale_unknown,reject_stale,reject_duplicate,reject_low_diff,reject_rate_limit,reject_other,core0_found,core1_found,core0_accepted,core1_accepted,dual_reason,dual_fallbacks,reconnects,wifi_reconnects,disconnect_ack_silent,disconnect_ack_stall,disconnect_tcp,disconnect_handshake,disconnect_wifi,notify_clean,notify_keep,tx_failures,tx_lost_candidates,queue_age_count,queue_age_max_ms,queue_age_sum_ms,wire_diff,accepted_wire_diff_sum,rejected_wire_diff_sum,heap_free,heap_min,psram_free,max_alloc,matrix_ms,matrix_count,last_job_ms,last_hash_ms,mining_stack_free,cpu_mhz,rssi_dbm,dual_active,pool_connected,active,benchmark_hps,reference_hps\n");
+  if(csv)management->sendContent("firmware,boot_id,sample_unix_s,uptime_s,local_hps,pool_mhs,core0_hps,core1_hps,hashes,core0_hashes,core1_hashes,found,submitted,accepted,rejected,stale,queue_dropped,queue_depth,ack_timeouts,late_resolved,abandoned,inflight,inflight_limit,gap_ms,ack_count,ack_latency_sum_ms,ack_min_ms,ack_max_ms,ack_p95_upper_ms,ack_p99_upper_ms,stale_clean,stale_session,stale_evicted,stale_reused,stale_invalid,stale_unknown,reject_stale,reject_duplicate,reject_low_diff,reject_rate_limit,reject_other,core0_found,core1_found,core0_accepted,core1_accepted,dual_reason,dual_fallbacks,reconnects,wifi_reconnects,disconnect_ack_silent,disconnect_ack_stall,disconnect_tcp,disconnect_handshake,disconnect_wifi,notify_clean,notify_keep,tx_failures,tx_lost_candidates,queue_age_count,queue_age_max_ms,queue_age_sum_ms,wire_diff,accepted_wire_diff_sum,rejected_wire_diff_sum,heap_free,heap_min,psram_free,max_alloc,matrix_ms,matrix_count,last_job_ms,last_hash_ms,mining_stack_free,cpu_mhz,rssi_dbm,dual_active,pool_connected,active,benchmark_hps,reference_hps\n");
   const uint32_t startedAt=millis();bool complete=true;
   char buffer[3600];
   for(uint64_t seq=range.first;seq<range.end;++seq){
@@ -566,51 +554,35 @@ inline void panelScript(){
   if(!adminAccess())return;
   management->send(200,"application/javascript",FPSTR(PEPEW_PANEL_JS));
 }
-inline void serveMetrics() {
-  headers(*metrics);
-  if(!localRequest(*metrics,8080) || mode.load()==OFF){metrics->send(403,"text/plain","Unavailable");return;}
-  if(!sameSecret(metrics->header("Authorization"),String("Bearer ")+apiToken)){metrics->send(401,"text/plain","Unauthorized");return;}
-  static uint32_t last=0;static bool seen=false;const uint32_t now=millis();
-  if(seen && now-last<500){metrics->send(429,"text/plain","Rate limited");return;}last=now;seen=true;
-  sendSnapshot(*metrics,false);
-}
-
 inline void closeServer(WebServer *&server) {
   if(server){if(server==management)clearSession();server->stop();delete server;server=nullptr;}
 }
 inline void task(void*) {
-  const char *keys[]={"Authorization","Cookie"};
+  const char *keys[]={"Cookie"};
   for(;;) {
     if(paused.load()) {
       const uint32_t epoch=pauseEpoch.load();
-      closeServer(metrics);closeServer(management);acknowledgedEpoch.store(epoch);
+      closeServer(management);acknowledgedEpoch.store(epoch);
       vTaskDelay(pdMS_TO_TICKS(100));continue;
     }
     ensureHistory();
     if(WiFi.getMode()!=WIFI_STA || WiFi.status()!=WL_CONNECTED || !privateAddress(WiFi.localIP())) {
-      closeServer(metrics);closeServer(management);vTaskDelay(pdMS_TO_TICKS(100));continue;
+      closeServer(management);vTaskDelay(pdMS_TO_TICKS(100));continue;
     }
     if(!management){
       management=new(std::nothrow) WebServer(80);
-      if(management){management->collectHeaders(keys,2);management->on("/",HTTP_GET,serveHome);management->on("/login",HTTP_GET,loginPage);management->on("/login",HTTP_POST,loginSubmit);management->on("/login.js",HTTP_GET,loginScript);management->on("/logout",HTTP_POST,logout);management->on("/miner-mode",HTTP_POST,saveMiningMode);management->on("/snapshot.json",HTTP_GET,serveAdminSnapshot);management->on("/history.csv",HTTP_GET,serveHistoryCsv);management->on("/history.jsonl",HTTP_GET,serveHistoryJsonl);management->on("/stratum-events.csv",HTTP_GET,serveStratumEvents);management->on("/history/clear",HTTP_POST,clearHistory);management->on("/panel.js",HTTP_GET,panelScript);management->on("/diagnostics",HTTP_POST,saveMode);management->on("/timezone",HTTP_GET,timezonePage);management->on("/timezone",HTTP_POST,saveTimezone);management->on("/timezone.js",HTTP_GET,timezoneScript);management->on("/setup",HTTP_POST,openSetup);management->on("/setup/confirm",HTTP_POST,confirmSetup);management->on("/key",HTTP_POST,viewKey);management->on("/key/rotate",HTTP_POST,rotateKey);management->on("/reset",HTTP_POST,resetWarning);management->on("/reset/review",HTTP_POST,resetReview);management->on("/reset/confirm",HTTP_POST,resetConfirm);management->begin();}
-    }
-    if(mode.load()==OFF)closeServer(metrics);
-    else if(!metrics){
-      metrics=new(std::nothrow) WebServer(8080);
-      if(metrics){metrics->collectHeaders(keys,1);metrics->on("/api/v1/metrics",HTTP_GET,serveMetrics);metrics->begin();}
+      if(management){management->collectHeaders(keys,1);management->on("/",HTTP_GET,serveHome);management->on("/login",HTTP_GET,loginPage);management->on("/login",HTTP_POST,loginSubmit);management->on("/login.js",HTTP_GET,loginScript);management->on("/logout",HTTP_POST,logout);management->on("/miner-mode",HTTP_POST,saveMiningMode);management->on("/snapshot.json",HTTP_GET,serveAdminSnapshot);management->on("/history.csv",HTTP_GET,serveHistoryCsv);management->on("/history.jsonl",HTTP_GET,serveHistoryJsonl);management->on("/stratum-events.csv",HTTP_GET,serveStratumEvents);management->on("/history/clear",HTTP_POST,clearHistory);management->on("/panel.js",HTTP_GET,panelScript);management->on("/diagnostics",HTTP_POST,saveMode);management->on("/timezone",HTTP_GET,timezonePage);management->on("/timezone",HTTP_POST,saveTimezone);management->on("/timezone.js",HTTP_GET,timezoneScript);management->on("/setup",HTTP_POST,openSetup);management->on("/setup/confirm",HTTP_POST,confirmSetup);management->on("/reset",HTTP_POST,resetWarning);management->on("/reset/review",HTTP_POST,resetReview);management->on("/reset/confirm",HTTP_POST,resetConfirm);management->begin();}
     }
     if(sessionToken.length() && (millis()-sessionSeen>=1800000U || millis()-sessionBorn>=28800000U)){sessionToken="";csrf="";}
     if(management)management->handleClient();
-    if(metrics && mode.load()!=OFF)metrics->handleClient();
     vTaskDelay(pdMS_TO_TICKS(10));
   }
 }
 inline void begin(const char *version,const char *deviceProfile,const String &ssid,const String &poolHost,uint16_t port,const String &wallet,const String &worker,const String &zone) {
+  if(!loadCredentials(adminPassword))return;
+  migrateOwnerRecord(adminPassword);
   Preferences p;if(!p.begin("pepewlan",true))return;
-  const String creds=p.getString("auth","");const uint8_t saved=p.getUChar("mode",OFF);p.end();
-  const int sep=creds.indexOf('\n');if(sep<0)return;
-  adminPassword=creds.substring(0,sep);apiToken=creds.substring(sep+1);
-  if(!validCredentials(adminPassword,apiToken))return;
+  const uint8_t saved=p.getUChar("mode",OFF);p.end();
   fw=version;profile=deviceProfile;networkName=ssid;poolName=poolHost;stratumPort=port;walletAddress=wallet;workerName=worker;timezoneName=zone;
   char id[17];snprintf(id,sizeof(id),"%012llx",(unsigned long long)ESP.getEfuseMac());deviceId=id;bootId=randomHex();csrf=randomHex();
   snapshots=xQueueCreate(1,sizeof(Snapshot));if(!snapshots)return;

@@ -13,6 +13,6 @@ assert 'loginNonceAt<60000U' in lan and 'sessionSeen>=1800000U' in lan
 assert 'if(!verifiedPost())return;\n  clearSession()' in lan
 assert "id='password' type='password'" in lan and "name='password'" not in lan
 assert 'management->arg("password")' not in lan
-assert 'management->collectHeaders(keys,2)' in lan
+assert 'management->collectHeaders(keys,1)' in lan
 assert 'localAdminRequest()' in lan and 'sessionPeer!=' in lan
 print("LAN proof parity C++ / Python / browser JS and source guards PASS")

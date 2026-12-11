@@ -8,13 +8,14 @@ assert 'PepewQR::encode' in src and 'WIFI:T:WPA;S:' in src
 assert 'WiFi.scanNetworks(true,false)' in src and 'WiFi.scanDelete()' in src
 assert 'WIFI_RECOVERY_MS=180000UL' in src and 'now-bootQrAt>=15000UL' in src
 assert 's!=ssid' in src and 'getString("pass","")==p' in src
-assert 'password.length()>=8' in lan and 'token.length()>=32' in lan
+assert 'pepewOwnerPassword(password.c_str(),password.length())' in lan and 'lantoken' not in src
 assert 'resetRequested.store(true)' in lan and 'resetRequested.exchange(false)' in src
 assert 'sameSecret(management->arg("nonce"),resetNonce)' in lan
 assert 'management->arg("confirm")!="RESET"' in lan
 assert 'prefs.putBool("reset_pending",true)' in src and 'prefs.getBool("reset_pending",false)' in src
 assert 'prefs.clear()' not in src and 'clearOwnerCredentials()' in src
-assert 'apiToken=next;keyPage(true)' in lan and 'p.putString("auth",value)' in lan
+assert 'p.putString("owner_auth",value)' in lan and 'p.isKey("owner_auth")' in lan
+assert 'p.putString("auth","disabled")' in lan and 'apiToken' not in lan
 assert 'setupRequested.exchange(false)' in src
 assert 'Intl.DateTimeFormat().resolvedOptions().timeZone' in src
 assert 'prefs.putString("timezone",zone)' in src and 'prefs.getString("timezone","")' in src

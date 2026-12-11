@@ -1,3 +1,5 @@
+> Historical instructions for firmware 1.6.2–1.6.6 only. In 1.6.7 use the built-in Data Logger; the separate metrics server and Windows collectors are retired. Legacy scripts are available in the [1.6.6 source tree](https://github.com/iPepew/PEPEW-Clock/tree/25b2e99a199f0eea846eefb72e8aac536588197c/tools).
+
 # PEPEW Clock v1.6.2 — LAN Management and Diagnostics (candidate)
 
 ## First configuration
@@ -19,4 +21,4 @@ A separate low-priority Core 0 task owns the two HTTP listeners. Main-loop snaps
 Test matrix: new/updated TFT and HEADLESS, no-credentials migration, unauthorized/invalid Host/CSRF/disabled API, toggles without reboot, NVS persistence, Wi-Fi reconnect, OTA handoff, slow/malformed clients, heap/stack headroom and 60-minute OFF/NORMAL/DEBUG A/B. Hardware validation and release approval are required before OTA publication.
 
 ## Windows collector
-See [Russian setup and Windows instructions](LAN_DIAGNOSTICS_V162_RU.md) and [collector source](../tools/pepew_lan_monitor_v162.py). The collector requests a separate token for each device and never saves it in logs. Rates derived over short windows can be affected by pending shares; compare long windows.
+See [Russian setup and Windows instructions](LAN_DIAGNOSTICS_V162_RU.md) and [collector source](https://github.com/iPepew/PEPEW-Clock/blob/25b2e99a199f0eea846eefb72e8aac536588197c/tools/pepew_lan_monitor_v162.py). The collector requests a separate token for each device and never saves it in logs. Rates derived over short windows can be affected by pending shares; compare long windows.

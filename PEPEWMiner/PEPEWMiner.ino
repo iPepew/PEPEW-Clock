@@ -779,7 +779,7 @@ void startSetup() {
       h+=F("> Participate in PEPEW Global Network (Edison PPLNS only)</label><small>Optional: the pool receives a random persistent worker ID instead of your custom worker name. GitHub will publish aggregate counts and estimated pool rate, never wallet addresses or IDs. No extra requests from the clock. Uncheck to opt out.</small><label>Mining pool</label><div id='pools'><label class='choice'><input type='radio' name='preset' value='lab'> Edison Lab</label><label class='choice'><input type='radio' name='preset' value='foztor'> Foztor (experimental)</label><label class='choice'><input type='radio' name='preset' value='bowser'> Bowserlab</label><label class='choice'><input type='radio' name='preset' value='zpool'> Zpool</label><label class='choice'><input type='radio' name='preset' value='custom'> Custom Stratum</label></div><details id='advanced'><summary>Advanced Settings</summary><label>Pool host</label><input id='host' name='host' maxlength='80' required value='");
       h+=htmlEscape(poolHost);
       h+=F("'><label>Pool port</label><input id='port' name='port' type='number' min='1' max='65535' required value='");h+=String(poolPort);
-      h+=F("'><label>Stratum password</label><input id='poolpass' name='poolpass' type='password' maxlength='128' autocomplete='new-password'><small>Blank keeps the existing password for the same pool. SOLO is not configured.</small></details></section><section class='step'><h2>3. Local Access</h2><p>Access your clock from your phone or computer on the same trusted Wi-Fi. Monitoring key is used by Windows Monitor.</p><label>Access password (8-64 characters)</label><div class='row'><input id='lanadmin' name='lanadmin' type='password' maxlength='64' autocomplete='new-password'><button type='button' class='secondary' onclick=\"show('lanadmin')\">Show</button></div><button type='button' class='secondary' onclick=\"generate('lanadmin')\">Generate new password</button><button type='button' class='secondary' onclick=\"copyField('lanadmin')\">Copy password</button><label>Monitoring key</label><div class='row'><input id='lantoken' name='lantoken' type='password' maxlength='64' autocomplete='new-password'><button type='button' class='secondary' onclick=\"show('lantoken')\">Show</button></div><button type='button' class='secondary' onclick=\"generate('lantoken')\">Generate new key</button><button type='button' class='secondary' onclick=\"copyField('lantoken')\">Copy key</button><small>Blank fields preserve existing credentials. Changing the key requires updating Windows Monitor. Never expose this device to the Internet.</small><label class='choice'><input type='checkbox' name='landisable' value='1'> Disable local access</label><p id='feedback' aria-live='polite'></p></section><section class='step'><h2>4. Review settings</h2><p id='review'></p><p>Save only when your Wi-Fi, wallet and pool are correct. Your device will restart.</p><button type='submit'>Save &amp; Restart</button></section><div class='row'><button type='button' class='secondary' id='back' onclick='step(-1)'>Back</button><button type='button' id='next' onclick='step(1)'>Continue</button></div></form>");
+      h+=F("'><label>Stratum password</label><input id='poolpass' name='poolpass' type='password' maxlength='128' autocomplete='new-password'><small>Blank keeps the existing password for the same pool. SOLO is not configured.</small></details></section><section class='step'><h2>3. Local Access</h2><p>Access your clock and download its recorded history from your phone or computer on the same trusted Wi-Fi.</p><label>Access password (8-64 characters)</label><div class='row'><input id='lanadmin' name='lanadmin' type='password' maxlength='64' autocomplete='new-password'><button type='button' class='secondary' onclick=\"show('lanadmin')\">Show</button></div><button type='button' class='secondary' onclick=\"generate('lanadmin')\">Generate new password</button><button type='button' class='secondary' onclick=\"copyField('lanadmin')\">Copy password</button><small>Blank password preserves the existing local access settings. Never expose this device to the Internet.</small><label class='choice'><input type='checkbox' name='landisable' value='1'> Disable local access</label><p id='feedback' aria-live='polite'></p></section><section class='step'><h2>4. Review settings</h2><p id='review'></p><p>Save only when your Wi-Fi, wallet and pool are correct. Your device will restart.</p><button type='submit'>Save &amp; Restart</button></section><div class='row'><button type='button' class='secondary' id='back' onclick='step(-1)'>Back</button><button type='button' id='next' onclick='step(1)'>Continue</button></div></form>");
       h+=R"HTML(<script>
 const $=id=>document.getElementById(id), csrf=document.querySelector('[name=csrf]').value;
 const presets={lab:['pool.pepepow.net','39333','x'],foztor:['stratum-eu.pepepow.foztor.net','13232','x'],bowser:['bowserlab.ddns.net','9912','x'],zpool:['hoohash-pepew.sea.mine.zpool.ca','8335','c=PEPEW,zap=PEPEW']};
@@ -801,10 +801,10 @@ let scanning=false;
 async function scan(){if(scanning)return;scanning=true;const out=$('networks');out.textContent='Scanning...';try{let r=await fetch('/scan',{method:'POST',body:new URLSearchParams({csrf})});for(let i=0;r.status===202&&i<15;i++){await new Promise(resolve=>setTimeout(resolve,700));r=await fetch('/scan',{method:'POST',body:new URLSearchParams({csrf})});}if(!r.ok)throw Error();const data=await r.json();out.textContent='';for(const n of data){const b=document.createElement('button');b.type='button';b.className='secondary';b.textContent=n.ssid+' · '+n.rssi+' dBm · '+(n.secure?'Protected':'Open');b.onclick=()=>{$('ssid').value=n.ssid;out.textContent='Selected: '+n.ssid;};out.appendChild(b)}if(!data.length)out.textContent='No networks found. Enter your network manually.';}catch(_){out.textContent='Scan unavailable. Enter your network manually.';}finally{scanning=false;}}
 paint();
 </script>)HTML";
-      String oldPass,oldToken;
-      if(!LanDiagnostics::loadCredentials(oldPass,oldToken) && !setupWasConfigured){
+      String oldPass;
+      if(!LanDiagnostics::loadCredentials(oldPass) && !setupWasConfigured){
         h+=F("<script>document.getElementById('lanadmin').value='");h+=setupRandomPassword();
-        h+=F("';document.getElementById('lantoken').value='");h+=LanDiagnostics::randomHex();h+=F("';</script>");
+        h+=F("';</script>");
       }
       h+=pepewPageEnd();web.send(200,"text/html; charset=utf-8",h);
     });
@@ -820,7 +820,6 @@ paint();
       if(!LanDiagnostics::sameSecret(web.arg("csrf"),setupCsrf)){web.send(403,"text/plain","Invalid token");return;}
       const String k=web.arg("kind");
       if(k=="lanadmin")web.send(200,"text/plain",setupRandomPassword());
-      else if(k=="lantoken")web.send(200,"text/plain",LanDiagnostics::randomHex());
       else web.send(400,"text/plain","Unknown credential");
     });
     web.on("/scan",HTTP_POST,[](){
@@ -855,9 +854,9 @@ paint();
       if(h.length()==0) h="pool.pepepow.net";
       if(wr.length()==0) wr="esp32";
       if(!pp.length()) pp=(h==poolHost && requestedPort==poolPort && poolPassword.length())?poolPassword:String("x");
-      const String lanAdmin=web.arg("lanadmin"),lanToken=web.arg("lantoken");
+      const String lanAdmin=web.arg("lanadmin");
       const bool lanDisable=web.arg("landisable")=="1";
-      if(!LanDiagnostics::validCredentialChange(lanAdmin,lanToken,lanDisable)) {setupMessage(400,"Check local access","Use a valid access password and monitoring key.");return;}
+      if(!LanDiagnostics::validCredentialChange(lanAdmin,lanDisable)) {setupMessage(400,"Check local access","Use a valid access password (8–64 printable characters).");return;}
       const String zone=web.arg("timezone");
       char tzRule[96];if(!PepewTimezone::resolve(zone.c_str(),tzRule,sizeof(tzRule))){setupMessage(400,"Check time zone","Choose a supported city/time zone or the fixed UTC offset shown by your phone.");return;}
       // Check each NVS write; this does not make the multi-key operation atomic.
@@ -876,7 +875,7 @@ paint();
           saved=gid.length()==32 && prefs.putString("global_id",gid)==gid.length();
         }else if(prefs.isKey("global_id"))saved=prefs.remove("global_id");
       }
-      if(saved)saved=LanDiagnostics::configureCredentials(lanAdmin,lanToken,lanDisable);
+      if(saved)saved=LanDiagnostics::configureCredentials(lanAdmin,lanDisable);
       if(!saved) {setupMessage(500,"Settings not fully saved","Storage write failed. Verify settings and try again.");return;}
       setupCsrf="";
       setupMessage(200,"Settings saved!","Your PEPEW Clock is restarting. Reconnect your phone to your home Wi-Fi. Check the clock display for its local IP and QR code. Mining will start after connection to the selected pool. You can close this page."); delay(800);ESP.restart();
@@ -1430,6 +1429,7 @@ void publishLanSnapshot() {
   last=now;lastMode=current;
   LanDiagnostics::Snapshot s={};const MinerSnapshot m=readMinerSnapshot();
   s.uptime_s=(double)esp_timer_get_time()/1000000.0;
+  const time_t wall=time(nullptr);s.sample_unix_s=wall>=1700000000?uint64_t(wall):0;
   s.local_hps=realRate;s.pool_mhs=poolRateMhs;s.hashes=m.hashes;s.found=m.found;
   s.benchmark_hps=benchmarkRate;s.reference_hps=benchmarkReferenceRate;
   s.bench_prepare_us=benchmarkPrepareUs;s.bench_first_us=benchmarkFirstUs;s.bench_matrix_us=benchmarkMatrixUs;s.bench_final_us=benchmarkFinalUs;

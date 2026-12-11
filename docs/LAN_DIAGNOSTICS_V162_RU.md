@@ -1,3 +1,5 @@
+> Историческая инструкция для прошивок 1.6.2–1.6.6. Начиная с 1.6.7 используется встроенный Data Logger, отдельный сервер метрик и Windows Monitor удалены. Старые скрипты доступны в [дереве 1.6.6](https://github.com/iPepew/PEPEW-Clock/tree/25b2e99a199f0eea846eefb72e8aac536588197c/tools).
+
 # PEPEW Clock v1.6.2 — локальная диагностика (кандидат)
 
 **Не стабильный релиз:** до аппаратных испытаний OTA остаётся на v1.6.1.
@@ -12,7 +14,7 @@
 
 ## Windows Monitor
 
-Установите Python 3.9+; дополнительные пакеты не нужны. Скачайте [скрипт](../tools/pepew_lan_monitor_v162.py) и запустите в PowerShell:
+Установите Python 3.9+; дополнительные пакеты не нужны. Скачайте [скрипт](https://github.com/iPepew/PEPEW-Clock/blob/25b2e99a199f0eea846eefb72e8aac536588197c/tools/pepew_lan_monitor_v162.py) и запустите в PowerShell:
 
 ```powershell
 py -3 pepew_lan_monitor_v162.py --device TFT=192.168.1.99 --device HEADLESS=192.168.1.100 --interval 10
