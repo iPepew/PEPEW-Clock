@@ -46,6 +46,8 @@ c++ -std=c++11 "$root/tests/test_lan_owner_record.cpp" -o owner_record
 ./owner_record
 c++ -std=c++11 "$root/tests/test_setup_pairing.cpp" -o setup_pairing
 ./setup_pairing
+c++ -std=c++11 "$root/tests/test_diagnostic_clock.cpp" -o diagnostic_clock
+./diagnostic_clock
 python3 "$root/tests/test_security_162.py"
 python3 "$root/tests/test_lan_162.py"
 python3 "$root/tests/test_release_request.py"

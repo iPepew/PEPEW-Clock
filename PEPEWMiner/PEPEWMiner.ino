@@ -35,6 +35,7 @@
 #include "stratum_pacing.h"
 #include "stratum_metrics.h"
 #include "setup_pairing.h"
+#include "diagnostic_clock.h"
 #include "web_theme.h"
 #include "pepew_qr.h"
 #include "pepew_timezone.h"
@@ -134,6 +135,11 @@ uint32_t submittedShares=0;
 // Counters never imply pool credit: only a matching positive ACK does.
 uint32_t discardedInflight=0, unmatchedAcks=0, rxByteCount=0, rxFrameCount=0;
 uint32_t lastRxByteAt=0, lastRxFrameAt=0, notifyClean=0, notifyKeep=0;
+static uint32_t rxSessionBytes=0,rxSessionFrames=0,rxBudgetHits=0,rxReadErrors=0,txFrames=0,txBytes=0,txMaxMs=0;
+static uint32_t loopMaxGap=0,runPoolMaxMs=0,flushMaxMs=0,loopSlowCount=0,sampleMissed=0;
+static uint32_t lastMiningLoopAt=0;
+static uint32_t rxBufferedAtTimeout=0,rxPartialAtTimeout=0;
+static uint32_t workerCoreMatrixCount[2]={},workerCoreMatrixMs[2]={};
 uint32_t lastRateDiag=0;
 uint32_t lastTftRecovery=0, lastUiTick=0, lastWifiTick=0;
 bool authorized=false, subscribed=false, active=false, online=false, configure=false, healthy=false;
@@ -246,6 +252,7 @@ void miningTask(void *arg) {
       else pow_prepare(headerLocal); // exclusive primary worker context after boot.
       portENTER_CRITICAL(&miningMux);
       workerMatrixMs=millis()-start;++workerMatrixCount;
+      ++workerCoreMatrixCount[secondary?0:1];workerCoreMatrixMs[secondary?0:1]+=workerMatrixMs;
       portEXIT_CRITICAL(&miningMux);
       seenGeneration=snapshot.generation;nextNonce=(esp_random() & ~1U) | (secondary?1U:0U);
       SerialTrace::event("WORK_START\tgen=%lu\tmatrix_ms=%lu\tcore=%d",
@@ -1019,7 +1026,10 @@ void drop(const char *reason) {
     else if(!strcmp(reason,"OTA firmware transfer"))detail=LanDiagnostics::DISC_OTA;
     else if(!strcmp(reason,"Factory Reset"))detail=LanDiagnostics::DISC_RESET;
     else if(strstr(reason,"JSON")||strstr(reason,"difficulty")||strstr(reason,"subscribe")||strstr(reason,"authorize")||strstr(reason,"subscription"))detail=LanDiagnostics::DISC_PROTOCOL;
-    LanDiagnostics::recordEvent(LanDiagnostics::EV_DISCONNECT,0,activeGeneration(),pendingCount,jobDiff,255,detail);
+    // Observe the existing client buffer only at a failure boundary.
+    const int buffered=pool.available();
+    LanDiagnostics::recordEvent(LanDiagnostics::EV_RX_STATE,0,activeGeneration(),buffered>0?uint32_t(buffered):0,0,255,2,line.length(),millis()-lastRx);
+    LanDiagnostics::recordEvent(LanDiagnostics::EV_DISCONNECT,0,activeGeneration(),pendingCount,jobDiff,255,detail,rxSessionFrames,rxSessionBytes);
   }
   SerialTrace::event("DISCONNECT\treason=%s\tA=%lu\tR=%lu\tsent=%lu",
     reason,(unsigned long)accepted,(unsigned long)rejected,(unsigned long)submittedShares);
@@ -1056,7 +1066,12 @@ bool request(uint32_t id,const char *method,std::initializer_list<String> args) 
   if(ready){packet=msg;packet+='\n';}
   cJSON_free(msg);
   if(!ready || packet.length()!=bytes+1)return false;
+  const uint32_t txStarted=millis();
   const size_t written=pool.write((const uint8_t*)packet.c_str(),packet.length());
+  const uint32_t txElapsed=millis()-txStarted;
+  ++txFrames;txBytes+=written;if(txElapsed>txMaxMs)txMaxMs=txElapsed;
+  const uint8_t kind=!strcmp(method,"mining.subscribe")?1:(!strcmp(method,"mining.authorize")?2:(!strcmp(method,"mining.submit")?3:0));
+  LanDiagnostics::recordEvent(LanDiagnostics::EV_TX_FRAME,id,activeGeneration(),written,0,255,kind,packet.length(),txElapsed);
   if(written!=packet.length()){
     ++shareTxFailures;
     Serial.printf("[TX] incomplete %s id=%lu sent=%u/%u; reconnect required\n",
@@ -1192,6 +1207,7 @@ void runPool() {
     if((int32_t)(millis()-retryAt)<0) return;
     if(!pool.connect(poolHost.c_str(),poolPort,2500)) {drop("Pool unreachable");return;}
     online=true;++lanPoolConnections;lastRx=millis();sessionConnectedAt=lastRx;note("Subscribing");
+    rxSessionBytes=rxSessionFrames=0;lastRxByteAt=lastRxFrameAt=0;
     LanDiagnostics::recordEvent(LanDiagnostics::EV_CONNECT,0,0,lanPoolConnections,0,255,0);
     SerialTrace::event("CONNECT\tworker=%s\thost=%s\tport=%u",stratumWorker.c_str(),poolHost.c_str(),(unsigned)poolPort);
     if(!request(1,"mining.subscribe",{"PEPEW-Clock/" FW_VERSION}))drop("Stratum subscribe TX failed");return;
@@ -1208,13 +1224,25 @@ void runPool() {
   // Avoid starving draw loop due to a burst of network packets.
   int readCount=0;
   while(pool.available()&&readCount++<4096) {
-    int ch=pool.read();if(ch<0)break;
-    ++rxByteCount;lastRxByteAt=millis();
+    int ch=pool.read();if(ch<0){++rxReadErrors;break;}
+    ++rxByteCount;++rxSessionBytes;lastRxByteAt=millis();
     if(ch=='\n') {
-      if(!pepewJsonShape(line.c_str(),line.length(),16)) {drop("Invalid JSON shape");return;}
+      const uint32_t frameLength=line.length();
+      if(!pepewJsonShape(line.c_str(),line.length(),16)) {
+        LanDiagnostics::recordEvent(LanDiagnostics::EV_RX_FRAME,0,activeGeneration(),frameLength,0,255,8,rxSessionFrames,rxSessionBytes);
+        drop("Invalid JSON shape");return;
+      }
       cJSON *doc=cJSON_ParseWithOpts(line.c_str(),nullptr,1);line="";
-      if(!cJSON_IsObject(doc)){cJSON_Delete(doc);drop("Invalid JSON");return;}
-      lastRx=millis();lastRxFrameAt=lastRx;++rxFrameCount;
+      if(!cJSON_IsObject(doc)){
+        LanDiagnostics::recordEvent(LanDiagnostics::EV_RX_FRAME,0,activeGeneration(),frameLength,0,255,8,rxSessionFrames,rxSessionBytes);
+        cJSON_Delete(doc);drop("Invalid JSON");return;
+      }
+      lastRx=millis();lastRxFrameAt=lastRx;++rxFrameCount;++rxSessionFrames;
+      const char *method=cJSON_GetStringValue(cJSON_GetObjectItem(doc,"method"));
+      const double rawId=cJSON_GetNumberValue(cJSON_GetObjectItem(doc,"id"));
+      const uint32_t frameId=rawId>=1&&rawId<=2000000000.0&&rawId==floor(rawId)?uint32_t(rawId):0;
+      const uint8_t frameKind=method?(!strcmp(method,"mining.notify")?4:(!strcmp(method,"mining.set_difficulty")?5:(!strcmp(method,"mining.set_extranonce")?6:7))):(frameId==1?1:(frameId==2?2:(frameId>=3?3:0)));
+      LanDiagnostics::recordEvent(LanDiagnostics::EV_RX_FRAME,frameId,activeGeneration(),frameLength,0,255,frameKind,rxSessionFrames,rxSessionBytes);
       message(doc);cJSON_Delete(doc);
       if(!online)return;
     } else if(ch!='\r') {
@@ -1222,11 +1250,15 @@ void runPool() {
       if(line.length()>=16384||!line.concat((char)ch)) {drop("Job too large");return;}
     }
   }
+  if(readCount>4096)++rxBudgetHits;
   // Drain any buffered Stratum replies before evaluating 9s deadlines.
   // This avoids expiring an ACK that is already waiting in the socket buffer.
   for(int i=0;i<MAX_OUTSTANDING_SHARES;i++) {
     if(outstanding[i].id!=0 && millis()-outstanding[i].sentAt>SHARE_ACK_TIMEOUT_MS) {
-      if(pool.available() && millis()-outstanding[i].sentAt<SHARE_ACK_TIMEOUT_MS+1000U)continue;
+      const int buffered=pool.available();
+      if(buffered>0 && millis()-outstanding[i].sentAt<SHARE_ACK_TIMEOUT_MS+1000U)continue;
+      rxBufferedAtTimeout=buffered>0?uint32_t(buffered):0;rxPartialAtTimeout=line.length();
+      LanDiagnostics::recordEvent(LanDiagnostics::EV_RX_STATE,outstanding[i].id,activeGeneration(),rxBufferedAtTimeout,0,255,1,rxPartialAtTimeout,millis()-lastRx);
       lateAcks.add(outstanding[i].id,outstanding[i].sentAt,millis(),outstanding[i].wireDiff,outstanding[i].core);
       LanDiagnostics::recordEvent(LanDiagnostics::EV_TIMEOUT,outstanding[i].id,0,millis()-outstanding[i].sentAt,outstanding[i].wireDiff,outstanding[i].core,0);
       SerialTrace::event("ACK_TIMEOUT\tid=%lu\tage_ms=%lu rxAgeMs=%lu pending=%u socket=%u wifiRssi=%d",
@@ -1469,11 +1501,12 @@ bool stratumHashCheck() {
 // Called only by the Arduino loop: the network task never reads live miner globals.
 void publishLanSnapshot() {
   if(!LanDiagnostics::configured())return;
-  static uint32_t last=0;static uint8_t lastMode=255;
+  static PepewSampleClock sampleClock;
   const uint32_t now=millis();const uint8_t current=LanDiagnostics::currentMode();
   const uint32_t liveInterval=current==LanDiagnostics::DEBUG?1000U:10000U;
-  if(current==lastMode && now-last<liveInterval)return;
-  last=now;lastMode=current;
+  uint32_t missed=0;bool ecoDue=false;
+  if(!sampleClock.tick(now,current,liveInterval,missed,ecoDue))return;
+  sampleMissed+=missed;
   LanDiagnostics::Snapshot s={};const MinerSnapshot m=readMinerSnapshot();
   s.uptime_s=(double)esp_timer_get_time()/1000000.0;
   const time_t wall=time(nullptr);s.sample_unix_s=wall>=1700000000?uint64_t(wall):0;
@@ -1504,7 +1537,18 @@ void publishLanSnapshot() {
   s.ack_min_ms=ackHistogram.minMs();s.ack_max_ms=ackHistogram.maxMs();s.ack_p95_upper_ms=ackHistogram.percentileUpper(95);s.ack_p99_upper_ms=ackHistogram.percentileUpper(99);
   s.reject_stale=rejectReasons[POOL_REJECT_STALE];s.reject_duplicate=rejectReasons[POOL_REJECT_DUPLICATE];s.reject_low_diff=rejectReasons[POOL_REJECT_LOW_DIFF];s.reject_rate_limit=rejectReasons[POOL_REJECT_RATE_LIMIT];s.reject_other=rejectReasons[POOL_REJECT_OTHER];
   s.disconnect_ack_silent=disconnectAckSilent;s.disconnect_ack_stall=disconnectAckStall;s.disconnect_tcp=disconnectTcp;s.disconnect_handshake=disconnectHandshake;s.disconnect_wifi=disconnectWifi;
-  LanDiagnostics::publish(s);
+  s.rx_bytes=rxByteCount;s.rx_frames=rxFrameCount;s.session_rx_bytes=rxSessionBytes;s.session_rx_frames=rxSessionFrames;
+  s.rx_byte_age_ms=lastRxByteAt?now-lastRxByteAt:0;s.rx_frame_age_ms=lastRxFrameAt?now-lastRxFrameAt:0;
+  s.rx_budget_hits=rxBudgetHits;s.rx_read_errors=rxReadErrors;s.rx_partial_bytes=line.length();s.rx_timeout_buffered=rxBufferedAtTimeout;s.rx_timeout_partial=rxPartialAtTimeout;
+  s.tx_frames=txFrames;s.tx_bytes=txBytes;s.tx_max_ms=txMaxMs;s.loop_max_gap_ms=loopMaxGap;s.pool_loop_max_ms=runPoolMaxMs;s.flush_max_ms=flushMaxMs;s.loop_slow_count=loopSlowCount;s.sample_missed=sampleMissed;
+  s.internal_heap_free=heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT);
+  portENTER_CRITICAL(&miningMux);
+  s.core0_matrix_ms_total=workerCoreMatrixMs[0];s.core1_matrix_ms_total=workerCoreMatrixMs[1];s.core0_matrix_count=workerCoreMatrixCount[0];s.core1_matrix_count=workerCoreMatrixCount[1];
+  s.core0_hash_age_ms=workerCoreLastHash[0]&&int32_t(now-workerCoreLastHash[0])>=0?now-workerCoreLastHash[0]:0;
+  s.core1_hash_age_ms=workerCoreLastHash[1]&&int32_t(now-workerCoreLastHash[1])>=0?now-workerCoreLastHash[1]:0;
+  portEXIT_CRITICAL(&miningMux);
+  s.logger_skipped=LanDiagnostics::historySkipped.load();s.event_skipped=LanDiagnostics::eventSkipped.load();
+  LanDiagnostics::publish(s,ecoDue);
 }
 
 bool eraseOwnerSettings() {
@@ -1772,8 +1816,13 @@ void loop() {
     retryAt=millis()+1000UL;
     Serial.println("[OTA] transfer finished/aborted; resuming Stratum reconnect");
   }
-  runPool();
-  flushFoundShares();
+  const uint32_t loopAt=millis();
+  if(lastMiningLoopAt){const uint32_t gap=loopAt-lastMiningLoopAt;if(gap>loopMaxGap)loopMaxGap=gap;if(gap>=100U){++loopSlowCount;LanDiagnostics::recordEvent(LanDiagnostics::EV_LOOP_SLOW,0,activeGeneration(),gap,0,255,0,runPoolMaxMs,flushMaxMs);}}
+  lastMiningLoopAt=loopAt;
+  const uint8_t beforeWindow=autoPace.window;const uint32_t beforeGap=submitMinGapMs;
+  runPool();const uint32_t afterPool=millis();if(afterPool-loopAt>runPoolMaxMs)runPoolMaxMs=afterPool-loopAt;
+  flushFoundShares();const uint32_t afterFlush=millis();if(afterFlush-afterPool>flushMaxMs)flushMaxMs=afterFlush-afterPool;
+  if(beforeWindow!=autoPace.window||beforeGap!=submitMinGapMs)LanDiagnostics::recordEvent(LanDiagnostics::EV_PACE,0,activeGeneration(),submitMinGapMs,jobDiff,255,autoPace.window,beforeGap,beforeWindow);
   uint32_t now=millis();
   static uint32_t lastDualCheck=0;
   if(now-lastDualCheck>=5000U){

@@ -5,7 +5,7 @@ root=Path(__file__).resolve().parents[1]
 src=(root/'PEPEWMiner/PEPEWMiner.ino').read_text()
 lan=(root/'PEPEWMiner/lan_diagnostics.h').read_text()
 workflow=(root/'.github/workflows/auto-ota-stable.yml').read_text()
-assert 'LanDiagnostics::publish(s);' in src
+assert 'LanDiagnostics::publish(s,ecoDue);' in src
 assert 'xQueueOverwrite(snapshots,&s)' in lan and 'xQueuePeek(snapshots,&s,0)' in lan
 assert 'xTaskCreatePinnedToCore(task,"lan_diag",12288,nullptr,1,nullptr,0)' in lan
 assert 'WebServer(8080)' not in lan and '/api/v1/metrics' not in lan and 'WebServer(80)' in lan

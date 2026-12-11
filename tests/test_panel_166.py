@@ -54,3 +54,11 @@ formatter=lan[lan.index('inline int formatSnapshotJson'):lan.index('inline void 
 for field in ('core0_hps','core1_hps','core0_found','core0_accepted','stale_session','ack_p95_upper_ms','disconnect_ack_silent','benchmark_hps','bench_matrix_us','queue_age_sum_ms'):
     assert '\\"'+field+'\\"' in formatter,field
 print('1.6.8 compact overview and retained diagnostic fields PASS')
+
+# v1.6.8 expanded telemetry must be present in both history formats.
+for field in ('rx_bytes','rx_frames','session_rx_bytes','session_rx_frames','rx_byte_age_ms','rx_frame_age_ms','rx_budget_hits','rx_read_errors','rx_partial_bytes','rx_timeout_buffered','rx_timeout_partial','tx_frames','tx_bytes','tx_max_ms','loop_max_gap_ms','pool_loop_max_ms','flush_max_ms','loop_slow_count','sample_missed','internal_heap_free','core0_matrix_ms_total','core1_matrix_ms_total','core0_matrix_count','core1_matrix_count','core0_hash_age_ms','core1_hash_age_ms','logger_skipped','event_skipped'):
+    assert '\\"'+field+'\\"' in formatter,field
+    assert field in lan[lan.index('inline int formatHistoryCsv'):lan.index('inline void serveHistoryCsv')],field
+assert 'session,sequence,aux1,aux2' in lan
+assert 'EV_RX_FRAME' in lan and 'EV_TX_FRAME' in lan and 'EV_RX_STATE' in lan
+print('1.6.8 extended diagnostic fields PASS')
