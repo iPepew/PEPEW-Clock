@@ -31,6 +31,8 @@
 #include "lan_diagnostics.h"
 #include "pool_rate_window.h"
 #include "stratum_recovery.h"
+#include "stratum_jobs.h"
+#include "stratum_pacing.h"
 #include "web_theme.h"
 #include "pepew_qr.h"
 #include "pepew_timezone.h"
@@ -41,7 +43,7 @@
 #include <ctype.h>
 #include <atomic>
 
-#define FW_VERSION "1.6.6"
+#define FW_VERSION "1.6.7"
 #define PEPEW_BENCHMARK_BUILD FW_VERSION
 // The WORKING wiring verified with v1.4.x. DO NOT use the old v1.2 ZIP pin order.
 #define TFT_CS   10
@@ -96,17 +98,21 @@ uint32_t retryAt=0, lastRx=0, sessionConnectedAt=0;
 // consecutive ACK timeouts; ordinary server replies normally arrive < 5s.
 // Mining still continues independently while the network session is active.
 struct OutstandingShare { uint32_t id; uint32_t sentAt; double wireDiff; };
-static const uint8_t MAX_OUTSTANDING_SHARES = 2;
+static const uint8_t MAX_OUTSTANDING_SHARES = PepewAutoPace::MAX_WINDOW;
+static PepewAutoPace autoPace;
+static PepewJobLedger submitJobs;
+static PepewLateLedger lateAcks;
+static uint32_t lateResolved=0,txLostCandidates=0;
 static const uint8_t MAX_CONSECUTIVE_ACK_TIMEOUTS = 3;
 static const uint32_t SHARE_ACK_TIMEOUT_MS=9000U;
 static const uint32_t SHARE_MIN_GAP_FLOOR_MS=2500U;
 static const uint32_t SHARE_MIN_GAP_CEIL_MS=5000U;
-// AUTO is conservative initially and can adapt down to the old FAST floor.
-uint32_t pacingFloorMs=1200U, pacingCeilMs=SHARE_MIN_GAP_CEIL_MS;
+// Candidate AUTO begins at 1200 ms; decreases only after positive ACKs with backlog.
+uint32_t pacingFloorMs=PepewAutoPace::MIN_GAP, pacingCeilMs=SHARE_MIN_GAP_CEIL_MS;
 bool pacingFast=false;
 bool pacingAuto=true;
 const char *pacingModeName(){return pacingAuto?"AUTO":(pacingFast?"FAST":"SAFE");}
-uint32_t submitMinGapMs=SHARE_MIN_GAP_FLOOR_MS;
+uint32_t submitMinGapMs=1200U;
 uint32_t shareTxFailures=0, shareAckCount=0;
 uint64_t totalAckLagMs=0;
 uint8_t replySuccessStreak=0;
@@ -193,7 +199,7 @@ void publishMiningWork(const uint8_t header[76],const uint8_t nextTarget[32]) {
 }
 void authorizeMiningWork() {
   portENTER_CRITICAL(&miningMux);
-  if(active && online && authorized) { sharedWork.enabled=true;sharedWork.generation++; }
+  if(active && online && authorized) { sharedWork.enabled=true; } // retain the registered job generation
   portEXIT_CRITICAL(&miningMux);
 }
 void miningTask(void *arg) {
@@ -319,9 +325,9 @@ void logShareFlow() {
   const MinerSnapshot snapshot=readMinerSnapshot();
   const uint32_t queueDepth=shareQueue?(uint32_t)uxQueueMessagesWaiting(shareQueue):0U;
   const int64_t unknownFound=(int64_t)snapshot.found-(int64_t)submittedShares
-      -(int64_t)staleCandidates-(int64_t)snapshot.queueDropped-(int64_t)queueDepth;
+      -(int64_t)staleCandidates-(int64_t)snapshot.queueDropped-(int64_t)queueDepth-(int64_t)txLostCandidates;
   const int64_t unknownSent=(int64_t)submittedShares-(int64_t)accepted
-      -(int64_t)rejected-(int64_t)shareReplyTimeouts
+      -(int64_t)rejected-((int64_t)shareReplyTimeouts-(int64_t)lateResolved)
       -(int64_t)discardedInflight-(int64_t)pendingCount;
   const uint32_t now=millis();
   SerialTrace::event("FLOW_FOUND\tfound=%lu sent=%lu stale=%lu queue=%lu queueDropped=%lu unknown=%lld",
@@ -332,6 +338,7 @@ void logShareFlow() {
       (unsigned long)submittedShares,(unsigned long)accepted,(unsigned long)rejected,
       (unsigned long)shareReplyTimeouts,(unsigned long)discardedInflight,
       (unsigned)pendingCount,(unsigned long)unmatchedAcks,(long long)unknownSent);
+  SerialTrace::event("FLOW_V167\tlateResolved=%lu txLost=%lu window=%u",(unsigned long)lateResolved,(unsigned long)txLostCandidates,(unsigned)(pacingAuto?autoPace.window:2U));
   SerialTrace::event("FLOW_RX\tbytes=%lu frames=%lu byteAgeMs=%lu frameAgeMs=%lu wifi=%u socket=%u gapMs=%lu pace=%s clean=%lu keep=%lu",
       (unsigned long)rxByteCount,(unsigned long)rxFrameCount,
       (unsigned long)(lastRxByteAt?now-lastRxByteAt:0U),
@@ -376,7 +383,7 @@ void serialCommand(const char *cmd) {
     dualWanted=true;prefs.putBool("dual_off",false);
     tryEnableDual();
   } else if(!strcmp(cmd,"PACE AUTO")) {
-    pacingAuto=true;pacingFast=false;pacingFloorMs=1200U;pacingCeilMs=SHARE_MIN_GAP_CEIL_MS;submitMinGapMs=SHARE_MIN_GAP_FLOOR_MS;replySuccessStreak=0;
+    pacingAuto=true;pacingFast=false;pacingFloorMs=PepewAutoPace::MIN_GAP;pacingCeilMs=SHARE_MIN_GAP_CEIL_MS;submitMinGapMs=1200U;replySuccessStreak=0;autoPace.reset();
     SerialTrace::event("PACE\tmode=AUTO");
   } else if(!strcmp(cmd,"PACE FAST")) {
     pacingFloorMs=1200U;pacingCeilMs=3000U;submitMinGapMs=pacingFloorMs;
@@ -712,7 +719,8 @@ void startSetup() {
   if(configure) return;
   configure=true; clockOtaSuspend(true); online=authorized=subscribed=active=false; pauseMining(); pool.stop();
   if(!LanDiagnostics::suspendForSetup()){Serial.println("LAN task did not stop; rebooting safely");ESP.restart();return;}
-  for(auto &slot:outstanding) slot.id=0; pendingCount=0;
+  discardedInflight+=(uint32_t)pendingCount;
+  for(auto &slot:outstanding) slot.id=0; pendingCount=0;submitJobs.clear();lateAcks.clear();autoPace.reset();
   // Enable RF before drawing credentials from the hardware RNG.
   WiFi.setAutoReconnect(false);WiFi.mode(WIFI_AP);
   setupKey=setupRandomPassword();setupCsrf=LanDiagnostics::randomHex();setupLoginNonce=LanDiagnostics::randomHex();setupSession="";
@@ -918,6 +926,7 @@ bool newJob(cJSON *p) {
   lastJobAt=millis();
   publishMiningWork(h,target);
   const uint32_t generation=activeGeneration();
+  if(!submitJobs.put(generation,id.c_str(),extra2.c_str(),tm.c_str(),jobDiff,cJSON_IsTrue(cJSON_GetArrayItem(p,8))))return false;
   SerialTrace::event("JOB\tgen=%lu\tjob=%s\twireDiff=%.9g\tntime=%s",
      (unsigned long)generation,job.c_str(),jobDiff,jobTime.c_str());
   // Detailed headers (150+ hex chars) are useful only during PoW debugging;
@@ -943,6 +952,7 @@ void drop(const char *reason) {
     (unsigned long)(lastRxFrameAt?millis()-lastRxFrameAt:0U));
   pool.stop();online=authorized=subscribed=active=false;pauseMining();
   for(auto &slot:outstanding) slot.id=0;pendingCount=0;consecutiveReplyTimeouts=0;
+  submitJobs.clear();lateAcks.clear();autoPace.reset();
   // Preserve adaptive pacing through reconnects. Previous versions reset it
   // immediately, cancelling every backoff adjustment after an ACK timeout.
   replySuccessStreak=0;
@@ -982,10 +992,10 @@ int findOutstanding(uint32_t id) {
     if(outstanding[i].id==id) return i;
   return -1;
 }
-bool addOutstanding(uint32_t id,uint32_t now) {
+bool addOutstanding(uint32_t id,uint32_t now,double wireDiff) {
   for(auto &slot:outstanding) {
     if(slot.id==0) {
-      slot.id=id;slot.sentAt=now;slot.wireDiff=jobDiff;pendingCount++;return true;
+      slot.id=id;slot.sentAt=now;slot.wireDiff=wireDiff;pendingCount++;return true;
     }
   }
   return false;
@@ -1009,10 +1019,10 @@ void message(cJSON *root) {
         SerialTrace::event("DIFFICULTY\twire=%.12g",nextDiff);
       }
     } else if(!strcmp(method,"mining.notify")) {
-      // Observe clean_jobs; no change to job validity in the diagnostic build.
+      // Job ledger retains previous generations only when clean_jobs is false.
       const cJSON *clean=cJSON_GetArrayItem(params,8);
       if(cJSON_IsTrue(clean))notifyClean++;else notifyKeep++;
-      active=newJob(params);if(!active)pauseMining();
+      active=newJob(params);if(!active){submitJobs.clear();pauseMining();}
       SerialTrace::event("NOTIFY\tclean=%u totalClean=%lu totalKeep=%lu queue=%u",
         (unsigned)cJSON_IsTrue(clean),(unsigned long)notifyClean,
         (unsigned long)notifyKeep,
@@ -1058,14 +1068,26 @@ void message(cJSON *root) {
       (unsigned long)id,(unsigned long)elapsed);
     clearOutstanding(index);consecutiveReplyTimeouts=0;lastMatchedAckAt=millis();
     // Recover pacing after four consecutive positive ACKs, never after rejects.
-    if(!(ok&&cJSON_IsTrue(res)))replySuccessStreak=0;
+    if(pacingAuto){
+      if(ok&&cJSON_IsTrue(res))autoPace.positive(submitMinGapMs,shareQueue&&uxQueueMessagesWaiting(shareQueue)>0,elapsed);
+      else autoPace.negative(submitMinGapMs,pacingCeilMs);
+    }else if(!(ok&&cJSON_IsTrue(res)))replySuccessStreak=0;
     else if(++replySuccessStreak>=4) {
       replySuccessStreak=0;
       if(submitMinGapMs>pacingFloorMs)
         submitMinGapMs=std::max(pacingFloorMs,submitMinGapMs-250U);
     }
   } else if(id>=3 && id<=2000000000.0 && id==floor(id)) {
-    // An ACK that arrives after its 9s timeout used to disappear silently.
+    PepewLateAck late;
+    if(lateAcks.take((uint32_t)id,millis(),late)){
+      ++lateResolved;lastMatchedAckAt=millis();consecutiveReplyTimeouts=0;
+      if(ok&&cJSON_IsTrue(res)){
+        ++accepted;acceptedWireDiffSum+=late.wireDiff;
+        poolRateWindow.credit((uint64_t)esp_timer_get_time()/1000000ULL,late.wireDiff);
+      }else{++rejected;rejectedWireDiffSum+=late.wireDiff;}
+      ++shareAckCount;totalAckLagMs+=millis()-late.sentAt;
+      SerialTrace::event("LATE_ACK\tid=%lu\tok=%u",(unsigned long)id,(unsigned)(ok&&cJSON_IsTrue(res)));return;
+    }
     unmatchedAcks++;
     SerialTrace::event("UNMATCHED_ACK\tid=%lu\tok=%u",
       (unsigned long)id,(unsigned)(ok&&cJSON_IsTrue(res)));
@@ -1094,7 +1116,7 @@ void runPool() {
   if(!pool.connected()||millis()-lastRx>180000) {drop("Pool reconnect");return;}
   // Avoid starving draw loop due to a burst of network packets.
   int readCount=0;
-  while(pool.available()&&readCount++<1024) {
+  while(pool.available()&&readCount++<4096) {
     int ch=pool.read();if(ch<0)break;
     ++rxByteCount;lastRxByteAt=millis();
     if(ch=='\n') {
@@ -1113,12 +1135,15 @@ void runPool() {
   // This avoids expiring an ACK that is already waiting in the socket buffer.
   for(int i=0;i<MAX_OUTSTANDING_SHARES;i++) {
     if(outstanding[i].id!=0 && millis()-outstanding[i].sentAt>SHARE_ACK_TIMEOUT_MS) {
+      if(pool.available() && millis()-outstanding[i].sentAt<SHARE_ACK_TIMEOUT_MS+1000U)continue;
+      lateAcks.add(outstanding[i].id,outstanding[i].sentAt,millis(),outstanding[i].wireDiff);
       SerialTrace::event("ACK_TIMEOUT\tid=%lu\tage_ms=%lu rxAgeMs=%lu pending=%u socket=%u wifiRssi=%d",
         (unsigned long)outstanding[i].id,(unsigned long)(millis()-outstanding[i].sentAt),
         (unsigned long)(millis()-lastRx),(unsigned)pendingCount,
         (unsigned)pool.connected(),WiFi.RSSI());
       shareReplyTimeouts++;consecutiveReplyTimeouts++;replySuccessStreak=0;
-      submitMinGapMs=std::min(pacingCeilMs,submitMinGapMs+750U);
+      if(pacingAuto)autoPace.negative(submitMinGapMs,pacingCeilMs);
+      else submitMinGapMs=std::min(pacingCeilMs,submitMinGapMs+750U);
       clearOutstanding(i);
     }
   }
@@ -1145,27 +1170,32 @@ void flushFoundShares() {
   // Only the loop consumes the queue; the mining worker only appends.
   ShareCandidate head;
   for(unsigned i=0;i<12 && xQueuePeek(shareQueue,&head,0)==pdTRUE;++i){
-    if(head.generation==activeGeneration())break;
+    if(submitJobs.find(head.generation))break;
     if(xQueueReceive(shareQueue,&head,0)==pdTRUE)++staleCandidates;
   }
   // Preserve valid queued candidates while pending slots or pacing limit submissions.
-  if(pendingCount>=MAX_OUTSTANDING_SHARES)return;
+  const uint8_t window=pacingAuto?autoPace.window:2U;
+  if(pendingCount>=window || pool.available())return;
   if(lastSubmitAt && now-lastSubmitAt<submitMinGapMs)return;
   for(const auto &slot:outstanding)if(slot.id && now-slot.sentAt>9000U)return;
   ShareCandidate candidate;int examined=0;
   while(examined++<12 && xQueueReceive(shareQueue,&candidate,0)==pdTRUE) {
-    if(candidate.generation!=activeGeneration()) {staleCandidates++;continue;}
+    const PepewSubmitJob *original=submitJobs.find(candidate.generation);
+    if(!original) {staleCandidates++;continue;}
     char hex[9];snprintf(hex,sizeof(hex),"%08lx",(unsigned long)candidate.nonce);
-    if(sequence>=2000000000)sequence=3;
-    uint32_t id=sequence++;
-    if(!addOutstanding(id,now))return;
-    if(!request(id,"mining.submit",{wallet+"."+stratumWorker,job,extra2,jobTime,hex})){
-      drop("Stratum submit TX failed");return;
+    uint32_t id;
+    do {if(sequence>=2000000000)sequence=3;id=sequence++;}
+    while(findOutstanding(id)>=0 || lateAcks.contains(id,now));
+    // Full write is counted exactly once; a partial write has unknown outcome.
+    if(!request(id,"mining.submit",{wallet+"."+stratumWorker,String(original->id),String(original->extra2),String(original->ntime),hex})){
+      ++txLostCandidates;drop("Stratum submit TX failed");return;
     }
+    ++submittedShares;
+    if(!addOutstanding(id,millis(),original->wireDiff)){++discardedInflight;drop("Share ledger capacity error");return;}
     SerialTrace::event("SUBMIT\tid=%lu\tjob=%s\tgen=%lu\tnonce=%s\twireDiff=%.12g\tqueued=%u",
-       (unsigned long)id,job.c_str(),(unsigned long)candidate.generation,
-       hex,jobDiff,(unsigned)uxQueueMessagesWaiting(shareQueue));
-    lastSubmitAt=now;submittedShares++;return;
+       (unsigned long)id,original->id,(unsigned long)candidate.generation,
+       hex,original->wireDiff,(unsigned)uxQueueMessagesWaiting(shareQueue));
+    lastSubmitAt=millis();return;
   }
 }
 void updateRate() {

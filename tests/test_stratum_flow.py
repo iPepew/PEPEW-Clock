@@ -21,12 +21,12 @@ checks = {
         "++rxByteCount;" in src and "++rxFrameCount;" in src,
     "late ACK tracking":
         "unmatchedAcks++;" in src,
-    "AUTO default starts with the conservative SAFE gap":
-        "bool pacingAuto=true;" in src and "SHARE_MIN_GAP_FLOOR_MS=2500U" in src and "submitMinGapMs=SHARE_MIN_GAP_FLOOR_MS;" in src,
+    "AUTO candidate starts at 1200ms, SAFE remains explicit":
+        "bool pacingAuto=true;" in src and "SHARE_MIN_GAP_FLOOR_MS=2500U" in src and "submitMinGapMs=1200U;" in src,
     "fast mode is explicit":
         '"PACE FAST"' in src and "pacingFloorMs=1200U" in src,
-    "no change to two in-flight limit":
-        "MAX_OUTSTANDING_SHARES = 2;" in src,
+    "bounded adaptive in-flight limit":
+        "MAX_OUTSTANDING_SHARES = PepewAutoPace::MAX_WINDOW;" in src and "pendingCount>=window" in src,
     "periodic ledger snapshot":
         "logShareFlow();\n      logWindowComparison" in src,
 }

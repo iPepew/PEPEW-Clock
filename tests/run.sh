@@ -19,6 +19,8 @@ c++ -std=c++11 -O2 -ffp-contract=off "$root/tests/test_pow_optimization.cpp" ./*
 rm reference164.o
 c++ -std=c++11 "$root/tests/test_stratum_recovery.cpp" -o stratum_recovery
 ./stratum_recovery
+c++ -std=c++11 "$root/tests/test_stratum_jobs.cpp" -o stratum_jobs
+./stratum_jobs
 python3 "$root/tests/test_panel_166.py"
 python3 "$root/tests/test_v166_experiments.py"
 c++ -std=c++11 "$root/tests/test_lan_auth.cpp" sha256_compat.o -o lan_auth

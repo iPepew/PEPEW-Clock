@@ -1,0 +1,28 @@
+#include "../PEPEWMiner/stratum_jobs.h"
+#include "../PEPEWMiner/stratum_pacing.h"
+#include <cassert>
+#include <cstdio>
+int main(){
+ PepewJobLedger j;
+ assert(j.put(1,"job1","00","12345678",98.304,true));
+ assert(j.put(2,"job2","01","12345679",196.608,false));
+ assert(j.find(1)&&j.find(2));assert(j.find(1)->wireDiff==98.304);
+ assert(!strcmp(j.find(1)->extra2,"00")&&!strcmp(j.find(1)->ntime,"12345678"));
+ assert(j.put(3,"job1","02","12345680",100,false));assert(!j.find(1)&&j.find(3));
+ assert(j.put(4,"job4","03","12345681",100,true));assert(!j.find(2)&&!j.find(3)&&j.find(4));
+ for(unsigned i=5;i<=12;++i){char id[16];snprintf(id,sizeof(id),"job%u",i);assert(j.put(i,id,"00","12345678",100,false));}
+ assert(!j.find(4)&&j.find(12));j.clear();assert(!j.find(12));
+ PepewLateLedger late;PepewLateAck a;
+ late.add(3,10,9011,98.304);assert(late.contains(3,9020));assert(late.take(3,9020,a)&&a.wireDiff==98.304);assert(!late.take(3,9021,a));
+ late.add(4,100,9101,100);assert(!late.take(4,69102,a));
+ late.add(5,100,9101,100);late.clear();assert(!late.take(5,9200,a));
+ late.add(6,0xfffff000U,0xfffffff0U,100);assert(late.take(6,100U,a));
+ PepewAutoPace p;uint32_t gap=1200;
+ for(unsigned i=0;i<8;i++)p.positive(gap,false,100);assert(gap==1200&&p.window==2);
+ for(unsigned i=0;i<8;i++)p.positive(gap,true,200);assert(gap==1000&&p.window==3);
+ for(unsigned i=0;i<80;i++)p.positive(gap,true,200);assert(gap==100&&p.window==8);
+ p.negative(gap,5000);assert(gap==850&&p.window==4);
+ for(unsigned i=0;i<20;i++)p.negative(gap,5000);assert(gap==5000&&p.window==2);
+ p.reset();assert(p.window==2);
+ puts("Stratum job retention, bounded late ACK and adaptive pacing PASS");
+}
