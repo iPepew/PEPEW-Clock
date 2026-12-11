@@ -50,6 +50,16 @@ struct Snapshot {
 static QueueHandle_t snapshots=nullptr;
 static SemaphoreHandle_t historyLock=nullptr;
 static PepewHistory<Snapshot> history;
+enum EventKind : uint8_t {EV_CONNECT=1,EV_NOTIFY,EV_SUBMIT,EV_ACK,EV_TIMEOUT,EV_LATE_ACK,EV_UNMATCHED_ACK,EV_DISCONNECT,EV_TX_LOST};
+enum DisconnectKind : uint8_t {DISC_OTHER=0,DISC_ACK_SILENT,DISC_ACK_STALL,DISC_TCP,DISC_HANDSHAKE,DISC_WIFI,DISC_SETUP,DISC_OTA,DISC_RESET,DISC_PROTOCOL};
+struct StratumEvent {
+  uint64_t uptime_ms;
+  double wire_diff;
+  uint32_t request_id,generation,value;
+  uint8_t kind,core,detail;
+};
+static PepewHistory<StratumEvent> stratumEvents;
+static std::atomic<uint32_t> eventSkipped{0};
 static uint8_t historyMode=OFF;
 static uint32_t lastHistoryAllocation=0;
 static bool historyAllocationTried=false;
@@ -138,22 +148,42 @@ inline void publish(const Snapshot &s) {
   if(historyMode!=m||!history.append(s))historySkipped.fetch_add(1);
   xSemaphoreGive(historyLock);
 }
+// Network-loop events only. No raw job ID, wallet, IP, nonce or password.
+inline void recordEvent(uint8_t kind,uint32_t id,uint32_t generation,uint32_t value,double diff,uint8_t core,uint8_t detail){
+  const uint8_t m=mode.load();
+  if(!started.load()||m==OFF||paused.load())return;
+  if(m==ECO && (kind==EV_SUBMIT || (kind==EV_ACK&&detail==0)))return;
+  if(!historyLock||xSemaphoreTake(historyLock,0)!=pdTRUE){eventSkipped.fetch_add(1);return;}
+  StratumEvent e={uint64_t(esp_timer_get_time()/1000),diff,id,generation,value,kind,core,detail};
+  if(historyMode!=m||!stratumEvents.append(e))eventSkipped.fetch_add(1);
+  xSemaphoreGive(historyLock);
+}
 // LAN task owns allocation. Keep at least 1 MiB PSRAM available to other
 // subsystems and cap the ring to 4 MiB. Never allocate history in internal RAM.
 inline void ensureHistory(){
   if(!historyLock)return;
   const uint8_t desired=mode.load();const uint32_t now=millis();
-  if(historyMode==desired&&(desired==OFF||history.capacity()))return;
+  if(historyMode==desired&&(desired==OFF||history.capacity()||stratumEvents.capacity()))return;
   const bool changed=historyMode!=desired;
   if(!changed&&historyAllocationTried&&now-lastHistoryAllocation<60000UL)return;
   lastHistoryAllocation=now;historyAllocationTried=true;
   xSemaphoreTake(historyLock,portMAX_DELAY);
-  void *old=history.memory();history.attach(nullptr,0);historyMode=desired;
-  if(changed)historySkipped.store(0);
+  void *old=history.memory(),*oldEvents=stratumEvents.memory();history.attach(nullptr,0);stratumEvents.attach(nullptr,0);historyMode=desired;
+  if(changed){historySkipped.store(0);eventSkipped.store(0);}
   xSemaphoreGive(historyLock);
   if(old)heap_caps_free(old);
+  if(oldEvents)heap_caps_free(oldEvents);
   if(desired==OFF)return;
   const size_t reserve=1024U*1024U,capBytes=4U*1024U*1024U;
+  // Bounded events: ECO important events only; NORMAL/DEBUG record full flow.
+  size_t eventCount=desired==ECO?1024U:(desired==DEBUG?8192U:4096U);
+  void *eventMem=nullptr;
+  const size_t eventFree=heap_caps_get_free_size(MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+  while(eventCount>=256 && !eventMem){
+    if(eventFree>reserve+eventCount*sizeof(StratumEvent))eventMem=heap_caps_malloc(eventCount*sizeof(StratumEvent),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+    if(!eventMem)eventCount/=2;
+  }
+  if(eventMem){xSemaphoreTake(historyLock,portMAX_DELAY);stratumEvents.attach(eventMem,eventCount);xSemaphoreGive(historyLock);}
   const size_t freeBytes=heap_caps_get_free_size(MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
   if(freeBytes<=reserve)return;
   size_t available=freeBytes-reserve;
@@ -174,20 +204,22 @@ inline void ensureHistory(){
   }
 }
 inline void historySummary(String &html){
-  size_t count=0,capacity=0;double seconds=0;
+  size_t count=0,capacity=0,eventCount=0,eventCapacity=0;double seconds=0;
   if(historyLock){
     Snapshot first={},last={};
     xSemaphoreTake(historyLock,portMAX_DELAY);
-    count=history.count();capacity=history.capacity();const auto r=history.range();
+    count=history.count();capacity=history.capacity();eventCount=stratumEvents.count();eventCapacity=stratumEvents.capacity();const auto r=history.range();
     if(count&&history.read(r.first,first)&&history.read(r.end-1,last))seconds=last.uptime_s-first.uptime_s;
     xSemaphoreGive(historyLock);
   }
   html+=F("<h3>Built-in Data Logger (preview)</h3><dl><dt>History samples</dt><dd>");
   html+=String((unsigned long)count);html+=" / ";html+=String((unsigned long)capacity);
   html+=F("</dd><dt>Recorded span (minutes)</dt><dd>");html+=String(seconds/60.0,1);
-  html+=F("</dd><dt>Allocated PSRAM (KiB)</dt><dd>");html+=String((unsigned long)(capacity*sizeof(Snapshot)/1024U));
+  html+=F("</dd><dt>Allocated PSRAM (KiB)</dt><dd>");html+=String((unsigned long)((capacity*sizeof(Snapshot)+eventCapacity*sizeof(StratumEvent))/1024U));
   html+=F("</dd><dt>Skipped samples</dt><dd>");html+=String((unsigned long)historySkipped.load());
-  html+=F("</dd></dl><small>RAM only. Restart, mode change or OFF clears history. Capacity depends on free PSRAM. Long downloads may temporarily skip samples instead of overwriting pinned data.</small><p><a href='/history.csv'>Download history (CSV)</a> &nbsp; <a href='/history.jsonl'>Download history (JSONL)</a></p><form method='post' action='/history/clear'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'><button class='secondary'>Clear history</button></form>");
+  html+=F("</dd><dt>Stratum events</dt><dd>");html+=String((unsigned long)eventCount);html+=" / ";html+=String((unsigned long)eventCapacity);
+  html+=F("</dd><dt>Skipped events</dt><dd>");html+=String((unsigned long)eventSkipped.load());
+  html+=F("</dd></dl><small>RAM only. Restart, mode change or OFF clears history. Capacity depends on free PSRAM. Long downloads may temporarily skip samples instead of overwriting pinned data.</small><p><a href='/history.csv'>Download history (CSV)</a> &nbsp; <a href='/history.jsonl'>Download history (JSONL)</a> &nbsp; <a href='/stratum-events.csv'>Download Stratum log (CSV)</a></p><form method='post' action='/history/clear'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'><button class='secondary'>Clear history</button></form>");
 }
 inline bool sameSecret(const String &a,const String &b) {
   if(a.length()!=b.length())return false;
@@ -304,8 +336,9 @@ inline void serveHome() {
   html+=F("</fieldset><button type='submit'>Save &amp; Apply</button></form><small>Applies without restarting mining. HTTP on trusted LAN only; never forward ports. Windows Monitor uses a separate key.</small><form method='post' action='/key'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'><button class='secondary'>View / change monitoring key</button></form>");
   historySummary(html);
   if(poolName=="pool.pepepow.net" && walletAddress.length() && walletAddress.length()<=128 && pepewSafeIdentifier(walletAddress.c_str(),walletAddress.length())){
-    html+=F("<p><button type='button' class='secondary' id='edison-download' data-wallet='");html+=escapeHtml(walletAddress);html+=F("'>Download Edison statistics (JSON)</button><small id='edison-status' role='status'>Manual request from your browser.</small><a target='_blank' rel='noopener noreferrer' href='https://pool.pepepow.net/api/miner/");html+=escapeHtml(walletAddress);html+=F("'>Open Edison API directly</a></p>");
+    html+=F("<p><button type='button' class='secondary' id='edison-download' data-wallet='");html+=escapeHtml(walletAddress);html+=F("'>Download Pool Statistics (JSON)</button><small id='edison-status' role='status'>Manual request from your browser.</small><a target='_blank' rel='noopener noreferrer' href='https://pool.pepepow.net/api/miner/");html+=escapeHtml(walletAddress);html+=F("'>Open Pool API directly</a></p>");
   }
+  else html+=F("<p>Public statistics API is not available for the selected pool. Device history works independently of the pool.</p>");
   if(current!=OFF){html+=F("<p>API: ");html+=WiFi.localIP().toString();html+=F(":8080/api/v1/metrics</p>");}
   html+=F("</section><section id='system'><h2>System</h2><dl><dt>Profile</dt><dd>");html+=escapeHtml(profile);
   html+=F("</dd><dt>Device ID</dt><dd>");html+=deviceId;html+=F("</dd><dt>IP</dt><dd>");html+=WiFi.localIP().toString();
@@ -493,9 +526,34 @@ inline void exportHistory(bool csv){
 }
 inline void serveHistoryCsv(){exportHistory(true);}
 inline void serveHistoryJsonl(){exportHistory(false);}
+inline const char *eventName(uint8_t kind){
+  switch(kind){case EV_CONNECT:return "CONNECT";case EV_NOTIFY:return "NOTIFY";case EV_SUBMIT:return "SUBMIT";case EV_ACK:return "ACK";case EV_TIMEOUT:return "TIMEOUT";case EV_LATE_ACK:return "LATE_ACK";case EV_UNMATCHED_ACK:return "UNMATCHED_ACK";case EV_DISCONNECT:return "DISCONNECT";case EV_TX_LOST:return "TX_LOST";default:return "UNKNOWN";}
+}
+inline void serveStratumEvents(){
+  if(!adminAccess())return;
+  if(!historyLock){management->send(503,"text/plain","History unavailable");return;}
+  PepewHistory<StratumEvent>::Range range;
+  xSemaphoreTake(historyLock,portMAX_DELAY);const bool pinned=stratumEvents.pin(range);xSemaphoreGive(historyLock);
+  if(!pinned){management->send(404,"text/plain","No recorded Stratum events");return;}
+  management->sendHeader("Content-Disposition","attachment; filename=pepew-stratum-events.csv");
+  management->setContentLength(CONTENT_LENGTH_UNKNOWN);management->send(200,"text/csv; charset=utf-8","");
+  management->sendContent("uptime_ms,event,request_id,generation,value,wire_diff,core,detail\n");
+  const uint32_t began=millis();bool complete=true;char row[200];
+  for(uint64_t seq=range.first;seq<range.end;++seq){
+    if(paused.load()||millis()-began>=90000UL||!management->client().connected()){complete=false;break;}
+    StratumEvent e={};
+    xSemaphoreTake(historyLock,portMAX_DELAY);const bool ok=stratumEvents.read(seq,e);xSemaphoreGive(historyLock);
+    if(!ok){complete=false;break;}
+    const int n=snprintf(row,sizeof(row),"%llu,%s,%lu,%lu,%lu,%.12g,%u,%u\n",(unsigned long long)e.uptime_ms,eventName(e.kind),(unsigned long)e.request_id,(unsigned long)e.generation,(unsigned long)e.value,e.wire_diff,(unsigned)e.core,(unsigned)e.detail);
+    if(n<0||size_t(n)>=sizeof(row)){complete=false;break;}
+    management->sendContent(row,size_t(n));if((seq&15U)==15U)vTaskDelay(1);
+  }
+  xSemaphoreTake(historyLock,portMAX_DELAY);stratumEvents.unpin();xSemaphoreGive(historyLock);
+  if(complete&&!paused.load()&&management->client().connected())management->sendContent("");else management->client().stop();
+}
 inline void clearHistory(){
   if(!verifiedPost())return;
-  if(historyLock){xSemaphoreTake(historyLock,portMAX_DELAY);history.clear();historySkipped.store(0);xSemaphoreGive(historyLock);}
+  if(historyLock){xSemaphoreTake(historyLock,portMAX_DELAY);history.clear();stratumEvents.clear();historySkipped.store(0);eventSkipped.store(0);xSemaphoreGive(historyLock);}
   management->sendHeader("Location","/#diagnostics");management->send(303,"text/plain","History cleared");
 }
 inline void serveAdminSnapshot(){
@@ -534,7 +592,7 @@ inline void task(void*) {
     }
     if(!management){
       management=new(std::nothrow) WebServer(80);
-      if(management){management->collectHeaders(keys,2);management->on("/",HTTP_GET,serveHome);management->on("/login",HTTP_GET,loginPage);management->on("/login",HTTP_POST,loginSubmit);management->on("/login.js",HTTP_GET,loginScript);management->on("/logout",HTTP_POST,logout);management->on("/miner-mode",HTTP_POST,saveMiningMode);management->on("/snapshot.json",HTTP_GET,serveAdminSnapshot);management->on("/history.csv",HTTP_GET,serveHistoryCsv);management->on("/history.jsonl",HTTP_GET,serveHistoryJsonl);management->on("/history/clear",HTTP_POST,clearHistory);management->on("/panel.js",HTTP_GET,panelScript);management->on("/diagnostics",HTTP_POST,saveMode);management->on("/timezone",HTTP_GET,timezonePage);management->on("/timezone",HTTP_POST,saveTimezone);management->on("/timezone.js",HTTP_GET,timezoneScript);management->on("/setup",HTTP_POST,openSetup);management->on("/setup/confirm",HTTP_POST,confirmSetup);management->on("/key",HTTP_POST,viewKey);management->on("/key/rotate",HTTP_POST,rotateKey);management->on("/reset",HTTP_POST,resetWarning);management->on("/reset/review",HTTP_POST,resetReview);management->on("/reset/confirm",HTTP_POST,resetConfirm);management->begin();}
+      if(management){management->collectHeaders(keys,2);management->on("/",HTTP_GET,serveHome);management->on("/login",HTTP_GET,loginPage);management->on("/login",HTTP_POST,loginSubmit);management->on("/login.js",HTTP_GET,loginScript);management->on("/logout",HTTP_POST,logout);management->on("/miner-mode",HTTP_POST,saveMiningMode);management->on("/snapshot.json",HTTP_GET,serveAdminSnapshot);management->on("/history.csv",HTTP_GET,serveHistoryCsv);management->on("/history.jsonl",HTTP_GET,serveHistoryJsonl);management->on("/stratum-events.csv",HTTP_GET,serveStratumEvents);management->on("/history/clear",HTTP_POST,clearHistory);management->on("/panel.js",HTTP_GET,panelScript);management->on("/diagnostics",HTTP_POST,saveMode);management->on("/timezone",HTTP_GET,timezonePage);management->on("/timezone",HTTP_POST,saveTimezone);management->on("/timezone.js",HTTP_GET,timezoneScript);management->on("/setup",HTTP_POST,openSetup);management->on("/setup/confirm",HTTP_POST,confirmSetup);management->on("/key",HTTP_POST,viewKey);management->on("/key/rotate",HTTP_POST,rotateKey);management->on("/reset",HTTP_POST,resetWarning);management->on("/reset/review",HTTP_POST,resetReview);management->on("/reset/confirm",HTTP_POST,resetConfirm);management->begin();}
     }
     if(mode.load()==OFF)closeServer(metrics);
     else if(!metrics){

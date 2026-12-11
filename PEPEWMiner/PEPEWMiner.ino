@@ -946,6 +946,7 @@ bool newJob(cJSON *p) {
   publishMiningWork(h,target);
   const uint32_t generation=activeGeneration();
   if(!submitJobs.put(generation,id.c_str(),extra2.c_str(),tm.c_str(),jobDiff,cJSON_IsTrue(cJSON_GetArrayItem(p,8))))return false;
+  LanDiagnostics::recordEvent(LanDiagnostics::EV_NOTIFY,0,generation,shareQueue?uxQueueMessagesWaiting(shareQueue):0,jobDiff,255,cJSON_IsTrue(cJSON_GetArrayItem(p,8))?1:0);
   SerialTrace::event("JOB\tgen=%lu\tjob=%s\twireDiff=%.9g\tntime=%s",
      (unsigned long)generation,job.c_str(),jobDiff,jobTime.c_str());
   // Detailed headers (150+ hex chars) are useful only during PoW debugging;
@@ -962,11 +963,17 @@ bool newJob(cJSON *p) {
 }
 void drop(const char *reason) {
   if(online){
-    if(!strcmp(reason,"Stratum silent after share ACK timeout"))++disconnectAckSilent;
-    else if(!strcmp(reason,"Stratum sustained ACK stall")||!strcmp(reason,"Repeated Stratum share ACK timeouts; reconnect"))++disconnectAckStall;
-    else if(!strcmp(reason,"Pool reconnect"))++disconnectTcp;
-    else if(!strcmp(reason,"Stratum handshake/job timeout"))++disconnectHandshake;
-    else if(!strcmp(reason,"WiFi lost"))++disconnectWifi;
+    uint8_t detail=LanDiagnostics::DISC_OTHER;
+    if(!strcmp(reason,"Stratum silent after share ACK timeout")){++disconnectAckSilent;detail=LanDiagnostics::DISC_ACK_SILENT;}
+    else if(!strcmp(reason,"Stratum sustained ACK stall")||!strcmp(reason,"Repeated Stratum share ACK timeouts; reconnect")){++disconnectAckStall;detail=LanDiagnostics::DISC_ACK_STALL;}
+    else if(!strcmp(reason,"Pool reconnect")){++disconnectTcp;detail=LanDiagnostics::DISC_TCP;}
+    else if(!strcmp(reason,"Stratum handshake/job timeout")){++disconnectHandshake;detail=LanDiagnostics::DISC_HANDSHAKE;}
+    else if(!strcmp(reason,"WiFi lost")){++disconnectWifi;detail=LanDiagnostics::DISC_WIFI;}
+    else if(strstr(reason,"setup")||strstr(reason,"Setup")||!strcmp(reason,"Wi-Fi recovery"))detail=LanDiagnostics::DISC_SETUP;
+    else if(!strcmp(reason,"OTA firmware transfer"))detail=LanDiagnostics::DISC_OTA;
+    else if(!strcmp(reason,"Factory Reset"))detail=LanDiagnostics::DISC_RESET;
+    else if(strstr(reason,"JSON")||strstr(reason,"difficulty")||strstr(reason,"subscribe")||strstr(reason,"authorize")||strstr(reason,"subscription"))detail=LanDiagnostics::DISC_PROTOCOL;
+    LanDiagnostics::recordEvent(LanDiagnostics::EV_DISCONNECT,0,activeGeneration(),pendingCount,jobDiff,255,detail);
   }
   SerialTrace::event("DISCONNECT\treason=%s\tA=%lu\tR=%lu\tsent=%lu",
     reason,(unsigned long)accepted,(unsigned long)rejected,(unsigned long)submittedShares);
@@ -1092,6 +1099,7 @@ void message(cJSON *root) {
       outstanding[index].wireDiff,(unsigned long)accepted,(unsigned long)rejected);
     uint32_t elapsed=millis()-outstanding[index].sentAt;
     totalAckLagMs+=elapsed;shareAckCount++;ackHistogram.record(elapsed);
+    LanDiagnostics::recordEvent(LanDiagnostics::EV_ACK,(uint32_t)id,0,elapsed,outstanding[index].wireDiff,outstanding[index].core,positive?0:uint8_t(rejection)+1);
     SerialTrace::event("ACK_LATENCY\tid=%lu\tms=%lu",
       (unsigned long)id,(unsigned long)elapsed);
     clearOutstanding(index);consecutiveReplyTimeouts=0;lastMatchedAckAt=millis();
@@ -1111,18 +1119,20 @@ void message(cJSON *root) {
     PepewLateAck late;
     if(lateAcks.take((uint32_t)id,millis(),late)){
       ++lateResolved;lastMatchedAckAt=millis();consecutiveReplyTimeouts=0;
+      uint8_t eventDetail=0;
       if(ok&&cJSON_IsTrue(res)){
         ++accepted;++coreAccepted[late.core];acceptedWireDiffSum+=late.wireDiff;
         poolRateWindow.credit((uint64_t)esp_timer_get_time()/1000000ULL,late.wireDiff);
       }else{
         ++rejected;rejectedWireDiffSum+=late.wireDiff;
         const PepewReject rejection=pepewClassifyReject(cJSON_IsNumber(cJSON_GetArrayItem(err,0))?cJSON_GetArrayItem(err,0)->valueint:0,cJSON_IsArray(err)?item(err,1).c_str():nullptr);
-        ++rejectReasons[rejection];if(pacingAuto&&rejection==POOL_REJECT_RATE_LIMIT)autoPace.limited(submitMinGapMs,pacingCeilMs);
+        ++rejectReasons[rejection];eventDetail=uint8_t(rejection)+1;if(pacingAuto&&rejection==POOL_REJECT_RATE_LIMIT)autoPace.limited(submitMinGapMs,pacingCeilMs);
       }
       const uint32_t elapsed=millis()-late.sentAt;++shareAckCount;totalAckLagMs+=elapsed;ackHistogram.record(elapsed);
+      LanDiagnostics::recordEvent(LanDiagnostics::EV_LATE_ACK,(uint32_t)id,0,elapsed,late.wireDiff,late.core,eventDetail);
       SerialTrace::event("LATE_ACK\tid=%lu\tok=%u",(unsigned long)id,(unsigned)(ok&&cJSON_IsTrue(res)));return;
     }
-    unmatchedAcks++;
+    unmatchedAcks++;LanDiagnostics::recordEvent(LanDiagnostics::EV_UNMATCHED_ACK,(uint32_t)id,0,0,0,255,(ok&&cJSON_IsTrue(res))?0:1);
     SerialTrace::event("UNMATCHED_ACK\tid=%lu\tok=%u",
       (unsigned long)id,(unsigned)(ok&&cJSON_IsTrue(res)));
   }
@@ -1136,6 +1146,7 @@ void runPool() {
     if((int32_t)(millis()-retryAt)<0) return;
     if(!pool.connect(poolHost.c_str(),poolPort,2500)) {drop("Pool unreachable");return;}
     online=true;++lanPoolConnections;lastRx=millis();sessionConnectedAt=lastRx;note("Subscribing");
+    LanDiagnostics::recordEvent(LanDiagnostics::EV_CONNECT,0,0,lanPoolConnections,0,255,0);
     SerialTrace::event("CONNECT\tworker=%s\thost=%s\tport=%u",stratumWorker.c_str(),poolHost.c_str(),(unsigned)poolPort);
     if(!request(1,"mining.subscribe",{"PEPEW-Clock/" FW_VERSION}))drop("Stratum subscribe TX failed");return;
   }
@@ -1171,6 +1182,7 @@ void runPool() {
     if(outstanding[i].id!=0 && millis()-outstanding[i].sentAt>SHARE_ACK_TIMEOUT_MS) {
       if(pool.available() && millis()-outstanding[i].sentAt<SHARE_ACK_TIMEOUT_MS+1000U)continue;
       lateAcks.add(outstanding[i].id,outstanding[i].sentAt,millis(),outstanding[i].wireDiff,outstanding[i].core);
+      LanDiagnostics::recordEvent(LanDiagnostics::EV_TIMEOUT,outstanding[i].id,0,millis()-outstanding[i].sentAt,outstanding[i].wireDiff,outstanding[i].core,0);
       SerialTrace::event("ACK_TIMEOUT\tid=%lu\tage_ms=%lu rxAgeMs=%lu pending=%u socket=%u wifiRssi=%d",
         (unsigned long)outstanding[i].id,(unsigned long)(millis()-outstanding[i].sentAt),
         (unsigned long)(millis()-lastRx),(unsigned)pendingCount,
@@ -1229,12 +1241,13 @@ void flushFoundShares() {
     while(findOutstanding(id)>=0 || lateAcks.contains(id,now));
     // Full write is counted exactly once; a partial write has unknown outcome.
     if(!request(id,"mining.submit",{wallet+"."+stratumWorker,String(original->id),String(original->extra2),String(original->ntime),hex})){
-      ++txLostCandidates;drop("Stratum submit TX failed");return;
+      ++txLostCandidates;LanDiagnostics::recordEvent(LanDiagnostics::EV_TX_LOST,id,candidate.generation,millis()-candidate.foundAt,original->wireDiff,candidate.core,0);drop("Stratum submit TX failed");return;
     }
     ++submittedShares;
     const uint32_t age=millis()-candidate.foundAt;queueAgeSumMs+=age;++queueAgeCount;
     if(age>queueAgeMaxMs)queueAgeMaxMs=age;
     if(!addOutstanding(id,millis(),original->wireDiff,candidate.core)){++discardedInflight;drop("Share ledger capacity error");return;}
+    LanDiagnostics::recordEvent(LanDiagnostics::EV_SUBMIT,id,candidate.generation,age,original->wireDiff,candidate.core,0);
     SerialTrace::event("SUBMIT\tid=%lu\tjob=%s\tgen=%lu\tnonce=%s\twireDiff=%.12g\tqueued=%u",
        (unsigned long)id,original->id,(unsigned long)candidate.generation,
        hex,original->wireDiff,(unsigned)uxQueueMessagesWaiting(shareQueue));

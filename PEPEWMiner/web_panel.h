@@ -41,9 +41,9 @@ if(download)download.addEventListener('click',async()=>{
   const reader=response.body.getReader();let size=0,chunks=[];
   for(;;){const {done,value}=await reader.read();if(done)break;size+=value.byteLength;if(size>2*1024*1024){await reader.cancel();throw Error('too large');}chunks.push(value);}
   const blob=new Blob(chunks,{type:'application/json'});JSON.parse(await blob.text());
-  const objectUrl=URL.createObjectURL(blob),a=document.createElement('a');a.href=objectUrl;a.download='pepew-edison-statistics.json';a.click();setTimeout(()=>URL.revokeObjectURL(objectUrl),1000);
+  const objectUrl=URL.createObjectURL(blob),a=document.createElement('a');a.href=objectUrl;a.download='pepew-pool-statistics.json';a.click();setTimeout(()=>URL.revokeObjectURL(objectUrl),1000);
   set('edison-status','Download requested');
- }catch(e){set('edison-status','API unavailable or browser CORS blocked. Use Open Edison API directly.');}
+ }catch(e){set('edison-status','API unavailable or browser CORS blocked. Use Open Pool API directly.');}
  finally{clearTimeout(timer);download.disabled=false;}
 });
 let busy=false;
