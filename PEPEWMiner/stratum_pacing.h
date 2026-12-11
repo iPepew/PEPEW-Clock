@@ -1,21 +1,52 @@
 #pragma once
 #include <stdint.h>
-// Candidate AUTO policy; bounded by a fixed maximum and explicit backoff.
-// Only confirmed positive ACKs with queue pressure grow the send window.
+// Candidate AUTO: evaluate batches, not individual lost ACKs.
+// Missing ACKs alone do not prove server rate limiting.
+// Bound probes to 2 sends/s and at most eight outstanding requests.
 struct PepewAutoPace {
   static constexpr uint8_t MAX_WINDOW=8;
-  static constexpr uint32_t MIN_GAP=100;
-  uint8_t window=2,successes=0;
-  void reset(){window=2;successes=0;}
-  void positive(uint32_t &gap,bool backlog,uint32_t latency){
-    if(++successes<8)return;
-    successes=0;
-    if(!backlog || latency>1500U)return;
-    if(window<MAX_WINDOW)++window;
-    if(gap>MIN_GAP)gap=gap>MIN_GAP+200U?gap-200U:MIN_GAP;
+  static constexpr uint32_t MIN_GAP=500;
+  static constexpr uint32_t START_GAP=1200;
+  static constexpr uint32_t NORMAL_BACKOFF_CAP=2500;
+  static constexpr uint8_t OUTCOMES=12;
+  uint8_t window=4,observed=0,accepted=0,missed=0,rejected=0,slow=0,pressure=0;
+  void clearFeedback(){observed=accepted=missed=rejected=slow=pressure=0;}
+  void reset(){window=4;clearFeedback();}
+  void sessionReset(){clearFeedback();}
+  void feedback(uint32_t &gap,bool backlog,uint8_t outcome,uint32_t latency){
+    ++observed;
+    if(outcome==0){++accepted;if(latency>1500U)++slow;}
+    else if(outcome==1)++missed;
+    else ++rejected;
+    if(backlog)++pressure;
+    if(observed<OUTCOMES)return;
+    if(accepted>=8 && missed<=4 && rejected<=1 && slow<=3 && pressure>=4){
+      if(window<MAX_WINDOW)++window;
+      if(gap>MIN_GAP)gap=gap>MIN_GAP+200U?gap-200U:MIN_GAP;
+    }else if(accepted<=3 || missed>=8 || rejected>=4 || slow>=6){
+      if(window>2)--window;
+      if(gap<NORMAL_BACKOFF_CAP){
+        const uint32_t raised=gap+400U;
+        gap=raised<NORMAL_BACKOFF_CAP?raised:NORMAL_BACKOFF_CAP;
+      }
+    }
+    clearFeedback();
   }
-  void negative(uint32_t &gap,uint32_t ceiling){
-    successes=0;window=window>=4?uint8_t(window/2):2;
-    const uint32_t raised=gap+750U;gap=raised<ceiling?raised:ceiling;
-  }
+  void positive(uint32_t &gap,bool backlog,uint32_t latency){feedback(gap,backlog,0,latency);}
+  void timeout(uint32_t &gap,bool backlog){feedback(gap,backlog,1,0);}
+  void reject(uint32_t &gap,bool backlog){feedback(gap,backlog,2,0);}
+  void limited(uint32_t &gap,uint32_t ceiling){clearFeedback();window=2;gap=ceiling;}
+  void stalled(uint32_t &gap){clearFeedback();window=2;if(gap<START_GAP)gap=START_GAP;}
 };
+inline bool pepewRateLimitText(const char *s){
+  if(!s)return false;
+  const char *patterns[]={"rate limit","rate-limit","too many request","too many share","throttl","submit limit"};
+  for(const char *p:patterns){
+    for(const char *q=s;*q;++q){
+      const char *a=q,*b=p;
+      while(*a&&*b){char c=*a;if(c>='A'&&c<='Z')c=char(c+('a'-'A'));if(c!=*b)break;++a;++b;}
+      if(!*b)return true;
+    }
+  }
+  return false;
+}

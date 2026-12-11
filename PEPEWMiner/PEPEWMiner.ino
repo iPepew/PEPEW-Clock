@@ -108,7 +108,7 @@ static const uint8_t MAX_CONSECUTIVE_ACK_TIMEOUTS = 3;
 static const uint32_t SHARE_ACK_TIMEOUT_MS=9000U;
 static const uint32_t SHARE_MIN_GAP_FLOOR_MS=2500U;
 static const uint32_t SHARE_MIN_GAP_CEIL_MS=5000U;
-// Candidate AUTO begins at 1200 ms; decreases only after positive ACKs with backlog.
+// AUTO starts at 1200 ms, adapts by outcome batches with queue pressure.
 uint32_t pacingFloorMs=PepewAutoPace::MIN_GAP, pacingCeilMs=SHARE_MIN_GAP_CEIL_MS;
 bool pacingFast=false;
 bool pacingAuto=true;
@@ -120,7 +120,7 @@ uint8_t replySuccessStreak=0;
 uint32_t lastMatchedAckAt=0;
 OutstandingShare outstanding[MAX_OUTSTANDING_SHARES] = {};
 uint8_t pendingCount = 0;
-uint32_t lastSubmitAt=0, lastReplyAt=0, lastJobAt=0;
+uint32_t lastSubmitAt=0, lastReplyAt=0, lastJobAt=0, firstSessionSubmitAt=0;
 uint32_t shareReplyTimeouts=0, consecutiveReplyTimeouts=0, staleCandidates=0;
 uint32_t submittedShares=0;
 // Counters never imply pool credit: only a matching positive ACK does.
@@ -735,7 +735,7 @@ void startSetup() {
   configure=true; clockOtaSuspend(true); online=authorized=subscribed=active=false; pauseMining(); pool.stop();
   if(!LanDiagnostics::suspendForSetup()){Serial.println("LAN task did not stop; rebooting safely");ESP.restart();return;}
   discardedInflight+=(uint32_t)pendingCount;
-  for(auto &slot:outstanding) slot.id=0; pendingCount=0;submitJobs.clear();lateAcks.clear();autoPace.reset();
+  for(auto &slot:outstanding) slot.id=0; pendingCount=0;submitJobs.clear();lateAcks.clear();autoPace.sessionReset();firstSessionSubmitAt=0;
   // Enable RF before drawing credentials from the hardware RNG.
   WiFi.setAutoReconnect(false);WiFi.mode(WIFI_AP);
   setupKey=setupRandomPassword();setupCsrf=LanDiagnostics::randomHex();setupLoginNonce=LanDiagnostics::randomHex();setupSession="";
@@ -967,7 +967,7 @@ void drop(const char *reason) {
     (unsigned long)(lastRxFrameAt?millis()-lastRxFrameAt:0U));
   pool.stop();online=authorized=subscribed=active=false;pauseMining();
   for(auto &slot:outstanding) slot.id=0;pendingCount=0;consecutiveReplyTimeouts=0;
-  submitJobs.clear();lateAcks.clear();autoPace.reset();
+  submitJobs.clear();lateAcks.clear();autoPace.sessionReset();firstSessionSubmitAt=0;
   // Preserve adaptive pacing through reconnects. Previous versions reset it
   // immediately, cancelling every backoff adjustment after an ACK timeout.
   replySuccessStreak=0;
@@ -1082,10 +1082,12 @@ void message(cJSON *root) {
     SerialTrace::event("ACK_LATENCY\tid=%lu\tms=%lu",
       (unsigned long)id,(unsigned long)elapsed);
     clearOutstanding(index);consecutiveReplyTimeouts=0;lastMatchedAckAt=millis();
-    // Recover pacing after four consecutive positive ACKs, never after rejects.
+    // AUTO evaluates a bounded batch of responses, not a single lost ACK.
     if(pacingAuto){
-      if(ok&&cJSON_IsTrue(res))autoPace.positive(submitMinGapMs,shareQueue&&uxQueueMessagesWaiting(shareQueue)>0,elapsed);
-      else autoPace.negative(submitMinGapMs,pacingCeilMs);
+      const bool backlog=shareQueue&&uxQueueMessagesWaiting(shareQueue)>0;
+      if(ok&&cJSON_IsTrue(res))autoPace.positive(submitMinGapMs,backlog,elapsed);
+      else if(cJSON_IsArray(err)&&pepewRateLimitText(item(err,1).c_str()))autoPace.limited(submitMinGapMs,pacingCeilMs);
+      else autoPace.reject(submitMinGapMs,backlog);
     }else if(!(ok&&cJSON_IsTrue(res)))replySuccessStreak=0;
     else if(++replySuccessStreak>=4) {
       replySuccessStreak=0;
@@ -1157,19 +1159,24 @@ void runPool() {
         (unsigned long)(millis()-lastRx),(unsigned)pendingCount,
         (unsigned)pool.connected(),WiFi.RSSI());
       shareReplyTimeouts++;consecutiveReplyTimeouts++;replySuccessStreak=0;
-      if(pacingAuto)autoPace.negative(submitMinGapMs,pacingCeilMs);
+      if(pacingAuto)autoPace.timeout(submitMinGapMs,shareQueue&&uxQueueMessagesWaiting(shareQueue)>0);
       else submitMinGapMs=std::min(pacingCeilMs,submitMinGapMs+750U);
       clearOutstanding(i);
     }
   }
   // If the server has sent no Stratum frame for 20 s AND a submit expired,
   // recover before wasting more valid candidates on a half-open TCP connection.
-  if(consecutiveReplyTimeouts>0 && millis()-lastRx>=20000UL) {
+  if(consecutiveReplyTimeouts>0 && ((pacingAuto && millis()-lastRx>=30000UL) || (!pacingAuto && millis()-lastRx>=20000UL))) {
     SerialTrace::event("POOL_STALL\treason=ACK_TIMEOUT_NO_RX rxAgeMs=%lu pending=%u",
       (unsigned long)(millis()-lastRx),(unsigned)pendingCount);
+    if(pacingAuto)autoPace.stalled(submitMinGapMs);
     drop("Stratum silent after share ACK timeout");return;
   }
-  if(consecutiveReplyTimeouts>=MAX_CONSECUTIVE_ACK_TIMEOUTS) {
+  if(pacingAuto){
+    if(pepewAutoAckStalled(millis(),firstSessionSubmitAt,lastMatchedAckAt,consecutiveReplyTimeouts)){
+      autoPace.stalled(submitMinGapMs);drop("Stratum sustained ACK stall");return;
+    }
+  }else if(consecutiveReplyTimeouts>=MAX_CONSECUTIVE_ACK_TIMEOUTS) {
     // Fresh notifications alone are insufficient: require an actual recent
     // matched ACK before keeping a partially responsive session alive.
     if(pepewRecentAck(millis(),lastMatchedAckAt,sessionConnectedAt))return;
@@ -1193,7 +1200,8 @@ void flushFoundShares() {
   const uint8_t window=pacingAuto?autoPace.window:2U;
   if(pendingCount>=window || pool.available())return;
   if(lastSubmitAt && now-lastSubmitAt<submitMinGapMs)return;
-  for(const auto &slot:outstanding)if(slot.id && now-slot.sentAt>9000U)return;
+  // AUTO does not let a single deferred expiry block all other slots.
+  if(!pacingAuto)for(const auto &slot:outstanding)if(slot.id && now-slot.sentAt>9000U)return;
   ShareCandidate candidate;int examined=0;
   while(examined++<12 && xQueueReceive(shareQueue,&candidate,0)==pdTRUE) {
     const PepewSubmitJob *original=submitJobs.find(candidate.generation);
@@ -1213,7 +1221,7 @@ void flushFoundShares() {
     SerialTrace::event("SUBMIT\tid=%lu\tjob=%s\tgen=%lu\tnonce=%s\twireDiff=%.12g\tqueued=%u",
        (unsigned long)id,original->id,(unsigned long)candidate.generation,
        hex,original->wireDiff,(unsigned)uxQueueMessagesWaiting(shareQueue));
-    lastSubmitAt=millis();return;
+    lastSubmitAt=millis();if(!firstSessionSubmitAt)firstSessionSubmitAt=lastSubmitAt;return;
   }
 }
 void updateRate() {

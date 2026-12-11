@@ -7,3 +7,10 @@ static inline bool pepewRecentAck(uint32_t now,uint32_t lastAck,uint32_t session
   return lastAck!=0 && uint32_t(lastAck-sessionStart)<0x80000000U &&
          uint32_t(now-lastAck)<45000U;
 }
+
+// AUTO requires sustained absence of matched replies as well as expired sends.
+static inline bool pepewAutoAckStalled(uint32_t now,uint32_t firstSubmit,uint32_t lastAck,uint32_t consecutive){
+  if(!firstSubmit || consecutive<8U)return false;
+  const uint32_t anchor=lastAck?lastAck:firstSubmit;
+  return uint32_t(now-anchor)>=90000U;
+}

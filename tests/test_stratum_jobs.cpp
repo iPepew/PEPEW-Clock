@@ -18,11 +18,17 @@ int main(){
  late.add(5,100,9101,100);late.clear();assert(!late.take(5,9200,a));
  late.add(6,0xfffff000U,0xfffffff0U,100);assert(late.take(6,100U,a));
  PepewAutoPace p;uint32_t gap=1200;
- for(unsigned i=0;i<8;i++)p.positive(gap,false,100);assert(gap==1200&&p.window==2);
- for(unsigned i=0;i<8;i++)p.positive(gap,true,200);assert(gap==1000&&p.window==3);p.negative(gap,5000);assert(p.window==2);
- for(unsigned i=0;i<80;i++)p.positive(gap,true,200);assert(gap==100&&p.window==8);
- p.negative(gap,5000);assert(gap==850&&p.window==4);
- for(unsigned i=0;i<20;i++)p.negative(gap,5000);assert(gap==5000&&p.window==2);
- p.reset();assert(p.window==2);
+ for(unsigned i=0;i<12;i++)p.positive(gap,false,100);assert(gap==1200&&p.window==4);
+ // Interleave timeouts with successes: the old consecutive-ACK algorithm stalled.
+ for(unsigned batch=0;batch<6;++batch){
+   for(unsigned k=0;k<3;++k){p.positive(gap,true,640);p.positive(gap,true,640);p.positive(gap,true,640);p.timeout(gap,true);}
+ }
+ assert(gap==500&&p.window==8);
+ for(unsigned i=0;i<12;i++)p.timeout(gap,true);assert(gap==900&&p.window==7);
+ for(unsigned i=0;i<120;i++)p.timeout(gap,true);assert(gap==2500&&p.window==2);
+ p.limited(gap,5000);assert(gap==5000&&p.window==2);
+ p.sessionReset();assert(gap==5000&&p.window==2);
+ assert(pepewRateLimitText("Too Many Requests")&&!pepewRateLimitText("stale share"));
+ p.reset();assert(p.window==4);
  puts("Stratum job retention, bounded late ACK and adaptive pacing PASS");
 }
