@@ -15,7 +15,7 @@ struct PepewAutoPace {
     if(gap>MIN_GAP)gap=gap>MIN_GAP+200U?gap-200U:MIN_GAP;
   }
   void negative(uint32_t &gap,uint32_t ceiling){
-    successes=0;window=window>2?uint8_t(window/2):2;
+    successes=0;window=window>=4?uint8_t(window/2):2;
     const uint32_t raised=gap+750U;gap=raised<ceiling?raised:ceiling;
   }
 };

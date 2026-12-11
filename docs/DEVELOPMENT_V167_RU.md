@@ -14,3 +14,6 @@ QA: точный CI, интеграционные тесты, 48–72h TFT/HEADL
 
 ## alpha.1 iteration 2
 Core 0/1 Found, Accepted (incl. late ACK), hashes and interval H/s; origin carried through queue and both ACK ledgers. Queue wait mean/max for fully written shares. Snapshot JSON extends 1.6.6; timeout remains cumulative, late_resolved separately. Dual manual preference stays intact after protective retirement; automatic cooldown 60s doubling up to 600s, resource hysteresis, reset backoff after 5 min healthy; manual mode changes reset cooldown. Not hardware validated. Old API and Windows Monitor retained temporarily pending working PSRAM logger; no second logging subsystem added yet.
+
+## alpha.1 iteration 3
+Причины локальных stale: clean_jobs=true, разрыв сессии, вытеснение из реестра, повторное использование ID, некорректное задание, неизвестно (ограниченная история 128 tombstones). Поле stale сохраняет общий счётчик; причины не складываются с общим как отдельные потери. Исправлен edge case окна 3 -> 2 при backoff, добавлены тесты. Это локальная классификация, не причина отказа со стороны пула. Требуется отдельная проверка reject codes и mock/live Stratum.

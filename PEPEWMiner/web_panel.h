@@ -69,6 +69,7 @@ async function refresh(){
   set('dual-state',(reasons[s.dual_reason]||'Unknown')+' · fallbacks '+s.dual_fallbacks);
   set('share-flow',s.found+' / '+s.submitted+' / '+s.accepted);
   set('stale-flow',s.stale+' / '+s.queue_dropped);
+  set('stale-reasons',[s.stale_clean,s.stale_session,s.stale_evicted,s.stale_reused,s.stale_invalid,s.stale_unknown].join(' / '));
   set('late-flow',s.ack_timeouts+' / '+s.late_resolved);
   set('inflight-flow',s.inflight+' / '+s.inflight_limit+' · '+s.gap_ms+' ms');
   set('queue-age',(s.queue_age_count?(s.queue_age_sum_ms/s.queue_age_count).toFixed(0):'--')+' / '+s.queue_age_max_ms+' ms');

@@ -10,18 +10,30 @@ struct PepewSubmitJob {
   char id[129], extra2[33], ntime[9];
   bool valid;
 };
+enum PepewStaleReason : uint8_t { STALE_UNKNOWN=0, STALE_CLEAN, STALE_SESSION, STALE_EVICTED, STALE_REUSED, STALE_INVALID, STALE_REASON_COUNT };
 class PepewJobLedger {
   static constexpr size_t N=8;
   PepewSubmitJob slots[N]={};
   size_t next=0;
+  // Bounded tombstones distinguish why queued work became invalid.
+  struct Tombstone {uint32_t generation;PepewStaleReason reason;};
+  static constexpr size_t T=128;
+  Tombstone dead[T]={};size_t deadNext=0;
+  void invalidate(PepewSubmitJob &j,PepewStaleReason why){
+    if(!j.valid)return;dead[deadNext]={j.generation,why};deadNext=(deadNext+1)%T;j.valid=false;
+  }
  public:
-  void clear(){for(auto &j:slots)j.valid=false;next=0;}
+  void clear(PepewStaleReason why=STALE_SESSION){for(auto &j:slots)invalidate(j,why);next=0;}
+  PepewStaleReason reason(uint32_t generation)const{
+    for(size_t n=0;n<T;++n){const auto &d=dead[(deadNext+T-1-n)%T];if(d.reason!=STALE_UNKNOWN&&d.generation==generation)return d.reason;}
+    return STALE_UNKNOWN;
+  }
   bool put(uint32_t generation,const char *id,const char *extra2,const char *ntime,double diff,bool clean){
     if(!id||!extra2||!ntime||!id[0]||strlen(id)>128||strlen(extra2)>32||strlen(ntime)!=8||!(diff>0))return false;
-    if(clean)clear();
+    if(clean)clear(STALE_CLEAN);
     // A reused job ID can refer to a different header/target; do not submit old work.
-    for(auto &j:slots)if(j.valid && (j.generation==generation || strcmp(j.id,id)==0))j.valid=false;
-    auto &j=slots[next];next=(next+1)%N;
+    for(auto &j:slots)if(j.valid && (j.generation==generation || strcmp(j.id,id)==0))invalidate(j,STALE_REUSED);
+    auto &j=slots[next];next=(next+1)%N;invalidate(j,STALE_EVICTED);
     j.generation=generation;j.wireDiff=diff;
     strcpy(j.id,id);strcpy(j.extra2,extra2);strcpy(j.ntime,ntime);j.valid=true;return true;
   }

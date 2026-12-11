@@ -103,6 +103,7 @@ static PepewAutoPace autoPace;
 static PepewJobLedger submitJobs;
 static PepewLateLedger lateAcks;
 static uint32_t lateResolved=0,txLostCandidates=0;
+static uint32_t staleReasons[STALE_REASON_COUNT]={};
 static const uint8_t MAX_CONSECUTIVE_ACK_TIMEOUTS = 3;
 static const uint32_t SHARE_ACK_TIMEOUT_MS=9000U;
 static const uint32_t SHARE_MIN_GAP_FLOOR_MS=2500U;
@@ -1036,7 +1037,7 @@ void message(cJSON *root) {
       // Job ledger retains previous generations only when clean_jobs is false.
       const cJSON *clean=cJSON_GetArrayItem(params,8);
       if(cJSON_IsTrue(clean))notifyClean++;else notifyKeep++;
-      active=newJob(params);if(!active){submitJobs.clear();pauseMining();}
+      active=newJob(params);if(!active){submitJobs.clear(STALE_INVALID);pauseMining();}
       SerialTrace::event("NOTIFY\tclean=%u totalClean=%lu totalKeep=%lu queue=%u",
         (unsigned)cJSON_IsTrue(clean),(unsigned long)notifyClean,
         (unsigned long)notifyKeep,
@@ -1177,6 +1178,7 @@ void runPool() {
     drop("Repeated Stratum share ACK timeouts; reconnect");return;
   }
 }
+static void countStale(uint32_t generation){++staleCandidates;++staleReasons[submitJobs.reason(generation)];}
 void flushFoundShares() {
   if(!shareQueue || !active || !authorized || !online)return;
   const uint32_t now=millis();
@@ -1185,7 +1187,7 @@ void flushFoundShares() {
   ShareCandidate head;
   for(unsigned i=0;i<12 && xQueuePeek(shareQueue,&head,0)==pdTRUE;++i){
     if(submitJobs.find(head.generation))break;
-    if(xQueueReceive(shareQueue,&head,0)==pdTRUE)++staleCandidates;
+    if(xQueueReceive(shareQueue,&head,0)==pdTRUE)countStale(head.generation);
   }
   // Preserve valid queued candidates while pending slots or pacing limit submissions.
   const uint8_t window=pacingAuto?autoPace.window:2U;
@@ -1195,7 +1197,7 @@ void flushFoundShares() {
   ShareCandidate candidate;int examined=0;
   while(examined++<12 && xQueueReceive(shareQueue,&candidate,0)==pdTRUE) {
     const PepewSubmitJob *original=submitJobs.find(candidate.generation);
-    if(!original) {staleCandidates++;continue;}
+    if(!original) {countStale(candidate.generation);continue;}
     char hex[9];snprintf(hex,sizeof(hex),"%08lx",(unsigned long)candidate.nonce);
     uint32_t id;
     do {if(sequence>=2000000000)sequence=3;id=sequence++;}
@@ -1412,6 +1414,7 @@ void publishLanSnapshot() {
   s.core0_hps=coreRate[0];s.core1_hps=coreRate[1];s.core0_accepted=coreAccepted[0];s.core1_accepted=coreAccepted[1];
   s.late_resolved=lateResolved;s.tx_lost_candidates=txLostCandidates;s.inflight_limit=pacingAuto?autoPace.window:2U;
   s.queue_age_count=queueAgeCount;s.queue_age_max_ms=queueAgeMaxMs;s.queue_age_sum_ms=queueAgeSumMs;
+  s.stale_clean=staleReasons[STALE_CLEAN];s.stale_session=staleReasons[STALE_SESSION];s.stale_evicted=staleReasons[STALE_EVICTED];s.stale_reused=staleReasons[STALE_REUSED];s.stale_invalid=staleReasons[STALE_INVALID];s.stale_unknown=staleReasons[STALE_UNKNOWN];
   LanDiagnostics::publish(s);
 }
 
