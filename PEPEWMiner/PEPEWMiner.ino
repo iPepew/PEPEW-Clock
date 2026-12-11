@@ -97,7 +97,7 @@ uint32_t retryAt=0, lastRx=0, sessionConnectedAt=0;
 // missing ACK does not block all useful work. Reconnect only after three
 // consecutive ACK timeouts; ordinary server replies normally arrive < 5s.
 // Mining still continues independently while the network session is active.
-struct OutstandingShare { uint32_t id; uint32_t sentAt; double wireDiff; };
+struct OutstandingShare { uint32_t id; uint32_t sentAt; double wireDiff; uint8_t core; };
 static const uint8_t MAX_OUTSTANDING_SHARES = PepewAutoPace::MAX_WINDOW;
 static PepewAutoPace autoPace;
 static PepewJobLedger submitJobs;
@@ -132,7 +132,7 @@ bool authorized=false, subscribed=false, active=false, online=false, configure=f
 // pow_prepare()/pow_nonce() exclusively run in miningTask on core 1.
 // The control plane publishes an immutable 76-byte work header + target snapshot.
 struct WorkSnapshot { uint8_t header[76]; uint8_t target[32]; uint32_t generation; bool enabled; };
-struct ShareCandidate { uint32_t generation; uint32_t nonce; };
+struct ShareCandidate { uint32_t generation; uint32_t nonce; uint32_t foundAt; uint8_t core; };
 static WorkSnapshot sharedWork={};
 static portMUX_TYPE miningMux=portMUX_INITIALIZER_UNLOCKED;
 static QueueHandle_t shareQueue=nullptr;
@@ -145,6 +145,17 @@ static double *primaryLinearCache=nullptr;
 static uint32_t dualEnabledAt=0;
 static uint32_t workerCoreLastHash[2]={0,0};
 static uint64_t workerCoreHashes[2]={0,0};
+static uint32_t workerCoreFound[2]={0,0},coreAccepted[2]={0,0};
+static uint64_t queueAgeSumMs=0;
+static uint32_t queueAgeCount=0,queueAgeMaxMs=0;
+// Main-loop-owned automatic recovery, separate from the owner's saved mode.
+static uint8_t dualReason=0; // 0 ready, 1 manual single, 2 resource wait, 3 low heap, 4 no progress, 5 cooldown, 6 not connected
+static uint32_t dualFallbackAt=0,dualCooldownMs=0;
+static uint32_t dualFallbackCount=0;
+static bool dualCooling=false;
+static double coreRate[2]={0,0};
+static uint64_t previousCoreHashes[2]={0,0};
+static uint32_t previousCoreSample=0;
 static uint64_t workerHashes=0;
 static uint32_t workerLastHashAt=0, workerFound=0, workerQueueDropped=0;
 static uint32_t workerMatrixMs=0, workerMatrixCount=0;
@@ -236,10 +247,10 @@ void miningTask(void *arg) {
     const bool found=(memcmp(digest,targetLocal,32)<=0);
     const uint32_t now=millis();
     portENTER_CRITICAL(&miningMux);
-    ++workerHashes;++workerCoreHashes[secondary?0:1];workerCoreLastHash[secondary?0:1]=now;workerLastHashAt=now;if(found)++workerFound;
+    ++workerHashes;++workerCoreHashes[secondary?0:1];workerCoreLastHash[secondary?0:1]=now;workerLastHashAt=now;if(found){++workerFound;++workerCoreFound[secondary?0:1];}
     portEXIT_CRITICAL(&miningMux);
     if(found && shareQueue) {
-      ShareCandidate candidate={seenGeneration,nonceToHash};
+      ShareCandidate candidate={seenGeneration,nonceToHash,now,(uint8_t)(secondary?0:1)};
       if(xQueueSend(shareQueue,&candidate,0)!=pdTRUE) {
         portENTER_CRITICAL(&miningMux);workerQueueDropped++;portEXIT_CRITICAL(&miningMux);
       }
@@ -353,20 +364,23 @@ static bool tryEnableDual(){
   if(dualMiningEnabled.load())return true;
   if(dualRetired.exchange(false)){secondMiningTaskHandle=nullptr;dualRetire.store(false);}
   if(dualRetire.load() && secondMiningTaskHandle)return false;
-  if(!dualWanted || !healthy || !miningTaskHandle || configure || otaTransferRequested || !online || !authorized || !active)return false;
+  if(!dualWanted){dualReason=1;return false;}
+  if(!healthy || !miningTaskHandle || configure || otaTransferRequested || !online || !authorized || !active){if(!dualCooling)dualReason=6;return false;}
+  if(dualCooling && uint32_t(millis()-dualFallbackAt)<dualCooldownMs)return false;
+  dualCooling=false;
   const size_t internal=heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT);
-  if(internal<(secondMiningTaskHandle?85000U:100000U))return false;
+  if(internal<(secondMiningTaskHandle?85000U:100000U)){dualReason=2;return false;}
   if(!secondMiningTaskHandle){
-    if(ESP.getFreePsram()<sizeof(pow_context)+65536U)return false;
+    if(ESP.getFreePsram()<sizeof(pow_context)+65536U){dualReason=2;return false;}
     pow_context *ctx=static_cast<pow_context*>(heap_caps_malloc(sizeof(pow_context),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
-    if(!ctx)return false;
+    if(!ctx){dualReason=2;return false;}
     dualRetire.store(false);dualRetired.store(false);
     if(xTaskCreatePinnedToCore(miningTask,"hoohash_core0",12288,ctx,1,&secondMiningTaskHandle,0)!=pdPASS){
-      heap_caps_free(ctx);secondMiningTaskHandle=nullptr;return false;
+      heap_caps_free(ctx);secondMiningTaskHandle=nullptr;dualReason=2;return false;
     }
   }
   if(otaTransferRequested){dualRetire.store(true);return false;}
-  dualEnabledAt=millis();dualMiningEnabled.store(true);
+  dualEnabledAt=millis();dualReason=0;dualMiningEnabled.store(true);
   SerialTrace::event("MINER_MODE\trequested=DUAL result=enabled");return true;
 }
 void serialCommand(const char *cmd) {
@@ -377,10 +391,10 @@ void serialCommand(const char *cmd) {
   } else if(!strcmp(cmd,"FLOW")) {
     logShareFlow();
   } else if(!strcmp(cmd,"MINER SINGLE")) {
-    dualWanted=false;dualMiningEnabled.store(false);dualRetire.store(true);prefs.putBool("dual_off",true);
+    dualWanted=false;dualReason=1;dualCooling=false;dualCooldownMs=0;dualMiningEnabled.store(false);dualRetire.store(true);prefs.putBool("dual_off",true);
     SerialTrace::event("MINER_MODE\trequested=SINGLE");
   } else if(!strcmp(cmd,"MINER DUAL")) {
-    dualWanted=true;prefs.putBool("dual_off",false);
+    dualWanted=true;dualCooling=false;dualCooldownMs=0;prefs.putBool("dual_off",false);
     tryEnableDual();
   } else if(!strcmp(cmd,"PACE AUTO")) {
     pacingAuto=true;pacingFast=false;pacingFloorMs=PepewAutoPace::MIN_GAP;pacingCeilMs=SHARE_MIN_GAP_CEIL_MS;submitMinGapMs=1200U;replySuccessStreak=0;autoPace.reset();
@@ -992,10 +1006,10 @@ int findOutstanding(uint32_t id) {
     if(outstanding[i].id==id) return i;
   return -1;
 }
-bool addOutstanding(uint32_t id,uint32_t now,double wireDiff) {
+bool addOutstanding(uint32_t id,uint32_t now,double wireDiff,uint8_t core) {
   for(auto &slot:outstanding) {
     if(slot.id==0) {
-      slot.id=id;slot.sentAt=now;slot.wireDiff=wireDiff;pendingCount++;return true;
+      slot.id=id;slot.sentAt=now;slot.wireDiff=wireDiff;slot.core=core;pendingCount++;return true;
     }
   }
   return false;
@@ -1051,7 +1065,7 @@ void message(cJSON *root) {
             findOutstanding((uint32_t)id)>=0) {
     const int index=findOutstanding((uint32_t)id);
     if(ok&&cJSON_IsTrue(res)) {
-      accepted++;acceptedWireDiffSum+=outstanding[index].wireDiff;
+      accepted++;++coreAccepted[outstanding[index].core];acceptedWireDiffSum+=outstanding[index].wireDiff;
       poolRateWindow.credit((uint64_t)esp_timer_get_time()/1000000ULL,outstanding[index].wireDiff);
     }
     else {
@@ -1082,7 +1096,7 @@ void message(cJSON *root) {
     if(lateAcks.take((uint32_t)id,millis(),late)){
       ++lateResolved;lastMatchedAckAt=millis();consecutiveReplyTimeouts=0;
       if(ok&&cJSON_IsTrue(res)){
-        ++accepted;acceptedWireDiffSum+=late.wireDiff;
+        ++accepted;++coreAccepted[late.core];acceptedWireDiffSum+=late.wireDiff;
         poolRateWindow.credit((uint64_t)esp_timer_get_time()/1000000ULL,late.wireDiff);
       }else{++rejected;rejectedWireDiffSum+=late.wireDiff;}
       ++shareAckCount;totalAckLagMs+=millis()-late.sentAt;
@@ -1136,7 +1150,7 @@ void runPool() {
   for(int i=0;i<MAX_OUTSTANDING_SHARES;i++) {
     if(outstanding[i].id!=0 && millis()-outstanding[i].sentAt>SHARE_ACK_TIMEOUT_MS) {
       if(pool.available() && millis()-outstanding[i].sentAt<SHARE_ACK_TIMEOUT_MS+1000U)continue;
-      lateAcks.add(outstanding[i].id,outstanding[i].sentAt,millis(),outstanding[i].wireDiff);
+      lateAcks.add(outstanding[i].id,outstanding[i].sentAt,millis(),outstanding[i].wireDiff,outstanding[i].core);
       SerialTrace::event("ACK_TIMEOUT\tid=%lu\tage_ms=%lu rxAgeMs=%lu pending=%u socket=%u wifiRssi=%d",
         (unsigned long)outstanding[i].id,(unsigned long)(millis()-outstanding[i].sentAt),
         (unsigned long)(millis()-lastRx),(unsigned)pendingCount,
@@ -1191,7 +1205,9 @@ void flushFoundShares() {
       ++txLostCandidates;drop("Stratum submit TX failed");return;
     }
     ++submittedShares;
-    if(!addOutstanding(id,millis(),original->wireDiff)){++discardedInflight;drop("Share ledger capacity error");return;}
+    const uint32_t age=millis()-candidate.foundAt;queueAgeSumMs+=age;++queueAgeCount;
+    if(age>queueAgeMaxMs)queueAgeMaxMs=age;
+    if(!addOutstanding(id,millis(),original->wireDiff,candidate.core)){++discardedInflight;drop("Share ledger capacity error");return;}
     SerialTrace::event("SUBMIT\tid=%lu\tjob=%s\tgen=%lu\tnonce=%s\twireDiff=%.12g\tqueued=%u",
        (unsigned long)id,original->id,(unsigned long)candidate.generation,
        hex,original->wireDiff,(unsigned)uxQueueMessagesWaiting(shareQueue));
@@ -1388,8 +1404,14 @@ void publishLanSnapshot() {
   s.pool_connected=online;s.active=active;s.authorized=authorized;s.tx_failures=shareTxFailures;
   s.last_job_ms=lastJobAt?now-lastJobAt:0;s.last_hash_ms=m.lastHashAt?now-m.lastHashAt:0;s.pool_window_ms=poolRateWindowMs;
   s.mining_stack_free=miningTaskHandle?uxTaskGetStackHighWaterMark(miningTaskHandle):0;
-  s.dual_requested=dualMiningEnabled.load();
-  portENTER_CRITICAL(&miningMux);s.matrix_ms=workerMatrixMs;s.matrix_count=workerMatrixCount;s.core0_hashes=workerCoreHashes[0];s.core1_hashes=workerCoreHashes[1];portEXIT_CRITICAL(&miningMux);
+  s.dual_requested=dualMiningEnabled.load();s.dual_wanted=dualWanted;s.dual_reason=dualWanted?dualReason:1;s.dual_fallbacks=dualFallbackCount;
+  portENTER_CRITICAL(&miningMux);s.matrix_ms=workerMatrixMs;s.matrix_count=workerMatrixCount;s.core0_hashes=workerCoreHashes[0];s.core1_hashes=workerCoreHashes[1];s.core0_found=workerCoreFound[0];s.core1_found=workerCoreFound[1];portEXIT_CRITICAL(&miningMux);
+  const uint32_t coreDt=now-previousCoreSample;
+  if(previousCoreSample&&coreDt){coreRate[0]=(double)(s.core0_hashes-previousCoreHashes[0])*1000.0/coreDt;coreRate[1]=(double)(s.core1_hashes-previousCoreHashes[1])*1000.0/coreDt;}
+  previousCoreSample=now;previousCoreHashes[0]=s.core0_hashes;previousCoreHashes[1]=s.core1_hashes;
+  s.core0_hps=coreRate[0];s.core1_hps=coreRate[1];s.core0_accepted=coreAccepted[0];s.core1_accepted=coreAccepted[1];
+  s.late_resolved=lateResolved;s.tx_lost_candidates=txLostCandidates;s.inflight_limit=pacingAuto?autoPace.window:2U;
+  s.queue_age_count=queueAgeCount;s.queue_age_max_ms=queueAgeMaxMs;s.queue_age_sum_ms=queueAgeSumMs;
   LanDiagnostics::publish(s);
 }
 
@@ -1612,8 +1634,8 @@ void loop() {
   LanDiagnostics::pause(false);
   const int8_t miningMode=LanDiagnostics::miningModeRequest.exchange(-1);
   if(miningMode>=0){
-    dualWanted=miningMode==1;prefs.putBool("dual_off",!dualWanted);
-    if(!dualWanted){dualMiningEnabled.store(false);dualRetire.store(true);}
+    dualWanted=miningMode==1;dualCooling=false;dualCooldownMs=0;prefs.putBool("dual_off",!dualWanted);
+    if(!dualWanted){dualReason=1;dualMiningEnabled.store(false);dualRetire.store(true);}
     else tryEnableDual();
   }
   if(LanDiagnostics::timezoneChanged.exchange(false)){
@@ -1660,11 +1682,14 @@ void loop() {
     if(dualRetired.exchange(false)){secondMiningTaskHandle=nullptr;dualRetire.store(false);}
     if(dualMiningEnabled.load()){
       uint32_t last0;portENTER_CRITICAL(&miningMux);last0=workerCoreLastHash[0];portEXIT_CRITICAL(&miningMux);
-      if(heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)<65000U ||
-         (active && authorized && online && now-dualEnabledAt>=30000U && (!last0 || now-last0>=30000U))){
-        dualWanted=false;dualMiningEnabled.store(false);dualRetire.store(true);
-        SerialTrace::event("MINER_MODE\tresult=SINGLE_AUTO_FALLBACK");
-      }
+      const bool lowHeap=heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)<65000U;
+      const bool stalled=active && authorized && online && now-dualEnabledAt>=30000U && (!last0 || now-last0>=30000U);
+      if(lowHeap || stalled){
+        dualReason=lowHeap?3:4;++dualFallbackCount;dualFallbackAt=now;dualCooling=true;
+        dualCooldownMs=dualCooldownMs?std::min(600000U,dualCooldownMs*2U):60000U;
+        dualMiningEnabled.store(false);dualRetire.store(true);
+        SerialTrace::event("MINER_MODE\tresult=SINGLE_AUTO_FALLBACK reason=%u cooldown_ms=%lu",(unsigned)dualReason,(unsigned long)dualCooldownMs);
+      }else if(now-dualEnabledAt>=300000U)dualCooldownMs=0;
     }else if(dualWanted)tryEnableDual();
   }
   updateRate();

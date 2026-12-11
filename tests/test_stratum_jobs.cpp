@@ -13,7 +13,7 @@ int main(){
  for(unsigned i=5;i<=12;++i){char id[16];snprintf(id,sizeof(id),"job%u",i);assert(j.put(i,id,"00","12345678",100,false));}
  assert(!j.find(4)&&j.find(12));j.clear();assert(!j.find(12));
  PepewLateLedger late;PepewLateAck a;
- late.add(3,10,9011,98.304);assert(late.contains(3,9020));assert(late.take(3,9020,a)&&a.wireDiff==98.304);assert(!late.take(3,9021,a));
+ late.add(3,10,9011,98.304,0);assert(late.contains(3,9020));assert(late.take(3,9020,a)&&a.wireDiff==98.304&&a.core==0);assert(!late.take(3,9021,a));
  late.add(4,100,9101,100);assert(!late.take(4,69102,a));
  late.add(5,100,9101,100);late.clear();assert(!late.take(5,9200,a));
  late.add(6,0xfffff000U,0xfffffff0U,100);assert(late.take(6,100U,a));

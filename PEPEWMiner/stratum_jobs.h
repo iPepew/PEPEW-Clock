@@ -30,15 +30,15 @@ class PepewJobLedger {
     return nullptr;
   }
 };
-struct PepewLateAck {uint32_t id,sentAt,expiredAt;double wireDiff;};
+struct PepewLateAck {uint32_t id,sentAt,expiredAt;double wireDiff;uint8_t core;};
 class PepewLateLedger {
   static constexpr size_t N=32;
   PepewLateAck slots[N]={};
   size_t next=0;
  public:
   void clear(){for(auto &s:slots)s.id=0;next=0;}
-  void add(uint32_t id,uint32_t sent,uint32_t now,double diff){
-    slots[next]={id,sent,now,diff};next=(next+1)%N;
+  void add(uint32_t id,uint32_t sent,uint32_t now,double diff,uint8_t core=1){
+    slots[next]={id,sent,now,diff,core};next=(next+1)%N;
   }
   bool take(uint32_t id,uint32_t now,PepewLateAck &out){
     if(!id)return false;

@@ -63,6 +63,16 @@ async function refresh(){
   if(ref>0&&opt>0)set('bench',ref.toFixed(2)+' / '+opt.toFixed(2)+' H/s ('+((opt/ref-1)*100).toFixed(2)+'%)');
   set('bench-stage','Matrix '+(Number(s.bench_matrix_us)/1000).toFixed(1)+' ms; BLAKE3 '+((Number(s.bench_first_us)+Number(s.bench_final_us))/1000).toFixed(1)+' ms; prepare '+(Number(s.bench_prepare_us)/1000).toFixed(1)+' ms');
   set('core-mode',s.dual_requested?'Dual core':'Single core');set('core-count',s.core0_hashes+' / '+s.core1_hashes);
+  set('core-rate',Number(s.core0_hps).toFixed(2)+' / '+Number(s.core1_hps).toFixed(2)+' H/s');
+  set('core-shares',s.core0_found+' / '+s.core0_accepted+' · '+s.core1_found+' / '+s.core1_accepted);
+  const reasons=['Ready','Manual single','Waiting for memory','Low heap; recovery cooldown','No Core 0 progress; recovery cooldown','Cooldown','Waiting for pool'];
+  set('dual-state',(reasons[s.dual_reason]||'Unknown')+' · fallbacks '+s.dual_fallbacks);
+  set('share-flow',s.found+' / '+s.submitted+' / '+s.accepted);
+  set('stale-flow',s.stale+' / '+s.queue_dropped);
+  set('late-flow',s.ack_timeouts+' / '+s.late_resolved);
+  set('inflight-flow',s.inflight+' / '+s.inflight_limit+' · '+s.gap_ms+' ms');
+  set('queue-age',(s.queue_age_count?(s.queue_age_sum_ms/s.queue_age_count).toFixed(0):'--')+' / '+s.queue_age_max_ms+' ms');
+  set('reconnect-flow',s.reconnects);
   plot(s);
  }catch(e){set('live-status','Snapshot unavailable; retrying');}
  finally{clearTimeout(timeout);busy=false;}
