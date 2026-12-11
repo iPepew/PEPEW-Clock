@@ -8,7 +8,9 @@ assert 'client.useBuiltinCACertBundle()' in src
 assert 'http.writeToStream(&sink)' in src and 'PriceBodySink::LIMIT' in src
 assert 'sameSecret(web.arg("password"),setupKey)' in src
 assert 'sameSecret(web.arg("nonce"),setupLoginNonce)' in src
-assert 'setupSession.length()!=32 || !authorizedCookie' in src
+assert 'setupSession.length()!=32 || !authorizedCookie || setupSessionPeer!=' in src
+assert 'setupPair.peer!=peer||!setupCookie("pepew_pair",setupPairToken)' in src
+assert 'sameSecret(web.arg("csrf"),setupPairCsrf)' in src
 assert 'HttpOnly; SameSite=Strict' in src and 'setupLocal()' in src
 assert 'setupLastFailure<3000UL' in src
 assert 'web.arg("csrf")!=setupCsrf' in src and 'htmlEscape(poolPassword)' not in src

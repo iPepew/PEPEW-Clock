@@ -44,6 +44,8 @@ c++ -std=c++11 "$root/tests/test_pepew_timezone.cpp" -o pepew_timezone
 python3 "$root/tests/test_smart_setup_164.py"
 c++ -std=c++11 "$root/tests/test_lan_owner_record.cpp" -o owner_record
 ./owner_record
+c++ -std=c++11 "$root/tests/test_setup_pairing.cpp" -o setup_pairing
+./setup_pairing
 python3 "$root/tests/test_security_162.py"
 python3 "$root/tests/test_lan_162.py"
 python3 "$root/tests/test_release_request.py"

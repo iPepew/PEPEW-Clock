@@ -34,6 +34,7 @@
 #include "stratum_jobs.h"
 #include "stratum_pacing.h"
 #include "stratum_metrics.h"
+#include "setup_pairing.h"
 #include "web_theme.h"
 #include "pepew_qr.h"
 #include "pepew_timezone.h"
@@ -82,11 +83,14 @@ static volatile bool priceFetching=false;
 WiFiClient pool;
 String ssid, password, wallet, worker, stratumWorker, poolHost, poolPassword, line, extra1, extra2, job, jobTime, status, setupKey;
 uint16_t poolPort=39333;
-String setupCsrf, setupSsid, setupSession, setupLoginNonce;
+String setupCsrf, setupSsid, setupSession, setupLoginNonce, setupPairToken, setupPairCsrf;
+static PepewSetupPairing setupPair;
+static uint32_t setupSessionPeer=0;
+static uint8_t setupScreenState=255;
 String ownerTimezone;
 DNSServer setupDns;
-static uint32_t setupLastFailure=0, setupQrAt=0, bootQrAt=0, wifiLostAt=0;
-static bool setupLoginFailed=false, setupQrUrl=false, bootQrShown=false, bootQrFinished=false, setupDnsActive=false;
+static uint32_t setupLastFailure=0, bootQrAt=0, wifiLostAt=0;
+static bool setupLoginFailed=false, bootQrShown=false, bootQrFinished=false, setupDnsActive=false;
 static constexpr uint32_t WIFI_RECOVERY_MS=180000UL;
 uint32_t setupStartedAt=0;
 bool setupWasConfigured=false;
@@ -482,17 +486,18 @@ void showSetupScreen() {
   tft.fillScreen(BLACK);tft.setTextWrap(false);
   tft.setTextSize(2);tft.setTextColor(LIME);tft.setCursor(8,8);tft.print("PEPEW SMART SETUP");
   tft.drawFastHLine(8,32,304,LIME);
-  drawDeviceQr(setupQrUrl?String("http://192.168.4.1"):String("WIFI:T:WPA;S:")+setupSsid+";P:"+setupKey+";;",8,43);
+  drawDeviceQr(String("WIFI:T:WPA;S:")+setupSsid+";P:"+setupKey+";;",8,43);
   tft.setTextSize(1);tft.setTextColor(WHITE);
-  tft.setCursor(164,48);tft.print(setupQrUrl?"2. OPEN SETTINGS":"1. JOIN WI-FI");
+  tft.setCursor(164,48);tft.print("SCAN TO JOIN WI-FI");
   tft.setCursor(164,66);tft.print("Scan with camera");
   tft.setCursor(164,90);tft.print(setupSsid);
   tft.setCursor(164,111);tft.print("Temporary password");
   tft.setCursor(164,127);tft.setTextColor(LIME);tft.print(setupKey);
-  tft.setCursor(164,150);tft.setTextColor(WHITE);tft.print("Login: admin");
-  tft.setCursor(164,166);tft.print("Use same password");
+  tft.setCursor(164,150);tft.setTextColor(WHITE);
+  tft.print(setupSession.length()==32?"Setup in progress":(setupPair.live(millis())?(setupPair.approved?"Access approved":"Tap BOOT to approve"):(WiFi.softAPgetStationNum()?"Open settings":"Waiting for phone")));
+  tft.setCursor(164,166);tft.print("If needed, open:");
   tft.setCursor(164,182);tft.print("192.168.4.1");
-  tft.setCursor(8,218);tft.print("QR changes automatically. No app needed.");
+  tft.setCursor(8,218);tft.print(setupWasConfigured?"Hold BOOT 3 sec to exit.":"Password login available if needed.");
 }
 void showBootAccess() {
   if(!displayEnabled())return;
@@ -722,12 +727,33 @@ void setupLoginPage(int code=200) {
   if(code!=200)h+=F("<p class='notice error'>Incorrect password or expired request. Wait a moment and try again.</p>");
   h+=pepewPageEnd();web.send(code,"text/html; charset=utf-8",h);
 }
+bool setupCookie(const char *name,const String &value){
+  if(value.length()!=32)return false;
+  const String cookie=web.header("Cookie"),expected=String(name)+"="+value;
+  int begin=0;while(begin<(int)cookie.length()){int end=cookie.indexOf(';',begin);if(end<0)end=cookie.length();String part=cookie.substring(begin,end);part.trim();if(LanDiagnostics::sameSecret(part,expected))return true;begin=end+1;}
+  return false;
+}
+void setupPairPage(){
+  const uint32_t now=millis(),peer=(uint32_t)web.client().remoteIP();
+  if(!displayEnabled()){setupLoginPage();return;}
+  if(!setupPair.live(now)){
+    setupPair.begin(now,peer);setupPairToken=LanDiagnostics::randomHex();setupPairCsrf=LanDiagnostics::randomHex();
+    web.sendHeader("Set-Cookie","pepew_pair="+setupPairToken+"; Path=/; HttpOnly; SameSite=Strict");
+  }else if(setupPair.peer!=peer||!setupCookie("pepew_pair",setupPairToken)){
+    setupMessage(409,"Another setup request is pending","Wait until the request expires or use the temporary password.");return;
+  }
+  String h=pepewPage("Confirm device access",FW_VERSION);
+  h+=F("<section><h2>Confirm access on your PEPEW Clock</h2><p>Briefly press and release BOOT on the clock. This request expires after 90 seconds.</p><p id='pair-status' role='status'>Waiting for physical confirmation...</p><p><a href='/login'>Use temporary password instead</a></p></section><script>const token='");
+  h+=setupPairCsrf;
+  h+=F("';async function poll(){try{const r=await fetch('/pair/claim',{method:'POST',body:new URLSearchParams({csrf:token}),cache:'no-store'});if(r.status===200){location.replace('/');return;}if(r.status===410||r.status===403){document.getElementById('pair-status').textContent='Request expired. Reload this page or use the password.';return;}}catch(_){}setTimeout(poll,1000);}poll();</script>");
+  h+=pepewPageEnd();web.send(200,"text/html; charset=utf-8",h);
+}
 bool setupAccess() {
   if(!setupLocal())return false;
   const String cookie=web.header("Cookie");bool authorizedCookie=false;
   int begin=0;while(begin<(int)cookie.length()){int end=cookie.indexOf(';',begin);if(end<0)end=cookie.length();String part=cookie.substring(begin,end);part.trim();if(LanDiagnostics::sameSecret(part,String("pepew_setup=")+setupSession)){authorizedCookie=true;break;}begin=end+1;}
-  if(setupSession.length()!=32 || !authorizedCookie) {
-    setupLoginPage();return false;
+  if(setupSession.length()!=32 || !authorizedCookie || setupSessionPeer!=(uint32_t)web.client().remoteIP()) {
+    if(web.method()==HTTP_GET && web.uri()=="/")setupPairPage();else setupLoginPage();return false;
   }return true;
 }
 String setupRandomPassword() {
@@ -744,7 +770,7 @@ void startSetup() {
   WiFi.setAutoReconnect(false);WiFi.mode(WIFI_AP);
   setupKey=setupRandomPassword();setupCsrf=LanDiagnostics::randomHex();setupLoginNonce=LanDiagnostics::randomHex();setupSession="";
   char name[20];snprintf(name,sizeof(name),"PEPEW-%06lX",(unsigned long)(ESP.getEfuseMac()&0xffffff));setupSsid=name;
-  setupStartedAt=millis();setupQrAt=setupStartedAt;setupQrUrl=false;setupLoginFailed=false;
+  setupStartedAt=millis();setupScreenState=255;setupLoginFailed=false;setupPair.clear();setupPairToken="";setupPairCsrf="";setupSessionPeer=0;
   setupWasConfigured=ssid.length()>0 && wallet.length()>0;
   if(!WiFi.softAP(setupSsid.c_str(),setupKey.c_str(),1,0,1)) {note("Setup AP failed");delay(1000);ESP.restart();return;}
   setupDnsActive=setupDns.start(53,"*",WiFi.softAPIP());
@@ -752,6 +778,18 @@ void startSetup() {
   else Serial.println("Setup AP active; credentials on TFT; login admin");
   if(!webStarted) {
     const char *keys[]={"Cookie"};web.collectHeaders(keys,1);
+    web.on("/login",HTTP_GET,[](){if(setupLocal())setupLoginPage();});
+    web.on("/pair/claim",HTTP_POST,[](){
+      if(!setupLocal())return;
+      if(!setupPair.live(millis())){web.send(410,"text/plain","Expired");return;}
+      const uint32_t peer=(uint32_t)web.client().remoteIP();
+      if(setupPair.peer!=peer||!setupCookie("pepew_pair",setupPairToken)||!LanDiagnostics::sameSecret(web.arg("csrf"),setupPairCsrf)){web.send(403,"text/plain","Invalid request");return;}
+      if(!setupPair.claim(millis(),peer,true,true)){web.send(202,"text/plain","Pending");return;}
+      setupPair.clear();setupPairToken="";setupPairCsrf="";
+      setupSession=LanDiagnostics::randomHex();setupCsrf=LanDiagnostics::randomHex();setupSessionPeer=peer;
+      web.sendHeader("Set-Cookie","pepew_setup="+setupSession+"; Path=/; HttpOnly; SameSite=Strict");
+      web.send(200,"text/plain","Confirmed");
+    });
     web.on("/login",HTTP_POST,[](){
       if(!setupLocal())return;
       if(setupLoginFailed && millis()-setupLastFailure<3000UL){setupLoginPage(429);return;}
@@ -759,10 +797,15 @@ void startSetup() {
         setupLoginFailed=true;setupLastFailure=millis();setupLoginPage(401);return;
       }
       setupLoginFailed=false;setupSession=LanDiagnostics::randomHex();setupCsrf=LanDiagnostics::randomHex();setupLoginNonce=LanDiagnostics::randomHex();
+      setupSessionPeer=(uint32_t)web.client().remoteIP();setupPair.clear();setupPairToken="";setupPairCsrf="";
       web.sendHeader("Set-Cookie","pepew_setup="+setupSession+"; Path=/; HttpOnly; SameSite=Strict");
       web.sendHeader("Location","/");web.send(303,"text/plain","");
     });
     web.on("/",HTTP_GET,[](){
+      const IPAddress peer=web.client().remoteIP();
+      if(configure&&peer[0]==192&&peer[1]==168&&peer[2]==4&&web.hostHeader()!="192.168.4.1"&&web.hostHeader()!="192.168.4.1:80"){
+        setupHeaders();web.sendHeader("Location","http://192.168.4.1/");web.send(302,"text/plain","Open PEPEW Setup");return;
+      }
       if(!setupAccess())return;
       String h=pepewPage("Device setup",FW_VERSION);
       h+=F("<p class='sub'>Smart Setup &middot; Wi-Fi 2.4 GHz</p><form method='POST' action='/save' id='setup'><input type='hidden' name='csrf' value='");
@@ -880,7 +923,11 @@ paint();
       setupCsrf="";
       setupMessage(200,"Settings saved!","Your PEPEW Clock is restarting. Reconnect your phone to your home Wi-Fi. Check the clock display for its local IP and QR code. Mining will start after connection to the selected pool. You can close this page."); delay(800);ESP.restart();
     });
-    web.onNotFound([](){if(!configure){web.send(403,"text/plain","Unavailable");return;}web.sendHeader("Location","http://192.168.4.1/");web.send(302,"text/plain","Open PEPEW Setup");});
+    // OS connectivity probes and unknown paths redirect only from the setup subnet.
+    // Do not grant access on a probe or serve sensitive content under another Host.
+    web.onNotFound([](){const IPAddress peer=web.client().remoteIP();setupHeaders();
+      if(!configure||peer[0]!=192||peer[1]!=168||peer[2]!=4){web.send(403,"text/plain","Unavailable");return;}
+      web.sendHeader("Location","http://192.168.4.1/");web.send(302,"text/plain","Open PEPEW Setup");});
     web.begin();webStarted=true;
   }
   note("Setup mode");showSetupScreen();
@@ -1648,14 +1695,21 @@ void loop() {
     if(!setupTriggered && !configure && !otaTransferRequested && millis()-pressed>3000) {
       setupTriggered=true;drop("Setup button");startSetup();
     }
+    else if(!setupTriggered && configure && setupWasConfigured && millis()-pressed>3000U){
+      setupTriggered=true;WiFi.softAPdisconnect(true);ESP.restart();return;
+    }
   } else {
+    if(pressed && configure && displayEnabled())setupPair.confirm(millis(),millis()-pressed,setupTriggered,WiFi.softAPgetStationNum());
     pressed=0;setupTriggered=false;
   }
   if(!healthy) {delay(500);return;}
   if(configure) {
     if(setupWasConfigured && millis()-setupStartedAt>=SETUP_TIMEOUT_MS) {WiFi.softAPdisconnect(true);ESP.restart();return;}
     if(setupDnsActive)setupDns.processNextRequest();
-    if(displayEnabled() && millis()-setupQrAt>=12000UL){setupQrAt=millis();setupQrUrl=!setupQrUrl;showSetupScreen();}
+    if(displayEnabled()){
+      const uint8_t state=setupSession.length()==32?4:(setupPair.live(millis())?(setupPair.approved?3:2):(WiFi.softAPgetStationNum()?1:0));
+      if(state!=setupScreenState){setupScreenState=state;showSetupScreen();}
+    }
     if(webStarted)web.handleClient();delay(2);return;
   }
   if(otaTransferRequested) {
