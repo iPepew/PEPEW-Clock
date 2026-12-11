@@ -10,6 +10,9 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 #include <freertos/task.h>
+#include <freertos/semphr.h>
+#include <esp_heap_caps.h>
+#include "pepew_history.h"
 #include <atomic>
 #include <new>
 #include "network_guard.h"
@@ -45,6 +48,12 @@ struct Snapshot {
   bool pool_connected, fast, auto_pace, active, authorized;
 };
 static QueueHandle_t snapshots=nullptr;
+static SemaphoreHandle_t historyLock=nullptr;
+static PepewHistory<Snapshot> history;
+static uint8_t historyMode=OFF;
+static uint32_t lastHistoryAllocation=0;
+static bool historyAllocationTried=false;
+static std::atomic<uint32_t> historySkipped{0};
 static std::atomic<uint8_t> mode{OFF};
 static std::atomic<int8_t> miningModeRequest{-1};
 static std::atomic<bool> started{false}, paused{false}, resetRequested{false}, setupRequested{false}, timezoneChanged{false};
@@ -117,7 +126,68 @@ inline bool suspendForSetup() {
   return isStopped();
 }
 inline void publish(const Snapshot &s) {
-  if(snapshots && started.load())xQueueOverwrite(snapshots,&s);
+  if(!snapshots || !started.load())return;
+  xQueueOverwrite(snapshots,&s);
+  // Only the loop publishes. Skip rather than wait for LAN/export activity.
+  static uint8_t lastMode=255;static uint32_t last=0;
+  const uint8_t m=mode.load();const uint32_t now=millis();
+  if(m==OFF||paused.load()){lastMode=m;return;}
+  if(lastMode==m && now-last<intervalMs(m))return;
+  lastMode=m;last=now;
+  if(!historyLock||xSemaphoreTake(historyLock,0)!=pdTRUE){historySkipped.fetch_add(1);return;}
+  if(historyMode!=m||!history.append(s))historySkipped.fetch_add(1);
+  xSemaphoreGive(historyLock);
+}
+// LAN task owns allocation. Keep at least 1 MiB PSRAM available to other
+// subsystems and cap the ring to 4 MiB. Never allocate history in internal RAM.
+inline void ensureHistory(){
+  if(!historyLock)return;
+  const uint8_t desired=mode.load();const uint32_t now=millis();
+  if(historyMode==desired&&(desired==OFF||history.capacity()))return;
+  const bool changed=historyMode!=desired;
+  if(!changed&&historyAllocationTried&&now-lastHistoryAllocation<60000UL)return;
+  lastHistoryAllocation=now;historyAllocationTried=true;
+  xSemaphoreTake(historyLock,portMAX_DELAY);
+  void *old=history.memory();history.attach(nullptr,0);historyMode=desired;
+  if(changed)historySkipped.store(0);
+  xSemaphoreGive(historyLock);
+  if(old)heap_caps_free(old);
+  if(desired==OFF)return;
+  const size_t reserve=1024U*1024U,capBytes=4U*1024U*1024U;
+  const size_t freeBytes=heap_caps_get_free_size(MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+  if(freeBytes<=reserve)return;
+  size_t available=freeBytes-reserve;
+  if(available>capBytes)available=capBytes;
+  const size_t largest=heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+  if(available>largest)available=largest;
+  size_t records=available/sizeof(Snapshot),wanted=pepewHistoryDesired(desired);
+  if(records>wanted)records=wanted;
+  void *memory=nullptr;
+  while(records>=60 && !memory){
+    memory=heap_caps_malloc(records*sizeof(Snapshot),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+    if(!memory)records/=2;
+  }
+  if(memory){
+    xSemaphoreTake(historyLock,portMAX_DELAY);
+    history.attach(memory,records);
+    xSemaphoreGive(historyLock);
+  }
+}
+inline void historySummary(String &html){
+  size_t count=0,capacity=0;double seconds=0;
+  if(historyLock){
+    Snapshot first={},last={};
+    xSemaphoreTake(historyLock,portMAX_DELAY);
+    count=history.count();capacity=history.capacity();const auto r=history.range();
+    if(count&&history.read(r.first,first)&&history.read(r.end-1,last))seconds=last.uptime_s-first.uptime_s;
+    xSemaphoreGive(historyLock);
+  }
+  html+=F("<h3>Built-in Data Logger (preview)</h3><dl><dt>History samples</dt><dd>");
+  html+=String((unsigned long)count);html+=" / ";html+=String((unsigned long)capacity);
+  html+=F("</dd><dt>Recorded span (minutes)</dt><dd>");html+=String(seconds/60.0,1);
+  html+=F("</dd><dt>Allocated PSRAM (KiB)</dt><dd>");html+=String((unsigned long)(capacity*sizeof(Snapshot)/1024U));
+  html+=F("</dd><dt>Skipped samples</dt><dd>");html+=String((unsigned long)historySkipped.load());
+  html+=F("</dd></dl><small>RAM only. Restart, mode change or OFF clears history. Capacity depends on free PSRAM. Long downloads may temporarily skip samples instead of overwriting pinned data.</small><p><a href='/history.csv'>Download history (CSV)</a> &nbsp; <a href='/history.jsonl'>Download history (JSONL)</a></p><form method='post' action='/history/clear'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'><button class='secondary'>Clear history</button></form>");
 }
 inline bool sameSecret(const String &a,const String &b) {
   if(a.length()!=b.length())return false;
@@ -229,9 +299,10 @@ inline void serveHome() {
   const uint8_t current=mode.load();html+=modeName(current);
   html+=F("</strong></p><form method='post' action='/diagnostics'><input type='hidden' name='csrf' value='");html+=csrf;
   html+=F("'><fieldset><legend>Monitoring mode</legend>");
-  const char *labels[]={"OFF - disabled","ECO - 60 seconds","NORMAL - 10 seconds","DEBUG - 1 second"};
+  const char *labels[]={"OFF - disabled","ECO - 60 seconds / up to 7 days","NORMAL - 10 seconds / up to 24 hours","DEBUG - 1 second / up to 1 hour"};
   for(uint8_t i=0;i<4;i++){html+=F("<label class='choice'><input type='radio' name='mode' value='");html+=String(i);html+="'";if(current==i)html+=" checked";html+="> ";html+=labels[i];html+="</label>";}
   html+=F("</fieldset><button type='submit'>Save &amp; Apply</button></form><small>Applies without restarting mining. HTTP on trusted LAN only; never forward ports. Windows Monitor uses a separate key.</small><form method='post' action='/key'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'><button class='secondary'>View / change monitoring key</button></form>");
+  historySummary(html);
   if(poolName=="pool.pepepow.net" && walletAddress.length() && walletAddress.length()<=128 && pepewSafeIdentifier(walletAddress.c_str(),walletAddress.length())){
     html+=F("<p><button type='button' class='secondary' id='edison-download' data-wallet='");html+=escapeHtml(walletAddress);html+=F("'>Download Edison statistics (JSON)</button><small id='edison-status' role='status'>Manual request from your browser.</small><a target='_blank' rel='noopener noreferrer' href='https://pool.pepepow.net/api/miner/");html+=escapeHtml(walletAddress);html+=F("'>Open Edison API directly</a></p>");
   }
@@ -352,11 +423,9 @@ inline void resetConfirm(){
   resetNonce="";localMessage(202,"Factory Reset requested","The device will erase personal settings and restart. Wait for the Smart Setup screen on the display.");
   resetRequested.store(true);
 }
-inline void sendSnapshot(WebServer &server,bool download) {
-  Snapshot s={};if(xQueuePeek(snapshots,&s,0)!=pdTRUE){server.send(503,"text/plain","Snapshot not ready");return;}
-  // All strings here are fixed firmware/profile labels or hex identifiers. No user credentials.
-  char json[3600];
-  const int len=snprintf(json,sizeof(json),
+inline int formatSnapshotJson(const Snapshot &s,char *json,size_t capacity) {
+  // All strings here are fixed firmware/profile labels or hex identifiers.
+  return snprintf(json,capacity,
     "{\"schema\":1,\"device_id\":\"%s\",\"boot_id\":\"%s\",\"firmware\":\"%s\",\"profile\":\"%s\",\"mode\":\"%s\","
     "\"uptime_s\":%.3f,\"cpu_mhz\":%lu,\"local_hps\":%.5f,\"pool_mhs\":%.7f,\"hashes\":%llu,"
     "\"found\":%lu,\"submitted\":%lu,\"accepted\":%lu,\"rejected\":%lu,\"accepted_wire_diff_sum\":%.12g,\"rejected_wire_diff_sum\":%.12g,"
@@ -381,11 +450,54 @@ inline void sendSnapshot(WebServer &server,bool download) {
     (unsigned long)s.ack_min_ms,(unsigned long)s.ack_max_ms,(unsigned long)s.ack_p95_upper_ms,(unsigned long)s.ack_p99_upper_ms,
     (unsigned long)s.reject_stale,(unsigned long)s.reject_duplicate,(unsigned long)s.reject_low_diff,(unsigned long)s.reject_rate_limit,(unsigned long)s.reject_other,
     (unsigned long)s.disconnect_ack_silent,(unsigned long)s.disconnect_ack_stall,(unsigned long)s.disconnect_tcp,(unsigned long)s.disconnect_handshake,(unsigned long)s.disconnect_wifi);
+}
+
+inline void sendSnapshot(WebServer &server,bool download) {
+  Snapshot s={};if(xQueuePeek(snapshots,&s,0)!=pdTRUE){server.send(503,"text/plain","Snapshot not ready");return;}
+  char json[3600];const int len=formatSnapshotJson(s,json,sizeof(json));
   if(len<0 || (size_t)len>=sizeof(json)){server.send(500,"text/plain","Snapshot too large");return;}
   if(download)server.sendHeader("Content-Disposition","attachment; filename=pepew-device-statistics.json");
   server.send(200,"application/json",json);
 }
 
+inline int formatHistoryCsv(const Snapshot &s,char *buffer,size_t size){
+  return snprintf(buffer,size,"%.3f,%.5f,%.7f,%.4f,%.4f,%llu,%llu,%llu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%llu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%llu,%.12g,%.12g,%.12g,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%ld,%u,%u,%u,%.5f,%.5f",s.uptime_s,s.local_hps,s.pool_mhs,s.core0_hps,s.core1_hps,(unsigned long long)s.hashes,(unsigned long long)s.core0_hashes,(unsigned long long)s.core1_hashes,(unsigned long)s.found,(unsigned long)s.submitted,(unsigned long)s.accepted,(unsigned long)s.rejected,(unsigned long)s.stale,(unsigned long)s.queue_dropped,(unsigned long)s.queue_depth,(unsigned long)s.ack_timeouts,(unsigned long)s.late_resolved,(unsigned long)s.abandoned,(unsigned long)s.inflight,(unsigned long)s.inflight_limit,(unsigned long)s.gap_ms,(unsigned long)s.ack_count,(unsigned long long)s.ack_latency_sum_ms,(unsigned long)s.ack_min_ms,(unsigned long)s.ack_max_ms,(unsigned long)s.ack_p95_upper_ms,(unsigned long)s.ack_p99_upper_ms,(unsigned long)s.stale_clean,(unsigned long)s.stale_session,(unsigned long)s.stale_evicted,(unsigned long)s.stale_reused,(unsigned long)s.stale_invalid,(unsigned long)s.stale_unknown,(unsigned long)s.reject_stale,(unsigned long)s.reject_duplicate,(unsigned long)s.reject_low_diff,(unsigned long)s.reject_rate_limit,(unsigned long)s.reject_other,(unsigned long)s.core0_found,(unsigned long)s.core1_found,(unsigned long)s.core0_accepted,(unsigned long)s.core1_accepted,(unsigned long)s.dual_reason,(unsigned long)s.dual_fallbacks,(unsigned long)s.reconnects,(unsigned long)s.wifi_reconnects,(unsigned long)s.disconnect_ack_silent,(unsigned long)s.disconnect_ack_stall,(unsigned long)s.disconnect_tcp,(unsigned long)s.disconnect_handshake,(unsigned long)s.disconnect_wifi,(unsigned long)s.notify_clean,(unsigned long)s.notify_keep,(unsigned long)s.tx_failures,(unsigned long)s.tx_lost_candidates,(unsigned long)s.queue_age_count,(unsigned long)s.queue_age_max_ms,(unsigned long long)s.queue_age_sum_ms,s.wire_diff,s.accepted_wire_diff_sum,s.rejected_wire_diff_sum,(unsigned long)s.heap_free,(unsigned long)s.heap_min,(unsigned long)s.psram_free,(unsigned long)s.max_alloc,(unsigned long)s.matrix_ms,(unsigned long)s.matrix_count,(unsigned long)s.last_job_ms,(unsigned long)s.last_hash_ms,(unsigned long)s.mining_stack_free,(unsigned long)s.cpu_mhz,(long)s.rssi_dbm,(unsigned)s.dual_requested,(unsigned)s.pool_connected,(unsigned)s.active,s.benchmark_hps,s.reference_hps);
+}
+inline void exportHistory(bool csv){
+  if(!adminAccess())return;
+  if(!historyLock){management->send(503,"text/plain","History unavailable");return;}
+  PepewHistory<Snapshot>::Range range;
+  xSemaphoreTake(historyLock,portMAX_DELAY);const bool pinned=history.pin(range);xSemaphoreGive(historyLock);
+  if(!pinned){management->send(404,"text/plain","No recorded history");return;}
+  management->sendHeader("Content-Disposition",csv?"attachment; filename=pepew-history.csv":"attachment; filename=pepew-history.jsonl");
+  management->setContentLength(CONTENT_LENGTH_UNKNOWN);
+  management->send(200,csv?"text/csv; charset=utf-8":"application/x-ndjson","");
+  if(csv)management->sendContent("uptime_s,local_hps,pool_mhs,core0_hps,core1_hps,hashes,core0_hashes,core1_hashes,found,submitted,accepted,rejected,stale,queue_dropped,queue_depth,ack_timeouts,late_resolved,abandoned,inflight,inflight_limit,gap_ms,ack_count,ack_latency_sum_ms,ack_min_ms,ack_max_ms,ack_p95_upper_ms,ack_p99_upper_ms,stale_clean,stale_session,stale_evicted,stale_reused,stale_invalid,stale_unknown,reject_stale,reject_duplicate,reject_low_diff,reject_rate_limit,reject_other,core0_found,core1_found,core0_accepted,core1_accepted,dual_reason,dual_fallbacks,reconnects,wifi_reconnects,disconnect_ack_silent,disconnect_ack_stall,disconnect_tcp,disconnect_handshake,disconnect_wifi,notify_clean,notify_keep,tx_failures,tx_lost_candidates,queue_age_count,queue_age_max_ms,queue_age_sum_ms,wire_diff,accepted_wire_diff_sum,rejected_wire_diff_sum,heap_free,heap_min,psram_free,max_alloc,matrix_ms,matrix_count,last_job_ms,last_hash_ms,mining_stack_free,cpu_mhz,rssi_dbm,dual_active,pool_connected,active,benchmark_hps,reference_hps\n");
+  const uint32_t startedAt=millis();bool complete=true;
+  char buffer[3600];
+  for(uint64_t seq=range.first;seq<range.end;++seq){
+    if(paused.load()||millis()-startedAt>=90000UL||!management->client().connected()){complete=false;break;}
+    Snapshot s={};
+    xSemaphoreTake(historyLock,portMAX_DELAY);const bool ok=history.read(seq,s);xSemaphoreGive(historyLock);
+    if(!ok){complete=false;break;}
+    const int len=csv?formatHistoryCsv(s,buffer,sizeof(buffer)):formatSnapshotJson(s,buffer,sizeof(buffer));
+    if(len<0||size_t(len)+1>=sizeof(buffer)){complete=false;break;}
+    buffer[len]='\n';buffer[len+1]=0;
+    management->sendContent(buffer,size_t(len)+1);
+    // Yield regularly to Wi-Fi, Stratum and the secondary mining worker.
+    if((seq&7U)==7U)vTaskDelay(1);
+  }
+  xSemaphoreTake(historyLock,portMAX_DELAY);history.unpin();xSemaphoreGive(historyLock);
+  if(complete&&!paused.load()&&management->client().connected())management->sendContent("");
+  else management->client().stop(); // incomplete chunked response; no false success
+}
+inline void serveHistoryCsv(){exportHistory(true);}
+inline void serveHistoryJsonl(){exportHistory(false);}
+inline void clearHistory(){
+  if(!verifiedPost())return;
+  if(historyLock){xSemaphoreTake(historyLock,portMAX_DELAY);history.clear();historySkipped.store(0);xSemaphoreGive(historyLock);}
+  management->sendHeader("Location","/#diagnostics");management->send(303,"text/plain","History cleared");
+}
 inline void serveAdminSnapshot(){
   if(!adminAccess())return;
   static uint32_t last=0;static bool seen=false;const uint32_t now=millis();
@@ -416,12 +528,13 @@ inline void task(void*) {
       closeServer(metrics);closeServer(management);acknowledgedEpoch.store(epoch);
       vTaskDelay(pdMS_TO_TICKS(100));continue;
     }
+    ensureHistory();
     if(WiFi.getMode()!=WIFI_STA || WiFi.status()!=WL_CONNECTED || !privateAddress(WiFi.localIP())) {
       closeServer(metrics);closeServer(management);vTaskDelay(pdMS_TO_TICKS(100));continue;
     }
     if(!management){
       management=new(std::nothrow) WebServer(80);
-      if(management){management->collectHeaders(keys,2);management->on("/",HTTP_GET,serveHome);management->on("/login",HTTP_GET,loginPage);management->on("/login",HTTP_POST,loginSubmit);management->on("/login.js",HTTP_GET,loginScript);management->on("/logout",HTTP_POST,logout);management->on("/miner-mode",HTTP_POST,saveMiningMode);management->on("/snapshot.json",HTTP_GET,serveAdminSnapshot);management->on("/panel.js",HTTP_GET,panelScript);management->on("/diagnostics",HTTP_POST,saveMode);management->on("/timezone",HTTP_GET,timezonePage);management->on("/timezone",HTTP_POST,saveTimezone);management->on("/timezone.js",HTTP_GET,timezoneScript);management->on("/setup",HTTP_POST,openSetup);management->on("/setup/confirm",HTTP_POST,confirmSetup);management->on("/key",HTTP_POST,viewKey);management->on("/key/rotate",HTTP_POST,rotateKey);management->on("/reset",HTTP_POST,resetWarning);management->on("/reset/review",HTTP_POST,resetReview);management->on("/reset/confirm",HTTP_POST,resetConfirm);management->begin();}
+      if(management){management->collectHeaders(keys,2);management->on("/",HTTP_GET,serveHome);management->on("/login",HTTP_GET,loginPage);management->on("/login",HTTP_POST,loginSubmit);management->on("/login.js",HTTP_GET,loginScript);management->on("/logout",HTTP_POST,logout);management->on("/miner-mode",HTTP_POST,saveMiningMode);management->on("/snapshot.json",HTTP_GET,serveAdminSnapshot);management->on("/history.csv",HTTP_GET,serveHistoryCsv);management->on("/history.jsonl",HTTP_GET,serveHistoryJsonl);management->on("/history/clear",HTTP_POST,clearHistory);management->on("/panel.js",HTTP_GET,panelScript);management->on("/diagnostics",HTTP_POST,saveMode);management->on("/timezone",HTTP_GET,timezonePage);management->on("/timezone",HTTP_POST,saveTimezone);management->on("/timezone.js",HTTP_GET,timezoneScript);management->on("/setup",HTTP_POST,openSetup);management->on("/setup/confirm",HTTP_POST,confirmSetup);management->on("/key",HTTP_POST,viewKey);management->on("/key/rotate",HTTP_POST,rotateKey);management->on("/reset",HTTP_POST,resetWarning);management->on("/reset/review",HTTP_POST,resetReview);management->on("/reset/confirm",HTTP_POST,resetConfirm);management->begin();}
     }
     if(mode.load()==OFF)closeServer(metrics);
     else if(!metrics){
@@ -443,10 +556,12 @@ inline void begin(const char *version,const char *deviceProfile,const String &ss
   fw=version;profile=deviceProfile;networkName=ssid;poolName=poolHost;stratumPort=port;walletAddress=wallet;workerName=worker;timezoneName=zone;
   char id[17];snprintf(id,sizeof(id),"%012llx",(unsigned long long)ESP.getEfuseMac());deviceId=id;bootId=randomHex();csrf=randomHex();
   snapshots=xQueueCreate(1,sizeof(Snapshot));if(!snapshots)return;
+  historyLock=xSemaphoreCreateMutex(); // failure disables history, not LAN or mining
   mode.store(saved<=DEBUG?saved:OFF);
   started.store(true);
   if(xTaskCreatePinnedToCore(task,"lan_diag",12288,nullptr,1,nullptr,0)!=pdPASS){
     started.store(false);vQueueDelete(snapshots);snapshots=nullptr;
+    if(historyLock){vSemaphoreDelete(historyLock);historyLock=nullptr;}
   }
 }
 } // namespace LanDiagnostics

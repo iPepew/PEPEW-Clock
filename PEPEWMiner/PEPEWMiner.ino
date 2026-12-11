@@ -1412,7 +1412,8 @@ void publishLanSnapshot() {
   if(!LanDiagnostics::configured())return;
   static uint32_t last=0;static uint8_t lastMode=255;
   const uint32_t now=millis();const uint8_t current=LanDiagnostics::currentMode();
-  if(current==lastMode && now-last<LanDiagnostics::intervalMs(current))return;
+  const uint32_t liveInterval=current==LanDiagnostics::DEBUG?1000U:10000U;
+  if(current==lastMode && now-last<liveInterval)return;
   last=now;lastMode=current;
   LanDiagnostics::Snapshot s={};const MinerSnapshot m=readMinerSnapshot();
   s.uptime_s=(double)esp_timer_get_time()/1000000.0;

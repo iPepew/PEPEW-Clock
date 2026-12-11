@@ -14,7 +14,8 @@ assert 'HttpOnly; SameSite=Strict' in lan and 'sessionPeer' in lan and 'requestA
 assert 'sameSecret(supplied,csrf)' in lan and 'sameSecret(metrics->header("Authorization")' in lan
 assert 's.hostHeader()' in lan and 'privateAddress(peer)' in lan
 assert 'LanDiagnostics::suspendForSetup()' in src and 'LanDiagnostics::pause(true)' in src
-assert 'credentials' not in lan[lan.index('char json['):lan.index('inline void closeServer')]
+formatter=lan[lan.index('inline int formatSnapshotJson'):lan.index('inline void sendSnapshot')]
+assert all(secret not in formatter for secret in ('adminPassword','apiToken','walletAddress','networkName','workerName','poolName'))
 assert 'check_release_request.py' in workflow
 assert "needs.version.outputs.approved == 'true'" in workflow
 assert 'MANUAL_APPROVAL' in workflow

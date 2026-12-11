@@ -23,6 +23,8 @@ c++ -std=c++11 "$root/tests/test_stratum_jobs.cpp" -o stratum_jobs
 ./stratum_jobs
 c++ -std=c++11 "$root/tests/test_stratum_model.cpp" -o stratum_model
 ./stratum_model
+c++ -std=c++11 "$root/tests/test_history.cpp" -o history
+./history
 python3 "$root/tests/test_panel_166.py"
 python3 "$root/tests/test_v166_experiments.py"
 c++ -std=c++11 "$root/tests/test_lan_auth.cpp" sha256_compat.o -o lan_auth
