@@ -1,3 +1,11 @@
+# v1.6.7 — Stratum & Autonomous Diagnostics
+
+- Adaptive batch-based AUTO pacing and bounded in-flight window, valid-job retention, late ACK reconciliation, stale/reject/connection diagnostics.
+- Dual recovery and per-core rate/share accounting.
+- Autonomous PSRAM logger with authenticated history CSV/JSONL and event CSV; Windows Monitor and port 8080 removed, owner password migration.
+- Single Wi-Fi QR and physical BOOT confirmation in Smart Setup, manual fallback for HEADLESS.
+- Existing HooHash math and signed OTA safeguards retained. Global Network universal expansion and new mathematical optimizations deferred. Hardware/live verification pending; see [release notes](docs/RELEASE_V167.md).
+
 # v1.6.6 — Performance & Community update
 
 - Automatic dual-core mining with independent contexts, even/odd nonce partition, cooperative resource retirement, single-core fallback and USB/LAN mode selection.

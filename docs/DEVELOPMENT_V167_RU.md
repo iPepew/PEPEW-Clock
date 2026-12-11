@@ -36,3 +36,6 @@ Removed port 8080, metrics endpoint, Bearer check, key rotation/generation/setup
 
 ## alpha.1 iteration 9 — Smart Setup 2.0
 Single fixed WPA QR; local captive redirect for unknown host/probes; TFT status changes only when state changes. Browser pairing uses 90s random cookie and independent CSRF nonce, AP peer binding and fresh short physical BOOT press; original long hold cannot approve. One pending browser, no replacement until expiry; manual password login remains on /login and is default for headless. Claims consumed on success, session bound to peer. Long BOOT in previously configured setup cancels and restarts without saving. Automatic captive browser launch remains OS-dependent. Test portable pairing logic; real iOS/Android/Windows and TFT/HEADLESS not yet validated. No mining-mode polling or new task. Global Network currently unchanged until compatible other APIs can be validated; no forced worker renaming introduced.
+
+## Release decision
+2026-12-11: owner requests Stable OTA; see RELEASE_V167.md for scope, deferred work and hardware-test exception. Release workflow must rebuild/test exact approval and verify signature. No claim of real-pool throughput improvement.
