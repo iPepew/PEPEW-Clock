@@ -1689,7 +1689,7 @@ void loop() {
       const bool stalled=active && authorized && online && now-dualEnabledAt>=30000U && (!last0 || now-last0>=30000U);
       if(lowHeap || stalled){
         dualReason=lowHeap?3:4;++dualFallbackCount;dualFallbackAt=now;dualCooling=true;
-        dualCooldownMs=dualCooldownMs?std::min(600000U,dualCooldownMs*2U):60000U;
+        dualCooldownMs=dualCooldownMs?std::min<uint32_t>(600000U,dualCooldownMs*2U):60000U;
         dualMiningEnabled.store(false);dualRetire.store(true);
         SerialTrace::event("MINER_MODE\tresult=SINGLE_AUTO_FALLBACK reason=%u cooldown_ms=%lu",(unsigned)dualReason,(unsigned long)dualCooldownMs);
       }else if(now-dualEnabledAt>=300000U)dualCooldownMs=0;
