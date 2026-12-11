@@ -4,14 +4,22 @@ static const char PEPEW_PANEL_JS[] PROGMEM=R"JS(
 (()=>{'use strict';
 const links=Array.from(document.querySelectorAll('nav a[href^="#"]'));
 const sections=links.map(a=>document.getElementById(a.hash.slice(1))).filter(Boolean);
+const nav=document.querySelector('nav');
+function syncNavOffset(){
+ if(!nav)return;
+ const top=parseFloat(getComputedStyle(nav).top)||0;
+ nav.closest('main')?.style.setProperty('--nav-anchor-offset',Math.ceil(nav.getBoundingClientRect().height+top+14)+'px');
+}
 function highlight(){
- let chosen=sections[0]; const nav=document.querySelector('nav');
+ let chosen=sections[0];
  const edge=nav?nav.getBoundingClientRect().bottom+24:120;
  for(const section of sections)if(section.getBoundingClientRect().top<=edge)chosen=section;
  for(const a of links)if(chosen&&a.hash==='#'+chosen.id)a.setAttribute('aria-current','location');else a.removeAttribute('aria-current');
 }
 let pending=false;addEventListener('scroll',()=>{if(!pending){pending=true;requestAnimationFrame(()=>{pending=false;highlight();});}},{passive:true});
-addEventListener('resize',highlight);highlight();
+function layoutNav(){syncNavOffset();highlight();}
+addEventListener('resize',layoutNav);layoutNav();
+if(nav&&typeof ResizeObserver==='function')new ResizeObserver(layoutNav).observe(nav);
 const set=(id,value)=>{const el=document.getElementById(id);if(el)el.textContent=value;};
 function uptime(s){s=Math.max(0,Math.floor(s));return Math.floor(s/86400)+'d '+Math.floor(s%86400/3600)+'h '+Math.floor(s%3600/60)+'m '+s%60+'s';}
 const points=[];let lastBoot='',lastUptime=-1;

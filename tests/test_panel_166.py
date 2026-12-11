@@ -29,3 +29,11 @@ assert 'inline void reviewClearHistory(){\n  if(!verifiedPost())return;' in lan
 assert 'inline void clearHistory(){\n  if(!verifiedPost())return;' in lan
 assert 'static uint32_t last[2]' in lan
 print('1.6.8 action UI and native download contracts PASS')
+
+# Sticky menu inset must match section content (16px padding + 1px border).
+assert '--section-inset:17px' in theme and 'margin-inline:var(--section-inset)' in theme
+assert 'position:sticky;top:8px' in theme and 'isolation:isolate' in theme
+assert 'scroll-margin-top:var(--nav-anchor-offset' in theme
+assert 'nav.getBoundingClientRect().height+top+14' in js
+assert "addEventListener('resize',layoutNav)" in js and 'ResizeObserver(layoutNav)' in js
+print('1.6.8 sticky navigation layout source contracts PASS')
