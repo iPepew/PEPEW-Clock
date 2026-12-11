@@ -224,7 +224,7 @@ inline void historySummary(String &html){
   html+=F("</dd><dt>Skipped samples</dt><dd>");html+=String((unsigned long)historySkipped.load());
   html+=F("</dd><dt>Stratum events</dt><dd>");html+=String((unsigned long)eventCount);html+=" / ";html+=String((unsigned long)eventCapacity);
   html+=F("</dd><dt>Skipped events</dt><dd>");html+=String((unsigned long)eventSkipped.load());
-  html+=F("</dd></dl><small>RAM only. Restart, mode change or OFF clears history. Capacity depends on free PSRAM. Long downloads may temporarily skip samples instead of overwriting pinned data.</small><p><a href='/history.csv'>Download history (CSV)</a> &nbsp; <a href='/history.jsonl'>Download history (JSONL)</a> &nbsp; <a href='/stratum-events.csv'>Download Stratum log (CSV)</a></p><form method='post' action='/history/clear'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'><button class='secondary'>Clear history</button></form>");
+  html+=F("</dd></dl><small>RAM only. Restart, mode change or OFF clears history. Capacity depends on free PSRAM. Long downloads may temporarily skip samples instead of overwriting pinned data.</small><h3>Download statistics</h3><div class='action-stack'><a class='action-button download' href='/history.csv' download='pepew-history.csv'>Download History (CSV)</a><a class='action-button download' href='/history.jsonl' download='pepew-history.jsonl'>Download History (JSONL)</a><a class='action-button download' href='/stratum-events.csv' download='pepew-stratum-events.csv'>Download Stratum Log (CSV)</a><a class='action-button download' href='/snapshot.json?download=1' download='pepew-device-statistics.json'>Download Device Statistics (JSON)</a></div><div class='action-stack separated'><form method='post' action='/history/clear/review'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'><button class='action-button danger'>Clear History</button></form></div>");
 }
 inline bool sameSecret(const String &a,const String &b) {
   if(a.length()!=b.length())return false;
@@ -250,7 +250,7 @@ inline void headers(WebServer &s) {
   s.sendHeader("X-Content-Type-Options","nosniff");
   s.sendHeader("X-Frame-Options","DENY");
   s.sendHeader("Referrer-Policy","no-referrer");
-  s.sendHeader("Content-Security-Policy","default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self' https://pool.pepepow.net; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
+  s.sendHeader("Content-Security-Policy","default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
 }
 inline String escapeHtml(String s) {
   s.replace("&","&amp;");s.replace("<","&lt;");s.replace(">","&gt;");
@@ -328,11 +328,11 @@ inline void serveHome() {
     html+=String(s.local_hps,2);html+=F(" H/s</dd><dt>Accepted / Rejected</dt><dd id='shares'>");html+=String(s.accepted);html+=" / ";html+=String(s.rejected);
     html+=F("</dd><dt>Uptime</dt><dd id='uptime'>");html+=String(s.uptime_s,0);html+=F("</dd><dt>Pool connected</dt><dd id='connected'>");html+=(s.pool_connected?"Yes":"No");html+="</dd></dl>";
   } else html+=F("<dl><dt>Estimated pool rate</dt><dd id='poolrate'>--</dd><dt>Physical rate</dt><dd id='physicalrate'>--</dd><dt>Accepted / Rejected</dt><dd id='shares'>--</dd><dt>Uptime</dt><dd id='uptime'>--</dd><dt>Pool connected</dt><dd id='connected'>--</dd></dl>");
-  html+=F("<p id='live-status' role='status'>Snapshot</p><h3>Physical hashrate history</h3><canvas id='ratechart' width='480' height='140' style='width:100%;height:auto' aria-label='Recent physical hashrate'></canvas><small id='ratechart-note'>Browser session only; no writes to flash.</small><h3>Mining cores</h3><dl><dt>Mode</dt><dd id='core-mode'>--</dd><dt>Core 0 / Core 1 completed hashes</dt><dd id='core-count'>--</dd><dt>Core 0 / Core 1 rate (sample interval)</dt><dd id='core-rate'>--</dd><dt>Found / accepted per core</dt><dd id='core-shares'>--</dd><dt>Dual state</dt><dd id='dual-state'>--</dd></dl><h3>Share flow</h3><dl><dt>Found / submitted / accepted</dt><dd id='share-flow'>--</dd><dt>Local stale / queue dropped</dt><dd id='stale-flow'>--</dd><dt>Stale reasons (clean / session / eviction / reused / invalid / unknown)</dt><dd id='stale-reasons'>--</dd><dt>ACK timeouts / late resolved</dt><dd id='late-flow'>--</dd><dt>Inflight / limit · gap</dt><dd id='inflight-flow'>--</dd><dt>Queue wait mean / max</dt><dd id='queue-age'>--</dd><dt>Pool reconnects</dt><dd id='reconnect-flow'>--</dd><dt>ACK mean / p95 bound / p99 bound</dt><dd id='ack-stat'>--</dd><dt>Pool reject (stale / duplicate / low diff / limit / other)</dt><dd id='reject-reasons'>--</dd><dt>Disconnect (ACK silent / stall / TCP / handshake / Wi-Fi)</dt><dd id='disconnect-reasons'>--</dd></dl><form method='post' action='/miner-mode'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'><div class='row'><button class='secondary' name='mode' value='dual'>Dual (auto)</button><button class='secondary' name='mode' value='single'>Single</button></div></form><small>Single is saved across restarts. Dual is subject to available memory and network health.</small><h3>Boot benchmark</h3><dl><dt>Reference / optimized</dt><dd id='bench'>--</dd><dt>Matrix / BLAKE3 / preparation</dt><dd id='bench-stage'>--</dd></dl><p><a href='/snapshot.json?download=1'>Download device statistics (JSON)</a></p><script src='/panel.js' defer></script>");
+  html+=F("<p id='live-status' role='status'>Snapshot</p><h3>Physical hashrate history</h3><canvas id='ratechart' width='480' height='140' style='width:100%;height:auto' aria-label='Recent physical hashrate'></canvas><small id='ratechart-note'>Browser session only; no writes to flash.</small><h3>Mining cores</h3><dl><dt>Mode</dt><dd id='core-mode'>--</dd><dt>Core 0 / Core 1 completed hashes</dt><dd id='core-count'>--</dd><dt>Core 0 / Core 1 rate (sample interval)</dt><dd id='core-rate'>--</dd><dt>Found / accepted per core</dt><dd id='core-shares'>--</dd><dt>Dual state</dt><dd id='dual-state'>--</dd></dl><h3>Share flow</h3><dl><dt>Found / submitted / accepted</dt><dd id='share-flow'>--</dd><dt>Local stale / queue dropped</dt><dd id='stale-flow'>--</dd><dt>Stale reasons (clean / session / eviction / reused / invalid / unknown)</dt><dd id='stale-reasons'>--</dd><dt>ACK timeouts / late resolved</dt><dd id='late-flow'>--</dd><dt>Inflight / limit · gap</dt><dd id='inflight-flow'>--</dd><dt>Queue wait mean / max</dt><dd id='queue-age'>--</dd><dt>Pool reconnects</dt><dd id='reconnect-flow'>--</dd><dt>ACK mean / p95 bound / p99 bound</dt><dd id='ack-stat'>--</dd><dt>Pool reject (stale / duplicate / low diff / limit / other)</dt><dd id='reject-reasons'>--</dd><dt>Disconnect (ACK silent / stall / TCP / handshake / Wi-Fi)</dt><dd id='disconnect-reasons'>--</dd></dl><form method='post' action='/miner-mode'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'><div class='row'><button class='secondary' name='mode' value='dual'>Dual (auto)</button><button class='secondary' name='mode' value='single'>Single</button></div></form><small>Single is saved across restarts. Dual is subject to available memory and network health.</small><h3>Boot benchmark</h3><dl><dt>Reference / optimized</dt><dd id='bench'>--</dd><dt>Matrix / BLAKE3 / preparation</dt><dd id='bench-stage'>--</dd></dl><div class='action-stack'><a class='action-button download' href='/snapshot.json?download=1' download='pepew-device-statistics.json'>Download Device Statistics (JSON)</a></div><script src='/panel.js' defer></script>");
   html+=F("</section><section id='settings'><h2>Settings (read only)</h2><dl><dt>Wi-Fi</dt><dd>");
   html+=escapeHtml(networkName);html+=F("</dd><dt>Wallet</dt><dd>");html+=escapeHtml(walletAddress);
   html+=F("</dd><dt>Pool</dt><dd>");html+=escapeHtml(poolName);html+=":";html+=String(stratumPort);
-  html+=F("</dd><dt>Worker</dt><dd>");html+=escapeHtml(workerName);html+=F("</dd><dt>Clock time zone</dt><dd>");html+=escapeHtml(timezoneName.length()?timezoneName:String("Europe/Moscow (legacy default)"));html+=F("</dd></dl><p><a href='/timezone'>Change time zone</a></p><small>Open the setup wizard to change Wi-Fi, wallet or pool.</small><form method='post' action='/setup'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'><button class='secondary'>Open Setup Wizard</button></form></section><section id='diagnostics'><h2>Monitoring</h2><p>Current mode: <strong>");
+  html+=F("</dd><dt>Worker</dt><dd>");html+=escapeHtml(workerName);html+=F("</dd><dt>Clock time zone</dt><dd>");html+=escapeHtml(timezoneName.length()?timezoneName:String("Europe/Moscow (legacy default)"));html+=F("</dd></dl><div class='action-stack'><a class='action-button' href='/timezone'>Change Time Zone</a><small>Open the setup wizard to change Wi-Fi, wallet or pool.</small><form method='post' action='/setup'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'><button class='action-button'>Open Setup Wizard</button></form></div></section><section id='diagnostics'><h2>Monitoring</h2><p>Current mode: <strong>");
   const uint8_t current=mode.load();html+=modeName(current);
   html+=F("</strong></p><form method='post' action='/diagnostics'><input type='hidden' name='csrf' value='");html+=csrf;
   html+=F("'><fieldset><legend>Data Logger mode</legend>");
@@ -340,13 +340,9 @@ inline void serveHome() {
   for(uint8_t i=0;i<4;i++){html+=F("<label class='choice'><input type='radio' name='mode' value='");html+=String(i);html+="'";if(current==i)html+=" checked";html+="> ";html+=labels[i];html+="</label>";}
   html+=F("</fieldset><button type='submit'>Save &amp; Apply</button></form><small>Applies without restarting mining. HTTP on trusted LAN only; never forward ports.</small>");
   historySummary(html);
-  if(poolName=="pool.pepepow.net" && walletAddress.length() && walletAddress.length()<=128 && pepewSafeIdentifier(walletAddress.c_str(),walletAddress.length())){
-    html+=F("<p><button type='button' class='secondary' id='edison-download' data-wallet='");html+=escapeHtml(walletAddress);html+=F("'>Download Pool Statistics (JSON)</button><small id='edison-status' role='status'>Manual request from your browser.</small><a target='_blank' rel='noopener noreferrer' href='https://pool.pepepow.net/api/miner/");html+=escapeHtml(walletAddress);html+=F("'>Open Pool API directly</a></p>");
-  }
-  else html+=F("<p>Public statistics API is not available for the selected pool. Device history works independently of the pool.</p>");
   html+=F("</section><section id='system'><h2>System</h2><dl><dt>Profile</dt><dd>");html+=escapeHtml(profile);
   html+=F("</dd><dt>Device ID</dt><dd>");html+=deviceId;html+=F("</dd><dt>IP</dt><dd>");html+=WiFi.localIP().toString();
-  html+=F("</dd></dl><small>Security: individual access password; no Internet exposure. <a href='/'>Refresh</a></small><form method='post' action='/logout'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'><button class='secondary'>Logout</button></form></section><section><h2>Factory Reset</h2><p>Erase personal settings and return to the setup screen. Firmware and OTA protection are preserved.</p><form method='post' action='/reset'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'><button class='danger'>Factory Reset</button></form></section>");html+=pepewPageEnd();
+  html+=F("</dd></dl><small>Security: individual access password; no Internet exposure.</small><div class='action-stack'><a class='action-button' href='/'>Refresh</a><form method='post' action='/logout'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'><button class='action-button'>Logout</button></form></div></section><section><h2>Factory Reset</h2><p>Erase personal settings and return to the setup screen. Firmware and OTA protection are preserved.</p><form method='post' action='/reset'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'><button class='danger'>Factory Reset</button></form></section>");html+=pepewPageEnd();
   management->send(200,"text/html; charset=utf-8",html);
 }
 inline void saveMode() {
@@ -383,14 +379,14 @@ inline void logout(){
   management->sendHeader("Location","/login");management->send(303,"text/plain","");
 }
 inline void localMessage(int code,const char *title,const char *message) {
-  String h=pepewPage(title,fw.c_str());h+=F("<h2>");h+=title;h+=F("</h2><p class='notice'>");h+=message;h+=F("</p><a href='/'>Return to panel</a>");h+=pepewPageEnd();management->send(code,"text/html; charset=utf-8",h);
+  String h=pepewPage(title,fw.c_str());h+=F("<h2>");h+=title;h+=F("</h2><p class='notice'>");h+=message;h+=F("</p><div class='action-stack'><a class='action-button' href='/'>Return to Panel</a></div>");h+=pepewPageEnd();management->send(code,"text/html; charset=utf-8",h);
 }
 inline void timezonePage(){
   if(!adminAccess())return;
   String h=pepewPage("Clock time zone",fw.c_str());
   h+=F("<h2>Clock time zone</h2><p>Set the clock using your phone or choose a city. Seasonal rules apply where available. Fixed offsets do not adjust for daylight saving.</p><form method='post' action='/timezone'><input type='hidden' name='csrf' value='");h+=csrf;
   h+=F("'><label for='timezone'>Time zone</label><input id='timezone' name='timezone' list='zones' maxlength='64' required autocomplete='off' value='");h+=escapeHtml(timezoneName);
-  h+=F("'><datalist id='zones'><option value='Europe/Moscow'><option value='Europe/London'><option value='America/New_York'><option value='Asia/Tokyo'><option value='UTC'></datalist><button type='button' class='secondary' id='phonezone'>Use phone time zone</button><button type='button' class='secondary' id='fixedzone'>Use phone UTC offset only</button><small id='tznotice' aria-live='polite'>Confirm the detected zone before saving.</small><button>Save &amp; Apply</button></form><p><a href='/'>Cancel</a></p><script src='/timezone.js'></script>");h+=pepewPageEnd();
+  h+=F("'><datalist id='zones'><option value='Europe/Moscow'><option value='Europe/London'><option value='America/New_York'><option value='Asia/Tokyo'><option value='UTC'></datalist><button type='button' class='secondary' id='phonezone'>Use phone time zone</button><button type='button' class='secondary' id='fixedzone'>Use phone UTC offset only</button><small id='tznotice' aria-live='polite'>Confirm the detected zone before saving.</small><button>Save &amp; Apply</button></form><div class='action-stack'><a class='action-button' href='/'>Cancel</a></div><script src='/timezone.js'></script>");h+=pepewPageEnd();
   management->send(200,"text/html; charset=utf-8",h);
 }
 inline void timezoneScript(){
@@ -418,7 +414,7 @@ inline void saveTimezone(){
 }
 inline void openSetup(){
   if(!verifiedPost())return;
-  String h=pepewPage("Open Setup Wizard",fw.c_str());h+=F("<h2>Open Setup Wizard?</h2><p>Mining pauses. Connect to the temporary PEPEW Wi-Fi using the QR code on the display, or USB serial on a headless clock.</p><form method='post' action='/setup/confirm'><input type='hidden' name='csrf' value='");h+=csrf;h+=F("'><button>Open Setup</button></form><p><a href='/'>Cancel</a></p>");h+=pepewPageEnd();management->send(200,"text/html; charset=utf-8",h);
+  String h=pepewPage("Open Setup Wizard",fw.c_str());h+=F("<h2>Open Setup Wizard?</h2><p>Mining pauses. Connect to the temporary PEPEW Wi-Fi using the QR code on the display, or USB serial on a headless clock.</p><form method='post' action='/setup/confirm'><input type='hidden' name='csrf' value='");h+=csrf;h+=F("'><button>Open Setup</button></form><div class='action-stack'><a class='action-button' href='/'>Cancel</a></div>");h+=pepewPageEnd();management->send(200,"text/html; charset=utf-8",h);
 }
 inline void confirmSetup(){
   if(!verifiedPost())return;
@@ -428,13 +424,13 @@ inline void confirmSetup(){
 inline void resetWarning(){
   if(!verifiedPost())return;
   resetNonce="";String h=pepewPage("Factory Reset",fw.c_str());
-  h+=F("<h2>Factory Reset</h2><p class='notice error'>This will permanently remove Wi-Fi, wallet, pool, worker, time zone, access password and logger mode. Firmware, device profile and OTA protection remain.</p><form method='post' action='/reset/review'><input type='hidden' name='csrf' value='");h+=csrf;h+=F("'><label class='choice'><input type='checkbox' name='understood' value='1' required> I understand that my personal settings will be removed.</label><button class='danger'>Continue</button></form><p><a href='/'>Cancel</a></p>");h+=pepewPageEnd();management->send(200,"text/html; charset=utf-8",h);
+  h+=F("<h2>Factory Reset</h2><p class='notice error'>This will permanently remove Wi-Fi, wallet, pool, worker, time zone, access password and logger mode. Firmware, device profile and OTA protection remain.</p><form method='post' action='/reset/review'><input type='hidden' name='csrf' value='");h+=csrf;h+=F("'><label class='choice'><input type='checkbox' name='understood' value='1' required> I understand that my personal settings will be removed.</label><button class='danger'>Continue</button></form><div class='action-stack'><a class='action-button' href='/'>Cancel</a></div>");h+=pepewPageEnd();management->send(200,"text/html; charset=utf-8",h);
 }
 inline void resetReview(){
   if(!verifiedPost())return;
   if(management->arg("understood")!="1"){localMessage(400,"Confirmation required","Return to Factory Reset and confirm the warning.");return;}
   resetNonce=randomHex();resetNonceAt=millis();
-  String h=pepewPage("Confirm Factory Reset",fw.c_str());h+=F("<h2>Are you sure?</h2><p>Type RESET and confirm. Your device will restart and show the initial QR setup screen.</p><form method='post' action='/reset/confirm'><input type='hidden' name='csrf' value='");h+=csrf;h+=F("'><input type='hidden' name='nonce' value='");h+=resetNonce;h+=F("'><label>Type RESET</label><input name='confirm' required pattern='RESET' maxlength='5' autocomplete='off'><button class='danger'>Confirm Factory Reset</button></form><p><a href='/'>Cancel</a></p>");h+=pepewPageEnd();management->send(200,"text/html; charset=utf-8",h);
+  String h=pepewPage("Confirm Factory Reset",fw.c_str());h+=F("<h2>Are you sure?</h2><p>Type RESET and confirm. Your device will restart and show the initial QR setup screen.</p><form method='post' action='/reset/confirm'><input type='hidden' name='csrf' value='");h+=csrf;h+=F("'><input type='hidden' name='nonce' value='");h+=resetNonce;h+=F("'><label>Type RESET</label><input name='confirm' required pattern='RESET' maxlength='5' autocomplete='off'><button class='danger'>Confirm Factory Reset</button></form><div class='action-stack'><a class='action-button' href='/'>Cancel</a></div>");h+=pepewPageEnd();management->send(200,"text/html; charset=utf-8",h);
 }
 inline void resetConfirm(){
   if(!verifiedPost())return;
@@ -539,15 +535,25 @@ inline void serveStratumEvents(){
   xSemaphoreTake(historyLock,portMAX_DELAY);stratumEvents.unpin();xSemaphoreGive(historyLock);
   if(complete&&!paused.load()&&management->client().connected())management->sendContent("");else management->client().stop();
 }
+inline void reviewClearHistory(){
+  if(!verifiedPost())return;
+  String h=pepewPage("Clear History",fw.c_str());
+  h+=F("<section><h2>Clear History?</h2><p class='notice error'>Delete all recorded samples and Stratum events from RAM. Mining and lifetime counters are not reset.</p><div class='action-stack'><form method='post' action='/history/clear'><input type='hidden' name='csrf' value='");h+=csrf;
+  h+=F("'><label class='choice'><input type='checkbox' name='confirm' value='1' required> I understand that recorded history will be deleted.</label><button class='action-button danger'>Confirm Clear History</button></form><a class='action-button' href='/#diagnostics'>Cancel</a></div></section>");
+  h+=pepewPageEnd();management->send(200,"text/html; charset=utf-8",h);
+}
 inline void clearHistory(){
   if(!verifiedPost())return;
+  if(management->arg("confirm")!="1"){management->send(400,"text/plain","Confirmation required");return;}
   if(historyLock){xSemaphoreTake(historyLock,portMAX_DELAY);history.clear();stratumEvents.clear();historySkipped.store(0);eventSkipped.store(0);xSemaphoreGive(historyLock);}
   management->sendHeader("Location","/#diagnostics");management->send(303,"text/plain","History cleared");
 }
 inline void serveAdminSnapshot(){
   if(!adminAccess())return;
-  static uint32_t last=0;static bool seen=false;const uint32_t now=millis();
-  if(seen && now-last<1000U){management->send(429,"text/plain","Rate limited");return;}last=now;seen=true;
+  // Manual attachment and live UI polling have independent 1s rate limits.
+  static uint32_t last[2]={};static bool seen[2]={};const uint32_t now=millis();
+  const unsigned kind=management->arg("download")=="1"?1U:0U;
+  if(seen[kind] && now-last[kind]<1000U){management->send(429,"text/plain","Rate limited");return;}last[kind]=now;seen[kind]=true;
   sendSnapshot(*management,management->arg("download")=="1");
 }
 inline void panelScript(){
@@ -571,7 +577,7 @@ inline void task(void*) {
     }
     if(!management){
       management=new(std::nothrow) WebServer(80);
-      if(management){management->collectHeaders(keys,1);management->on("/",HTTP_GET,serveHome);management->on("/login",HTTP_GET,loginPage);management->on("/login",HTTP_POST,loginSubmit);management->on("/login.js",HTTP_GET,loginScript);management->on("/logout",HTTP_POST,logout);management->on("/miner-mode",HTTP_POST,saveMiningMode);management->on("/snapshot.json",HTTP_GET,serveAdminSnapshot);management->on("/history.csv",HTTP_GET,serveHistoryCsv);management->on("/history.jsonl",HTTP_GET,serveHistoryJsonl);management->on("/stratum-events.csv",HTTP_GET,serveStratumEvents);management->on("/history/clear",HTTP_POST,clearHistory);management->on("/panel.js",HTTP_GET,panelScript);management->on("/diagnostics",HTTP_POST,saveMode);management->on("/timezone",HTTP_GET,timezonePage);management->on("/timezone",HTTP_POST,saveTimezone);management->on("/timezone.js",HTTP_GET,timezoneScript);management->on("/setup",HTTP_POST,openSetup);management->on("/setup/confirm",HTTP_POST,confirmSetup);management->on("/reset",HTTP_POST,resetWarning);management->on("/reset/review",HTTP_POST,resetReview);management->on("/reset/confirm",HTTP_POST,resetConfirm);management->begin();}
+      if(management){management->collectHeaders(keys,1);management->on("/",HTTP_GET,serveHome);management->on("/login",HTTP_GET,loginPage);management->on("/login",HTTP_POST,loginSubmit);management->on("/login.js",HTTP_GET,loginScript);management->on("/logout",HTTP_POST,logout);management->on("/miner-mode",HTTP_POST,saveMiningMode);management->on("/snapshot.json",HTTP_GET,serveAdminSnapshot);management->on("/history.csv",HTTP_GET,serveHistoryCsv);management->on("/history.jsonl",HTTP_GET,serveHistoryJsonl);management->on("/stratum-events.csv",HTTP_GET,serveStratumEvents);management->on("/history/clear/review",HTTP_POST,reviewClearHistory);management->on("/history/clear",HTTP_POST,clearHistory);management->on("/panel.js",HTTP_GET,panelScript);management->on("/diagnostics",HTTP_POST,saveMode);management->on("/timezone",HTTP_GET,timezonePage);management->on("/timezone",HTTP_POST,saveTimezone);management->on("/timezone.js",HTTP_GET,timezoneScript);management->on("/setup",HTTP_POST,openSetup);management->on("/setup/confirm",HTTP_POST,confirmSetup);management->on("/reset",HTTP_POST,resetWarning);management->on("/reset/review",HTTP_POST,resetReview);management->on("/reset/confirm",HTTP_POST,resetConfirm);management->begin();}
     }
     if(sessionToken.length() && (millis()-sessionSeen>=1800000U || millis()-sessionBorn>=28800000U)){sessionToken="";csrf="";}
     if(management)management->handleClient();

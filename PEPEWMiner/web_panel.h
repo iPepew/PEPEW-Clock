@@ -31,21 +31,6 @@ function plot(s){
  points.forEach((p,i)=>{const x=45+(w-53)*(p.u-begin)/span,y=10+(h-32)*(1-p.v/max);if(i)c.lineTo(x,y);else c.moveTo(x,y);});c.stroke();
  set('ratechart-note',points.length+' distinct samples · '+Math.round((u-begin)/60)+' min · browser session only');
 }
-const download=document.getElementById('edison-download');
-if(download)download.addEventListener('click',async()=>{
- download.disabled=true;const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),12000);
- try{
-  const url='https://pool.pepepow.net/api/miner/'+encodeURIComponent(download.dataset.wallet);
-  const response=await fetch(url,{credentials:'omit',cache:'no-store',referrerPolicy:'no-referrer',signal:controller.signal});
-  if(!response.ok)throw Error('HTTP');
-  const reader=response.body.getReader();let size=0,chunks=[];
-  for(;;){const {done,value}=await reader.read();if(done)break;size+=value.byteLength;if(size>2*1024*1024){await reader.cancel();throw Error('too large');}chunks.push(value);}
-  const blob=new Blob(chunks,{type:'application/json'});JSON.parse(await blob.text());
-  const objectUrl=URL.createObjectURL(blob),a=document.createElement('a');a.href=objectUrl;a.download='pepew-pool-statistics.json';a.click();setTimeout(()=>URL.revokeObjectURL(objectUrl),1000);
-  set('edison-status','Download requested');
- }catch(e){set('edison-status','API unavailable or browser CORS blocked. Use Open Pool API directly.');}
- finally{clearTimeout(timer);download.disabled=false;}
-});
 let busy=false;
 async function refresh(){
  if(busy||document.hidden)return;busy=true;
