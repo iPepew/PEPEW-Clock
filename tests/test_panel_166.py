@@ -37,3 +37,20 @@ assert 'scroll-margin-top:var(--nav-anchor-offset' in theme
 assert 'nav.getBoundingClientRect().height+top+14' in js
 assert "addEventListener('resize',layoutNav)" in js and 'ResizeObserver(layoutNav)' in js
 print('1.6.8 sticky navigation layout source contracts PASS')
+
+# Compact overview: keep the full export schema, remove visual diagnostic clutter.
+overview=lan[lan.index("<section id='overview'"):lan.index("<section id='settings'")]
+for key in ('poolrate','physicalrate','shares','core-mode','uptime','connected'):
+    assert "id='"+key+"'" in overview,key
+for text in ('ratechart','Physical hashrate history','Mining cores','Share flow','Boot benchmark','core-shares','stale-reasons'):
+    assert text not in overview,text
+assert 'function plot(' not in js and 'getContext(' not in js
+assert 'Download Logs' in overview and "href='#diagnostics'" in overview
+assert 'snapshot.json?download=1' not in overview
+assert lan.count("download='pepew-device-statistics.json'")==1
+assert "action='/miner-mode'" not in overview and "action='/miner-mode'" in lan
+assert 's.dual_wanted' in js and 's.authorized&&s.active' in js
+formatter=lan[lan.index('inline int formatSnapshotJson'):lan.index('inline void sendSnapshot')]
+for field in ('core0_hps','core1_hps','core0_found','core0_accepted','stale_session','ack_p95_upper_ms','disconnect_ack_silent','benchmark_hps','bench_matrix_us','queue_age_sum_ms'):
+    assert '\\"'+field+'\\"' in formatter,field
+print('1.6.8 compact overview and retained diagnostic fields PASS')
