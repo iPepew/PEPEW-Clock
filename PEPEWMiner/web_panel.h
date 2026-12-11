@@ -74,6 +74,9 @@ async function refresh(){
   set('inflight-flow',s.inflight+' / '+s.inflight_limit+' · '+s.gap_ms+' ms');
   set('queue-age',(s.queue_age_count?(s.queue_age_sum_ms/s.queue_age_count).toFixed(0):'--')+' / '+s.queue_age_max_ms+' ms');
   set('reconnect-flow',s.reconnects);
+  set('ack-stat',(s.ack_count?(s.ack_latency_sum_ms/s.ack_count).toFixed(0):'--')+' / '+s.ack_p95_upper_ms+' / '+s.ack_p99_upper_ms+' ms');
+  set('reject-reasons',[s.reject_stale,s.reject_duplicate,s.reject_low_diff,s.reject_rate_limit,s.reject_other].join(' / '));
+  set('disconnect-reasons',[s.disconnect_ack_silent,s.disconnect_ack_stall,s.disconnect_tcp,s.disconnect_handshake,s.disconnect_wifi].join(' / '));
   plot(s);
  }catch(e){set('live-status','Snapshot unavailable; retrying');}
  finally{clearTimeout(timeout);busy=false;}

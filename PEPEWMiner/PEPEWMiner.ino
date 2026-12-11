@@ -33,6 +33,7 @@
 #include "stratum_recovery.h"
 #include "stratum_jobs.h"
 #include "stratum_pacing.h"
+#include "stratum_metrics.h"
 #include "web_theme.h"
 #include "pepew_qr.h"
 #include "pepew_timezone.h"
@@ -104,6 +105,9 @@ static PepewJobLedger submitJobs;
 static PepewLateLedger lateAcks;
 static uint32_t lateResolved=0,txLostCandidates=0;
 static uint32_t staleReasons[STALE_REASON_COUNT]={};
+static uint32_t rejectReasons[POOL_REJECT_COUNT]={};
+static PepewAckHistogram ackHistogram;
+static uint32_t disconnectAckSilent=0,disconnectAckStall=0,disconnectTcp=0,disconnectHandshake=0,disconnectWifi=0;
 static const uint8_t MAX_CONSECUTIVE_ACK_TIMEOUTS = 3;
 static const uint32_t SHARE_ACK_TIMEOUT_MS=9000U;
 static const uint32_t SHARE_MIN_GAP_FLOOR_MS=2500U;
@@ -957,6 +961,13 @@ bool newJob(cJSON *p) {
   return true;
 }
 void drop(const char *reason) {
+  if(online){
+    if(!strcmp(reason,"Stratum silent after share ACK timeout"))++disconnectAckSilent;
+    else if(!strcmp(reason,"Stratum sustained ACK stall")||!strcmp(reason,"Repeated Stratum share ACK timeouts; reconnect"))++disconnectAckStall;
+    else if(!strcmp(reason,"Pool reconnect"))++disconnectTcp;
+    else if(!strcmp(reason,"Stratum handshake/job timeout"))++disconnectHandshake;
+    else if(!strcmp(reason,"WiFi lost"))++disconnectWifi;
+  }
   SerialTrace::event("DISCONNECT\treason=%s\tA=%lu\tR=%lu\tsent=%lu",
     reason,(unsigned long)accepted,(unsigned long)rejected,(unsigned long)submittedShares);
   discardedInflight+=(uint32_t)pendingCount;
@@ -1065,12 +1076,14 @@ void message(cJSON *root) {
   } else if(id>=3 && id<=2000000000.0 && id==floor(id) &&
             findOutstanding((uint32_t)id)>=0) {
     const int index=findOutstanding((uint32_t)id);
-    if(ok&&cJSON_IsTrue(res)) {
+    const bool positive=ok&&cJSON_IsTrue(res);
+    const PepewReject rejection=positive?POOL_REJECT_OTHER:pepewClassifyReject(cJSON_IsNumber(cJSON_GetArrayItem(err,0))?cJSON_GetArrayItem(err,0)->valueint:0,cJSON_IsArray(err)?item(err,1).c_str():nullptr);
+    if(positive) {
       accepted++;++coreAccepted[outstanding[index].core];acceptedWireDiffSum+=outstanding[index].wireDiff;
       poolRateWindow.credit((uint64_t)esp_timer_get_time()/1000000ULL,outstanding[index].wireDiff);
     }
     else {
-      rejected++;rejectedWireDiffSum+=outstanding[index].wireDiff;
+      rejected++;++rejectReasons[rejection];rejectedWireDiffSum+=outstanding[index].wireDiff;
       Serial.printf("[SHARE] rejected id=%lu reason=%s wireDiff=%.9g\n",
         (unsigned long)id,cJSON_IsArray(err)?item(err,1).c_str():"unknown",outstanding[index].wireDiff);
     }
@@ -1078,7 +1091,7 @@ void message(cJSON *root) {
       (unsigned long)id,(unsigned)(ok&&cJSON_IsTrue(res)),
       outstanding[index].wireDiff,(unsigned long)accepted,(unsigned long)rejected);
     uint32_t elapsed=millis()-outstanding[index].sentAt;
-    totalAckLagMs+=elapsed;shareAckCount++;
+    totalAckLagMs+=elapsed;shareAckCount++;ackHistogram.record(elapsed);
     SerialTrace::event("ACK_LATENCY\tid=%lu\tms=%lu",
       (unsigned long)id,(unsigned long)elapsed);
     clearOutstanding(index);consecutiveReplyTimeouts=0;lastMatchedAckAt=millis();
@@ -1086,7 +1099,7 @@ void message(cJSON *root) {
     if(pacingAuto){
       const bool backlog=shareQueue&&uxQueueMessagesWaiting(shareQueue)>0;
       if(ok&&cJSON_IsTrue(res))autoPace.positive(submitMinGapMs,backlog,elapsed);
-      else if(cJSON_IsArray(err)&&pepewRateLimitText(item(err,1).c_str()))autoPace.limited(submitMinGapMs,pacingCeilMs);
+      else if(rejection==POOL_REJECT_RATE_LIMIT)autoPace.limited(submitMinGapMs,pacingCeilMs);
       else autoPace.reject(submitMinGapMs,backlog);
     }else if(!(ok&&cJSON_IsTrue(res)))replySuccessStreak=0;
     else if(++replySuccessStreak>=4) {
@@ -1101,8 +1114,12 @@ void message(cJSON *root) {
       if(ok&&cJSON_IsTrue(res)){
         ++accepted;++coreAccepted[late.core];acceptedWireDiffSum+=late.wireDiff;
         poolRateWindow.credit((uint64_t)esp_timer_get_time()/1000000ULL,late.wireDiff);
-      }else{++rejected;rejectedWireDiffSum+=late.wireDiff;}
-      ++shareAckCount;totalAckLagMs+=millis()-late.sentAt;
+      }else{
+        ++rejected;rejectedWireDiffSum+=late.wireDiff;
+        const PepewReject rejection=pepewClassifyReject(cJSON_IsNumber(cJSON_GetArrayItem(err,0))?cJSON_GetArrayItem(err,0)->valueint:0,cJSON_IsArray(err)?item(err,1).c_str():nullptr);
+        ++rejectReasons[rejection];if(pacingAuto&&rejection==POOL_REJECT_RATE_LIMIT)autoPace.limited(submitMinGapMs,pacingCeilMs);
+      }
+      const uint32_t elapsed=millis()-late.sentAt;++shareAckCount;totalAckLagMs+=elapsed;ackHistogram.record(elapsed);
       SerialTrace::event("LATE_ACK\tid=%lu\tok=%u",(unsigned long)id,(unsigned)(ok&&cJSON_IsTrue(res)));return;
     }
     unmatchedAcks++;
@@ -1423,6 +1440,9 @@ void publishLanSnapshot() {
   s.late_resolved=lateResolved;s.tx_lost_candidates=txLostCandidates;s.inflight_limit=pacingAuto?autoPace.window:2U;
   s.queue_age_count=queueAgeCount;s.queue_age_max_ms=queueAgeMaxMs;s.queue_age_sum_ms=queueAgeSumMs;
   s.stale_clean=staleReasons[STALE_CLEAN];s.stale_session=staleReasons[STALE_SESSION];s.stale_evicted=staleReasons[STALE_EVICTED];s.stale_reused=staleReasons[STALE_REUSED];s.stale_invalid=staleReasons[STALE_INVALID];s.stale_unknown=staleReasons[STALE_UNKNOWN];
+  s.ack_min_ms=ackHistogram.minMs();s.ack_max_ms=ackHistogram.maxMs();s.ack_p95_upper_ms=ackHistogram.percentileUpper(95);s.ack_p99_upper_ms=ackHistogram.percentileUpper(99);
+  s.reject_stale=rejectReasons[POOL_REJECT_STALE];s.reject_duplicate=rejectReasons[POOL_REJECT_DUPLICATE];s.reject_low_diff=rejectReasons[POOL_REJECT_LOW_DIFF];s.reject_rate_limit=rejectReasons[POOL_REJECT_RATE_LIMIT];s.reject_other=rejectReasons[POOL_REJECT_OTHER];
+  s.disconnect_ack_silent=disconnectAckSilent;s.disconnect_ack_stall=disconnectAckStall;s.disconnect_tcp=disconnectTcp;s.disconnect_handshake=disconnectHandshake;s.disconnect_wifi=disconnectWifi;
   LanDiagnostics::publish(s);
 }
 
