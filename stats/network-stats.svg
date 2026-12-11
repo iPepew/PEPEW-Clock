@@ -5,5 +5,5 @@
 <rect x="24" y="76" width="304" height="80" rx="10" fill="#101b2b"/><rect x="352" y="76" width="304" height="80" rx="10" fill="#101b2b"/>
 <g font-family="Arial,sans-serif"><g fill="#b6c8d9" font-size="13"><text x="38" y="99">Active in pool snapshot</text><text x="366" y="99">Estimated pool hashrate</text></g><g fill="#b9fa57" font-weight="bold" font-size="27"><text x="38" y="136">0</text><text x="366" y="136">0.0 H/s</text></g>
 <text x="24" y="178" fill="#edf4ff" font-size="13">No tagged active devices</text>
-<text x="24" y="201" fill="#b6c8d9" font-size="12">Snapshot: 2026-12-10 22:25 UTC · activity window 15 min</text>
+<text x="24" y="201" fill="#b6c8d9" font-size="12">Snapshot: 2026-12-11 19:33 UTC · activity window 15 min</text>
 <text x="24" y="220" fill="#b6c8d9" font-size="12">Not a worldwide census or physical ESP32 hashrate.</text></g></svg>
