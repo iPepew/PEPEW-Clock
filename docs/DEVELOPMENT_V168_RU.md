@@ -16,3 +16,7 @@ Stratum: в присланном журнале остановка после р
 
 ## Unified log and export safety
 Owner observed spontaneous restart after morning downloads; prior CSV old boot, JSONL/event files new boot, reset_reason=6. No physical reset. Correlation with download, not proof of cause. One NDJSON download: meta, latest snapshot, samples, typed Stratum events, complete footer. Removed duplicate export routes and UI buttons; internal snapshot endpoint remains. Both histories pinned under same mutex, short read locks, PSRAM formatting/batching buffers, bounded nonblocking socket sends with per-progress 3s and total 120s deadline, RTOS delay after each send and every 16 rows. Failed transfer omits HTTP terminating chunk; parser must require end.complete and expected counts. A small best-effort RTC breadcrumb tracks export phase/rows/bytes/uptime/stack watermark across reset; retention not guaranteed. Phase 1 started, 2 writing, 3 complete, 4 aborted; no flash logging. No credentials/raw network payloads. Normal UI snapshots move large JSON buffer off stack. Actual transfer speed, reset behavior and performance overhead require hardware verification. No change to proof-of-work or speculative pool throttling fixes. Firmware candidate version bumped 1.6.8. 
+
+
+## Release decision
+Owner requested diagnostic OTA on 2026-12-12. Candidate CI passed; see RELEASE_V168.md for scope and pre-release hardware-test limitations.
