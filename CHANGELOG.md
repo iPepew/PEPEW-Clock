@@ -1,3 +1,8 @@
+# v1.6.8 — Diagnostic candidate
+
+- Compact mobile LAN panel, one complete NDJSON log, bounded nonblocking log transfer, retained export breadcrumb, expanded Stratum RX/TX and core metrics, corrected sampling intervals.
+- Stratum silence root cause and watchdog attribution remain under investigation. Hardware testing required.
+
 # v1.6.7 — Stratum & Autonomous Diagnostics
 
 - Adaptive batch-based AUTO pacing and bounded in-flight window, valid-job retention, late ACK reconciliation, stale/reject/connection diagnostics.

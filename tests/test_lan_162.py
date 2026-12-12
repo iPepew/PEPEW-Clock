@@ -10,10 +10,13 @@ assert 'xQueueOverwrite(snapshots,&s)' in lan and 'xQueuePeek(snapshots,&s,0)' i
 assert 'xTaskCreatePinnedToCore(task,"lan_diag",12288,nullptr,1,nullptr,0)' in lan
 assert 'WebServer(8080)' not in lan and '/api/v1/metrics' not in lan and 'WebServer(80)' in lan
 assert 'history.append(s)' in lan and 'xSemaphoreTake(historyLock,0)' in lan
-assert 'management->on("/history.csv",HTTP_GET,serveHistoryCsv)' in lan
-assert 'management->on("/history.jsonl",HTTP_GET,serveHistoryJsonl)' in lan
-assert 'management->on("/stratum-events.csv",HTTP_GET,serveStratumEvents)' in lan
-assert 'history.pin(range)' in lan and 'history.unpin()' in lan
+assert 'management->on("/logs.ndjson",HTTP_GET,serveUnifiedLog)' in lan
+assert 'history.pin(hr)' in lan and 'history.unpin()' in lan
+assert 'stratumEvents.pin(er)' in lan and 'stratumEvents.unpin()' in lan
+assert 'if(!adminAccess())return;' in lan[lan.index('inline void serveUnifiedLog'):lan.index('inline void reviewClearHistory')]
+assert 'MSG_DONTWAIT' in lan and 'now-progress_>=3000U' in lan and 'now-start_>=120000U' in lan
+assert 'RTC_NOINIT_ATTR' in lan and 'prior_export_phase' in lan
+assert 'out.finish()' in lan and 'management->client().stop()' in lan
 assert 'pepewLoginProof(' in lan and 'cookieSession()' in lan and 'loginNonce=""; // consume' in lan
 assert 'HttpOnly; SameSite=Strict' in lan and 'sessionPeer' in lan and 'requestAuthentication' not in lan
 assert 'sameSecret(supplied,csrf)' in lan and 'if(!verifiedPost())return;' in lan

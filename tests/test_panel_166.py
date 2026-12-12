@@ -6,7 +6,7 @@ js=(root/'PEPEWMiner/web_panel.h').read_text()
 assert 'inline void serveAdminSnapshot(){\n  if(!adminAccess())return;' in lan
 assert 'inline void panelScript(){\n  if(!adminAccess())return;' in lan
 assert 'sendSnapshot(*management,management->arg("download")=="1")' in lan
-assert 'WebServer(8080)' not in lan and 'formatHistoryCsv' in lan
+assert 'WebServer(8080)' not in lan and 'serveUnifiedLog' in lan
 assert 'Content-Disposition' in lan and 'attachment; filename=pepew-device-statistics.json' in lan
 assert 'connect-src \'self\'' in lan
 assert 'nav a:hover' in theme and 'aria-current' in theme and 'prefers-reduced-motion' in theme
@@ -15,7 +15,7 @@ assert 'document.hidden' in js and 'AbortController' in js
 print('1.6.6 panel source contracts PASS')
 
 # v1.6.8: native same-origin downloads, unified action controls and safe clear.
-for route in ('/history.csv','/history.jsonl','/stratum-events.csv','/snapshot.json?download=1'):
+for route in ('/logs.ndjson',):
     assert "class='action-button download' href='"+route+"'" in lan
 assert "class='action-button' href='/timezone'" in lan
 assert "action-stack" in theme and "min-height:48px" in theme
@@ -47,7 +47,7 @@ for text in ('ratechart','Physical hashrate history','Mining cores','Share flow'
 assert 'function plot(' not in js and 'getContext(' not in js
 assert 'Download Logs' in overview and "href='#diagnostics'" in overview
 assert 'snapshot.json?download=1' not in overview
-assert lan.count("download='pepew-device-statistics.json'")==1
+assert lan.count("download='pepew-log.ndjson'")==1
 assert "action='/miner-mode'" not in overview and "action='/miner-mode'" in lan
 assert 's.dual_wanted' in js and 's.authorized&&s.active' in js
 formatter=lan[lan.index('inline int formatSnapshotJson'):lan.index('inline void sendSnapshot')]
@@ -58,7 +58,7 @@ print('1.6.8 compact overview and retained diagnostic fields PASS')
 # v1.6.8 expanded telemetry must be present in both history formats.
 for field in ('rx_bytes','rx_frames','session_rx_bytes','session_rx_frames','rx_byte_age_ms','rx_frame_age_ms','rx_budget_hits','rx_read_errors','rx_partial_bytes','rx_timeout_buffered','rx_timeout_partial','tx_frames','tx_bytes','tx_max_ms','loop_max_gap_ms','pool_loop_max_ms','flush_max_ms','loop_slow_count','sample_missed','internal_heap_free','core0_matrix_ms_total','core1_matrix_ms_total','core0_matrix_count','core1_matrix_count','core0_hash_age_ms','core1_hash_age_ms','logger_skipped','event_skipped'):
     assert '\\"'+field+'\\"' in formatter,field
-    assert field in lan[lan.index('inline int formatHistoryCsv'):lan.index('inline void serveHistoryCsv')],field
-assert 'session,sequence,aux1,aux2' in lan
+    assert 'formatSnapshotJson(s,record+prefix' in lan,field
+assert 'e.session,(unsigned long)e.sequence,(unsigned long)e.aux1,(unsigned long)e.aux2' in lan
 assert 'EV_RX_FRAME' in lan and 'EV_TX_FRAME' in lan and 'EV_RX_STATE' in lan
 print('1.6.8 extended diagnostic fields PASS')
