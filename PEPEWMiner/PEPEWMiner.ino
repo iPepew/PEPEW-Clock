@@ -157,7 +157,6 @@ bool authorized=false, subscribed=false, active=false, online=false, configure=f
 // pow_prepare()/pow_nonce() exclusively run in miningTask on core 1.
 // The control plane publishes an immutable 76-byte work header + target snapshot.
 struct WorkSnapshot { uint8_t header[76]; uint8_t target[32]; uint32_t generation; bool enabled; uint8_t route; };
-struct ShareCandidate { uint32_t generation; uint32_t nonce; uint32_t foundAt; uint8_t core,route; };
 static WorkSnapshot sharedWork={};
 static portMUX_TYPE miningMux=portMUX_INITIALIZER_UNLOCKED;
 static QueueHandle_t shareQueue=nullptr;
