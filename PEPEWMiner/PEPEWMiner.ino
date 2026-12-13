@@ -1031,7 +1031,7 @@ static void selectPool(uint8_t next,uint8_t reason){
   routePace[old]=autoPace;routeGap[old]=submitMinGapMs;
   autoPace=routePace[next];autoPace.sessionReset();
   submitMinGapMs=pacingAuto?routeGap[next]:pacingFloorMs;
-  poolRateWindow=PoolRateWindow{};poolRateMhs=0;poolRateWindowMs=0;
+  poolRateWindow.clear();poolRateMhs=0;poolRateWindowMs=0;
   routeFirstAckAt=0;
   LanDiagnostics::setActivePool(next);
   LanDiagnostics::recordEvent(LanDiagnostics::EV_POOL_SWITCH,0,activeGeneration(),poolRoute.switches,0,255,reason,old,next);
