@@ -1,6 +1,8 @@
 #pragma once
 #include <stdint.h>
 #include <string.h>
+// Declared before Arduino auto-generated sketch prototypes.
+struct ShareCandidate { uint32_t generation; uint32_t nonce; uint32_t foundAt; uint8_t core,route; };
 // Experiment only: one active Stratum session, no cross-pool replay.
 struct PepewPoolFailover {
   static constexpr uint32_t RETURN_MS=20UL*60UL*1000UL;
