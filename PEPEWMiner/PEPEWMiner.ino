@@ -1554,7 +1554,7 @@ void publishLanSnapshot() {
   s.core1_hash_age_ms=workerCoreLastHash[1]&&int32_t(now-workerCoreLastHash[1])>=0?now-workerCoreLastHash[1]:0;
   portEXIT_CRITICAL(&miningMux);
   s.logger_skipped=LanDiagnostics::historySkipped.load();s.event_skipped=LanDiagnostics::eventSkipped.load();
-  s.tcp_rx_mode=pool.direct()?1:0;s.tcp_recv_calls=pool.calls();s.tcp_recv_data=pool.dataCalls();s.tcp_recv_empty=pool.emptyCalls();s.tcp_recv_interrupts=pool.interrupts();s.tcp_recv_eof=pool.eof();s.tcp_recv_errno=pool.fatal();s.tcp_rx_buffered=pool.cached();
+  s.tcp_rx_mode=pool.direct()?1:0;s.tcp_recv_calls=pool.calls();s.tcp_recv_data=pool.dataCalls();s.tcp_recv_empty=pool.emptyCalls();s.tcp_recv_interrupts=pool.interruptedReads();s.tcp_recv_eof=pool.eof();s.tcp_recv_errno=pool.fatal();s.tcp_rx_buffered=pool.cached();
   LanDiagnostics::publish(s,ecoDue);
 }
 
