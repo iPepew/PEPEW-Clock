@@ -1,3 +1,10 @@
+# v1.7.0 — Mining Recovery & Stability Update (emergency recovery)
+
+- Restored physical H/s fallback and route label on TFT; no unverified Foztor estimate.
+- Low-difficulty circuit breaker with progressive cooldown; automatic incompatible reserve inhibited.
+- Preserve history on active logging mode changes, add reset and session diagnostics.
+- Owner-authorized OTA before hardware validation; Foztor compatibility and Edison silence remain unresolved. See [release scope](docs/RELEASE_V170.md).
+
 # v1.6.8 — Diagnostic candidate
 
 - Compact mobile LAN panel, one complete NDJSON log, bounded nonblocking log transfer, retained export breadcrumb, expanded Stratum RX/TX and core metrics, corrected sampling intervals.

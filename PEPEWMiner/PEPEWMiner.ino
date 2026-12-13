@@ -49,7 +49,7 @@
 #include <ctype.h>
 #include <atomic>
 
-#define FW_VERSION "1.6.9"
+#define FW_VERSION "1.7.0"
 #define PEPEW_BENCHMARK_BUILD FW_VERSION
 // The WORKING wiring verified with v1.4.x. DO NOT use the old v1.2 ZIP pin order.
 #define TFT_CS   10
@@ -99,6 +99,7 @@ static constexpr bool RESERVE_PROFILE_VERIFIED=false;
 static bool primaryEdison=false;
 static bool verifiedPoolEstimate(){return primaryEdison&&!poolRoute.route;}
 static uint32_t rejectQuarantines=0;
+static uint32_t rejectCooldownMs=0;
 String setupCsrf, setupSsid, setupSession, setupLoginNonce, setupPairToken, setupPairCsrf;
 static PepewSetupPairing setupPair;
 static uint32_t setupSessionPeer=0;
@@ -1089,7 +1090,8 @@ void drop(const char *reason) {
   if(incompatible){
     ++rejectQuarantines;
     if(poolRoute.route)selectPool(0,3);
-    retryAt=millis()+(primaryEdison?5000U:60000U);
+    rejectCooldownMs=rejectCooldownMs?std::min<uint32_t>(900000U,rejectCooldownMs*2U):60000U;
+    retryAt=millis()+rejectCooldownMs;
     return;
   }
   if(poolRoute.enabled&&RESERVE_PROFILE_VERIFIED&&PepewPoolFailover::networkFailure(reason)&&WiFi.status()==WL_CONNECTED){
@@ -1148,6 +1150,7 @@ void clearOutstanding(int i) {
   lastReplyAt=millis();
 }
 static bool checkRejectGuard(bool positive,PepewReject rejection){
+  if(positive)rejectCooldownMs=0;
   const uint8_t streak=rejectGuard.outcome(!positive&&rejection==POOL_REJECT_LOW_DIFF);
   if(streak==3){SerialTrace::event("LOW_DIFF_WARNING\tstreak=3");LanDiagnostics::recordEvent(LanDiagnostics::EV_REJECT_GUARD,0,activeGeneration(),streak,jobDiff,255,1);}
   if(streak>=5){
