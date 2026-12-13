@@ -1,6 +1,6 @@
 # v1.7.1 — development / Global Network
 
-- Default-on Edison PPLNS registration for new and upgraded devices, persistent random worker ID, saved opt-out in Setup Wizard. No extra device requests. See [release notes and migration limits](docs/RELEASE_V171.md).
+- Automatic Edison PPLNS worker registration for new and upgraded devices, persistent random worker ID, no separate switch. No extra device requests. See [release notes and migration limits](docs/RELEASE_V171.md).
 
 # v1.7.0 — Mining Recovery & Stability Update (emergency recovery)
 
