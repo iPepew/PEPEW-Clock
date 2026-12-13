@@ -46,7 +46,7 @@ class PepewStratumTransport {
   uint32_t calls()const{return rx.calls;}
   uint32_t dataCalls()const{return rx.dataCalls;}
   uint32_t emptyCalls()const{return rx.emptyCalls;}
-  uint32_t interrupts()const{return rx.interrupts;}
+  uint32_t interruptedReads()const{return rx.interrupts;}
   uint32_t eof()const{return rx.eof?1U:0U;}
   uint32_t fatal()const{return uint32_t(rx.fatal);}
   bool hasFd(){return owner.fd()>=0;}
