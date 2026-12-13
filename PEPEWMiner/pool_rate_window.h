@@ -7,6 +7,7 @@ class PoolRateWindow {
   struct Bucket { uint64_t second; double wire; };
   Bucket buckets[SECONDS]={};
 public:
+  void clear(){for(auto &b:buckets)b=Bucket{};}
   void credit(uint64_t second,double wire) {
     if(!isfinite(wire) || wire<=0.0) return;
     Bucket &b=buckets[second%SECONDS];
