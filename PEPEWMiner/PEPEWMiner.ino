@@ -1279,7 +1279,17 @@ void runPool() {
   }
   // If the server has sent no Stratum frame for 20 s AND a submit expired,
   // recover before wasting more valid candidates on a half-open TCP connection.
-  if(consecutiveReplyTimeouts>0 && ((pacingAuto && millis()-lastRx>=30000UL) || (!pacingAuto && millis()-lastRx>=20000UL))) {
+  // Opt-in recovery experiment only. Keep default deadlines identical to the RX A/B baseline.
+  // Two expired requests and 12s without a complete frame are required; never retry old shares.
+  bool ackSilent=consecutiveReplyTimeouts>0 &&
+    ((pacingAuto && millis()-lastRx>=30000UL) || (!pacingAuto && millis()-lastRx>=20000UL));
+#ifdef PEPEW_STRATUM_FAST_RECOVERY
+  if(pacingAuto && consecutiveReplyTimeouts>=2 && millis()-lastRx>=12000UL &&
+     line.length()==0 && !pool.available()) {
+    ackSilent=true;
+  }
+#endif
+  if(ackSilent) {
     SerialTrace::event("POOL_STALL\treason=ACK_TIMEOUT_NO_RX rxAgeMs=%lu pending=%u",
       (unsigned long)(millis()-lastRx),(unsigned)pendingCount);
     if(pacingAuto)autoPace.stalled(submitMinGapMs);
