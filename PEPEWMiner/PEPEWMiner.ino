@@ -35,6 +35,7 @@
 #include "stratum_pacing.h"
 #include "stratum_metrics.h"
 #include "stratum_transport.h"
+#include "pool_failover.h"
 #include "setup_pairing.h"
 #include "diagnostic_clock.h"
 #include "web_theme.h"
@@ -85,6 +86,12 @@ static volatile bool priceFetching=false;
 PepewStratumTransport pool;
 String ssid, password, wallet, worker, stratumWorker, poolHost, poolPassword, line, extra1, extra2, job, jobTime, status, setupKey;
 uint16_t poolPort=39333;
+static PepewPoolFailover poolRoute;
+static const char *reserveHost="stratum-eu.pepepow.foztor.net";
+static constexpr uint16_t reservePort=13232;
+static uint32_t routeFound[2]={},routeSubmitted[2]={},routeAccepted[2]={},routeRejected[2]={},routeStale[2]={},routeTimeout[2]={};
+static double routeAcceptedDiff[2]={};
+static uint32_t routeFirstAckAt=0;
 String setupCsrf, setupSsid, setupSession, setupLoginNonce, setupPairToken, setupPairCsrf;
 static PepewSetupPairing setupPair;
 static uint32_t setupSessionPeer=0;
@@ -107,6 +114,8 @@ uint32_t retryAt=0, lastRx=0, sessionConnectedAt=0;
 struct OutstandingShare { uint32_t id; uint32_t sentAt; double wireDiff; uint8_t core; };
 static const uint8_t MAX_OUTSTANDING_SHARES = PepewAutoPace::MAX_WINDOW;
 static PepewAutoPace autoPace;
+static PepewAutoPace routePace[2];
+static uint32_t routeGap[2]={1200U,1200U};
 static PepewJobLedger submitJobs;
 static PepewLateLedger lateAcks;
 static uint32_t lateResolved=0,txLostCandidates=0;
@@ -147,8 +156,8 @@ bool authorized=false, subscribed=false, active=false, online=false, configure=f
 // Mining is independent of TFT, Stratum I/O, Wi-Fi reconnect and HTTP(S).
 // pow_prepare()/pow_nonce() exclusively run in miningTask on core 1.
 // The control plane publishes an immutable 76-byte work header + target snapshot.
-struct WorkSnapshot { uint8_t header[76]; uint8_t target[32]; uint32_t generation; bool enabled; };
-struct ShareCandidate { uint32_t generation; uint32_t nonce; uint32_t foundAt; uint8_t core; };
+struct WorkSnapshot { uint8_t header[76]; uint8_t target[32]; uint32_t generation; bool enabled; uint8_t route; };
+struct ShareCandidate { uint32_t generation; uint32_t nonce; uint32_t foundAt; uint8_t core,route; };
 static WorkSnapshot sharedWork={};
 static portMUX_TYPE miningMux=portMUX_INITIALIZER_UNLOCKED;
 static QueueHandle_t shareQueue=nullptr;
@@ -221,7 +230,7 @@ void publishMiningWork(const uint8_t header[76],const uint8_t nextTarget[32]) {
   memcpy(sharedWork.header,header,76);
   memcpy(sharedWork.target,nextTarget,32);
   sharedWork.generation++;
-  sharedWork.enabled=online && authorized;
+  sharedWork.enabled=online && authorized;sharedWork.route=poolRoute.route;
   portEXIT_CRITICAL(&miningMux);
 }
 void authorizeMiningWork() {
@@ -234,7 +243,7 @@ void miningTask(void *arg) {
   const bool secondary=context!=nullptr;
   uint32_t seenGeneration=UINT32_MAX, nextNonce=0;
   uint8_t targetLocal[32]={};uint8_t headerLocal[76]={};
-  uint32_t batch=0;
+  uint32_t batch=0;uint8_t workRoute=0;
   for(;;) {
     if(secondary && dualRetire.load()){
       heap_caps_free(context);dualRetired.store(true);vTaskDelete(nullptr);return;
@@ -255,7 +264,7 @@ void miningTask(void *arg) {
       workerMatrixMs=millis()-start;++workerMatrixCount;
       ++workerCoreMatrixCount[secondary?0:1];workerCoreMatrixMs[secondary?0:1]+=workerMatrixMs;
       portEXIT_CRITICAL(&miningMux);
-      seenGeneration=snapshot.generation;nextNonce=(esp_random() & ~1U) | (secondary?1U:0U);
+      seenGeneration=snapshot.generation;workRoute=snapshot.route;nextNonce=(esp_random() & ~1U) | (secondary?1U:0U);
       SerialTrace::event("WORK_START\tgen=%lu\tmatrix_ms=%lu\tcore=%d",
         (unsigned long)seenGeneration,(unsigned long)(millis()-start),xPortGetCoreID());
     }
@@ -264,10 +273,10 @@ void miningTask(void *arg) {
     const bool found=(memcmp(digest,targetLocal,32)<=0);
     const uint32_t now=millis();
     portENTER_CRITICAL(&miningMux);
-    ++workerHashes;++workerCoreHashes[secondary?0:1];workerCoreLastHash[secondary?0:1]=now;workerLastHashAt=now;if(found){++workerFound;++workerCoreFound[secondary?0:1];}
+    ++workerHashes;++workerCoreHashes[secondary?0:1];workerCoreLastHash[secondary?0:1]=now;workerLastHashAt=now;if(found){++workerFound;++workerCoreFound[secondary?0:1];++routeFound[workRoute];}
     portEXIT_CRITICAL(&miningMux);
     if(found && shareQueue) {
-      ShareCandidate candidate={seenGeneration,nonceToHash,now,(uint8_t)(secondary?0:1)};
+      ShareCandidate candidate={seenGeneration,nonceToHash,now,(uint8_t)(secondary?0:1),workRoute};
       if(xQueueSend(shareQueue,&candidate,0)!=pdTRUE) {
         portENTER_CRITICAL(&miningMux);workerQueueDropped++;portEXIT_CRITICAL(&miningMux);
       }
@@ -580,7 +589,7 @@ void drawPick(int frame,bool moving) {
 void drawRate(bool force=false) {
   // Share-derived pool estimate; physical H/s remains available in serial diagnostics.
   char shown[16];
-  if((poolRateWindowMs<300000UL && poolRateMhs==0.0) || !isfinite(poolRateMhs) || poolRateMhs<0)
+  if(poolRoute.route || (poolRateWindowMs<300000UL && poolRateMhs==0.0) || !isfinite(poolRateMhs) || poolRateMhs<0)
     snprintf(shown,sizeof(shown),"--");
   else if(poolRateMhs>=100000.0)
     snprintf(shown,sizeof(shown),"%.1e",poolRateMhs);
@@ -1015,6 +1024,18 @@ bool newJob(cJSON *p) {
   }
   return true;
 }
+static String activeWorker(){return poolRoute.route?worker+"-v" FW_VERSION:stratumWorker;}
+static void selectPool(uint8_t next,uint8_t reason){
+  const uint8_t old=poolRoute.route;
+  if(!poolRoute.select(next,millis()))return;
+  routePace[old]=autoPace;routeGap[old]=submitMinGapMs;
+  autoPace=routePace[next];autoPace.sessionReset();
+  submitMinGapMs=pacingAuto?routeGap[next]:pacingFloorMs;
+  poolRateWindow=PoolRateWindow{};poolRateMhs=0;poolRateWindowMs=0;
+  routeFirstAckAt=0;
+  LanDiagnostics::setActivePool(next);
+  LanDiagnostics::recordEvent(LanDiagnostics::EV_POOL_SWITCH,0,activeGeneration(),poolRoute.switches,0,255,reason,old,next);
+}
 void drop(const char *reason) {
   if(online){
     uint8_t detail=LanDiagnostics::DISC_OTHER;
@@ -1054,6 +1075,11 @@ void drop(const char *reason) {
   // 30s window naturally decays while the mining worker is paused.
   nextDiff=jobDiff=0;line="";extra1="";extra2="";
   retryAt=millis()+5000;note(reason);
+  if(poolRoute.enabled&&PepewPoolFailover::networkFailure(reason)&&WiFi.status()==WL_CONNECTED){
+    const bool toReserve=poolRoute.route==0;
+    selectPool(toReserve?1:0,1);
+    retryAt=millis()+(toReserve?250U:5000U);
+  }
 }
 bool request(uint32_t id,const char *method,std::initializer_list<String> args) {
   cJSON *root=cJSON_CreateObject();
@@ -1139,7 +1165,7 @@ void message(cJSON *root) {
        !(n>=1&&n<=16&&n==floor(n))) {drop("Subscribe failed");return;}
     extra2="";for(int i=0;i<(int)n;i++)extra2+="00";
     subscribed=true;
-    if(!request(2,"mining.authorize",{wallet+"."+stratumWorker,poolPassword}))drop("Stratum authorize TX failed");
+    if(!request(2,"mining.authorize",{wallet+"."+activeWorker(),poolRoute.route?String("x"):poolPassword}))drop("Stratum authorize TX failed");
   } else if(id==2) {
     if(!subscribed || authorized) {drop("Unexpected authorize response");return;}
     authorized=ok&&cJSON_IsTrue(res);
@@ -1151,11 +1177,11 @@ void message(cJSON *root) {
     const bool positive=ok&&cJSON_IsTrue(res);
     const PepewReject rejection=positive?POOL_REJECT_OTHER:pepewClassifyReject(cJSON_IsNumber(cJSON_GetArrayItem(err,0))?cJSON_GetArrayItem(err,0)->valueint:0,cJSON_IsArray(err)?item(err,1).c_str():nullptr);
     if(positive) {
-      accepted++;++coreAccepted[outstanding[index].core];acceptedWireDiffSum+=outstanding[index].wireDiff;
-      poolRateWindow.credit((uint64_t)esp_timer_get_time()/1000000ULL,outstanding[index].wireDiff);
+      accepted++;++coreAccepted[outstanding[index].core];acceptedWireDiffSum+=outstanding[index].wireDiff;++routeAccepted[poolRoute.route];routeAcceptedDiff[poolRoute.route]+=outstanding[index].wireDiff;
+      if(!poolRoute.route)poolRateWindow.credit((uint64_t)esp_timer_get_time()/1000000ULL,outstanding[index].wireDiff);
     }
     else {
-      rejected++;++rejectReasons[rejection];rejectedWireDiffSum+=outstanding[index].wireDiff;
+      rejected++;++routeRejected[poolRoute.route];++rejectReasons[rejection];rejectedWireDiffSum+=outstanding[index].wireDiff;
       Serial.printf("[SHARE] rejected id=%lu reason=%s wireDiff=%.9g\n",
         (unsigned long)id,cJSON_IsArray(err)?item(err,1).c_str():"unknown",outstanding[index].wireDiff);
     }
@@ -1168,6 +1194,7 @@ void message(cJSON *root) {
     SerialTrace::event("ACK_LATENCY\tid=%lu\tms=%lu",
       (unsigned long)id,(unsigned long)elapsed);
     clearOutstanding(index);consecutiveReplyTimeouts=0;lastMatchedAckAt=millis();
+    if(positive&&!routeFirstAckAt){routeFirstAckAt=millis();LanDiagnostics::recordEvent(LanDiagnostics::EV_POOL_FIRST_ACK,(uint32_t)id,activeGeneration(),routeFirstAckAt-sessionConnectedAt,0,255,0,routeFirstAckAt-poolRoute.selectedAt,0);}
     // AUTO evaluates a bounded batch of responses, not a single lost ACK.
     if(pacingAuto){
       const bool backlog=shareQueue&&uxQueueMessagesWaiting(shareQueue)>0;
@@ -1186,10 +1213,10 @@ void message(cJSON *root) {
       ++lateResolved;lastMatchedAckAt=millis();consecutiveReplyTimeouts=0;
       uint8_t eventDetail=0;
       if(ok&&cJSON_IsTrue(res)){
-        ++accepted;++coreAccepted[late.core];acceptedWireDiffSum+=late.wireDiff;
-        poolRateWindow.credit((uint64_t)esp_timer_get_time()/1000000ULL,late.wireDiff);
+        ++accepted;++coreAccepted[late.core];acceptedWireDiffSum+=late.wireDiff;++routeAccepted[poolRoute.route];routeAcceptedDiff[poolRoute.route]+=late.wireDiff;
+        if(!poolRoute.route)poolRateWindow.credit((uint64_t)esp_timer_get_time()/1000000ULL,late.wireDiff);
       }else{
-        ++rejected;rejectedWireDiffSum+=late.wireDiff;
+        ++rejected;++routeRejected[poolRoute.route];rejectedWireDiffSum+=late.wireDiff;
         const PepewReject rejection=pepewClassifyReject(cJSON_IsNumber(cJSON_GetArrayItem(err,0))?cJSON_GetArrayItem(err,0)->valueint:0,cJSON_IsArray(err)?item(err,1).c_str():nullptr);
         ++rejectReasons[rejection];eventDetail=uint8_t(rejection)+1;if(pacingAuto&&rejection==POOL_REJECT_RATE_LIMIT)autoPace.limited(submitMinGapMs,pacingCeilMs);
       }
@@ -1207,13 +1234,16 @@ void runPool() {
     if(online)drop("WiFi lost");
     note("Connecting WiFi");return;
   }
+  if(online&&poolRoute.due(millis())&&pendingCount==0&&(!shareQueue||uxQueueMessagesWaiting(shareQueue)==0)){
+    drop("Primary pool trial");selectPool(0,2);retryAt=millis()+250U;return;
+  }
   if(!online) {
     if((int32_t)(millis()-retryAt)<0) return;
-    if(!pool.connect(poolHost.c_str(),poolPort,2500)) {drop("Pool unreachable");return;}
-    online=true;++lanPoolConnections;lastRx=millis();sessionConnectedAt=lastRx;note("Subscribing");
+    if(!pool.connect(poolRoute.route?reserveHost:poolHost.c_str(),poolRoute.route?reservePort:poolPort,2500)) {drop("Pool unreachable");return;}
+    online=true;++lanPoolConnections;routeFirstAckAt=0;lastRx=millis();sessionConnectedAt=lastRx;note("Subscribing");
     rxSessionBytes=rxSessionFrames=0;lastRxByteAt=lastRxFrameAt=0;
     LanDiagnostics::recordEvent(LanDiagnostics::EV_CONNECT,0,0,lanPoolConnections,0,255,pool.direct()?1:0);
-    SerialTrace::event("CONNECT\tworker=%s\thost=%s\tport=%u",stratumWorker.c_str(),poolHost.c_str(),(unsigned)poolPort);
+    SerialTrace::event("CONNECT\tworker=%s\thost=%s\tport=%u",activeWorker().c_str(),poolRoute.route?reserveHost:poolHost.c_str(),(unsigned)(poolRoute.route?reservePort:poolPort));
     if(!request(1,"mining.subscribe",{"PEPEW-Clock/" FW_VERSION}))drop("Stratum subscribe TX failed");return;
   }
   // A connected TCP socket may remain half-open with no Stratum handshake/job.
@@ -1271,7 +1301,7 @@ void runPool() {
         (unsigned long)outstanding[i].id,(unsigned long)(millis()-outstanding[i].sentAt),
         (unsigned long)(millis()-lastRx),(unsigned)pendingCount,
         (unsigned)pool.connected(),WiFi.RSSI());
-      shareReplyTimeouts++;consecutiveReplyTimeouts++;replySuccessStreak=0;
+      shareReplyTimeouts++;++routeTimeout[poolRoute.route];consecutiveReplyTimeouts++;replySuccessStreak=0;
       if(pacingAuto)autoPace.timeout(submitMinGapMs,shareQueue&&uxQueueMessagesWaiting(shareQueue)>0);
       else submitMinGapMs=std::min(pacingCeilMs,submitMinGapMs+750U);
       clearOutstanding(i);
@@ -1283,8 +1313,8 @@ void runPool() {
   // Two expired requests and 12s without a complete frame are required; never retry old shares.
   bool ackSilent=consecutiveReplyTimeouts>0 &&
     ((pacingAuto && millis()-lastRx>=30000UL) || (!pacingAuto && millis()-lastRx>=20000UL));
-#ifdef PEPEW_STRATUM_FAST_RECOVERY
-  if(pacingAuto && consecutiveReplyTimeouts>=2 && millis()-lastRx>=12000UL &&
+#if !defined(PEPEW_STRATUM_DISABLE_FAST_RECOVERY)
+  if(poolRoute.enabled&&pacingAuto && consecutiveReplyTimeouts>=2 && millis()-lastRx>=12000UL &&
      line.length()==0 && !pool.available()) {
     ackSilent=true;
   }
@@ -1308,7 +1338,7 @@ void runPool() {
     drop("Repeated Stratum share ACK timeouts; reconnect");return;
   }
 }
-static void countStale(uint32_t generation){++staleCandidates;++staleReasons[submitJobs.reason(generation)];}
+static void countStale(const ShareCandidate &c){++staleCandidates;++routeStale[c.route];++staleReasons[submitJobs.reason(c.generation)];}
 void flushFoundShares() {
   if(!shareQueue || !active || !authorized || !online)return;
   const uint32_t now=millis();
@@ -1317,7 +1347,7 @@ void flushFoundShares() {
   ShareCandidate head;
   for(unsigned i=0;i<12 && xQueuePeek(shareQueue,&head,0)==pdTRUE;++i){
     if(submitJobs.find(head.generation))break;
-    if(xQueueReceive(shareQueue,&head,0)==pdTRUE)countStale(head.generation);
+    if(xQueueReceive(shareQueue,&head,0)==pdTRUE)countStale(head);
   }
   // Preserve valid queued candidates while pending slots or pacing limit submissions.
   const uint8_t window=pacingAuto?autoPace.window:2U;
@@ -1328,16 +1358,16 @@ void flushFoundShares() {
   ShareCandidate candidate;int examined=0;
   while(examined++<12 && xQueueReceive(shareQueue,&candidate,0)==pdTRUE) {
     const PepewSubmitJob *original=submitJobs.find(candidate.generation);
-    if(!original) {countStale(candidate.generation);continue;}
+    if(!original || candidate.route!=poolRoute.route) {countStale(candidate);continue;}
     char hex[9];snprintf(hex,sizeof(hex),"%08lx",(unsigned long)candidate.nonce);
     uint32_t id;
     do {if(sequence>=2000000000)sequence=3;id=sequence++;}
     while(findOutstanding(id)>=0 || lateAcks.contains(id,now));
     // Full write is counted exactly once; a partial write has unknown outcome.
-    if(!request(id,"mining.submit",{wallet+"."+stratumWorker,String(original->id),String(original->extra2),String(original->ntime),hex})){
+    if(!request(id,"mining.submit",{wallet+"."+activeWorker(),String(original->id),String(original->extra2),String(original->ntime),hex})){
       ++txLostCandidates;LanDiagnostics::recordEvent(LanDiagnostics::EV_TX_LOST,id,candidate.generation,millis()-candidate.foundAt,original->wireDiff,candidate.core,0);drop("Stratum submit TX failed");return;
     }
-    ++submittedShares;
+    ++submittedShares;++routeSubmitted[poolRoute.route];
     const uint32_t age=millis()-candidate.foundAt;queueAgeSumMs+=age;++queueAgeCount;
     if(age>queueAgeMaxMs)queueAgeMaxMs=age;
     if(!addOutstanding(id,millis(),original->wireDiff,candidate.core)){++discardedInflight;drop("Share ledger capacity error");return;}
@@ -1380,7 +1410,7 @@ void updateRate() {
   // Fixed Edison 300-second denominator. ACK timestamps may differ from pool receipts.
   const uint64_t uptimeUs=(uint64_t)esp_timer_get_time();
   poolRateWindowMs=(uint32_t)std::min<uint64_t>(uptimeUs/1000ULL,300000ULL);
-  poolRateMhs=poolRateWindow.mhs(uptimeUs/1000000ULL);
+  poolRateMhs=poolRoute.route?0.0:poolRateWindow.mhs(uptimeUs/1000000ULL);
   // The mining worker still samples once per second; USB normally prints
   // a 10-second snapshot. LOG VERBOSE enables individual 1-second buckets.
   static uint32_t lastSampleTrace=0;
@@ -1565,6 +1595,14 @@ void publishLanSnapshot() {
   portEXIT_CRITICAL(&miningMux);
   s.logger_skipped=LanDiagnostics::historySkipped.load();s.event_skipped=LanDiagnostics::eventSkipped.load();
   s.tcp_rx_mode=pool.direct()?1:0;s.tcp_recv_calls=pool.calls();s.tcp_recv_data=pool.dataCalls();s.tcp_recv_empty=pool.emptyCalls();s.tcp_recv_interrupts=pool.interruptedReads();s.tcp_recv_eof=pool.eof();s.tcp_recv_errno=pool.fatal();s.tcp_rx_buffered=pool.cached();
+  s.active_pool=poolRoute.route;s.pool_switches=poolRoute.switches;s.pool_estimate_valid=poolRoute.route==0;
+  portENTER_CRITICAL(&miningMux);s.primary_found=routeFound[0];s.reserve_found=routeFound[1];portEXIT_CRITICAL(&miningMux);
+  s.primary_submitted=routeSubmitted[0];s.reserve_submitted=routeSubmitted[1];
+  s.primary_accepted=routeAccepted[0];s.reserve_accepted=routeAccepted[1];
+  s.primary_rejected=routeRejected[0];s.reserve_rejected=routeRejected[1];
+  s.primary_stale=routeStale[0];s.reserve_stale=routeStale[1];
+  s.primary_timeouts=routeTimeout[0];s.reserve_timeouts=routeTimeout[1];
+  s.primary_diff=routeAcceptedDiff[0];s.reserve_diff=routeAcceptedDiff[1];
   LanDiagnostics::publish(s,ecoDue);
 }
 
@@ -1719,6 +1757,7 @@ void setup() {
   poolHost=prefs.getString("pool","pool.pepepow.net");
   if(!poolHost.length())poolHost="pool.pepepow.net";
   poolPort=prefs.getUShort("port",39333);if(!poolPort)poolPort=39333;
+  poolRoute.configure(poolHost.c_str(),poolPort);
   const String globalId=prefs.getString("global_id","");
   if(poolHost=="pool.pepepow.net" && poolPort==39333 && globalId.length()==32 && strspn(globalId.c_str(),"0123456789abcdef")==32)
     stratumWorker=String("pepewclock-")+globalId+"-v" FW_VERSION;
