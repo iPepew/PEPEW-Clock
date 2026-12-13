@@ -62,3 +62,14 @@ for field in ('rx_bytes','rx_frames','session_rx_bytes','session_rx_frames','rx_
 assert 'e.session,(unsigned long)e.sequence,(unsigned long)e.aux1,(unsigned long)e.aux2' in lan
 assert 'EV_RX_FRAME' in lan and 'EV_TX_FRAME' in lan and 'EV_RX_STATE' in lan
 print('1.6.8 extended diagnostic fields PASS')
+
+# 1.6.9 direct RX experiment, same-source legacy control flag.
+transport=(root/'PEPEWMiner/stratum_transport.h').read_text()
+assert 'MSG_DONTWAIT' in transport and '::recv(fd,p,size,MSG_DONTWAIT)' in transport
+assert 'PEPEW_STRATUM_LEGACY_RX' in transport and 'if(!direct())return owner.available()' in transport
+assert 'lwip_ioctl(fd,FIONREAD,&n)' in transport
+assert 'getsockopt(fd,SOL_SOCKET,SO_ERROR' in transport
+for field in ('tcp_rx_mode','tcp_recv_calls','tcp_recv_data','tcp_recv_empty','tcp_recv_interrupts','tcp_recv_eof','tcp_recv_errno','tcp_rx_buffered'):
+    assert '\\"'+field+'\\"' in formatter,field
+assert 'EV_TCP_STATE' in lan and 'EV_TCP_ERROR' in lan
+print('1.6.9 direct RX transport source contracts PASS')

@@ -48,6 +48,8 @@ c++ -std=c++11 "$root/tests/test_setup_pairing.cpp" -o setup_pairing
 ./setup_pairing
 c++ -std=c++11 "$root/tests/test_diagnostic_clock.cpp" -o diagnostic_clock
 ./diagnostic_clock
+c++ -std=c++11 "$root/tests/test_stratum_rx_buffer.cpp" -o stratum_rx_buffer
+./stratum_rx_buffer
 python3 "$root/tests/test_security_162.py"
 python3 "$root/tests/test_lan_162.py"
 python3 "$root/tests/test_release_request.py"

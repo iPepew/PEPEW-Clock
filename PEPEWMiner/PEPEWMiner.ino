@@ -34,6 +34,7 @@
 #include "stratum_jobs.h"
 #include "stratum_pacing.h"
 #include "stratum_metrics.h"
+#include "stratum_transport.h"
 #include "setup_pairing.h"
 #include "diagnostic_clock.h"
 #include "web_theme.h"
@@ -81,7 +82,7 @@ const char *deviceTypeName() {
 static volatile bool otaTransferRequested=false;
 static volatile bool otaTransferReady=false;
 static volatile bool priceFetching=false;
-WiFiClient pool;
+PepewStratumTransport pool;
 String ssid, password, wallet, worker, stratumWorker, poolHost, poolPassword, line, extra1, extra2, job, jobTime, status, setupKey;
 uint16_t poolPort=39333;
 String setupCsrf, setupSsid, setupSession, setupLoginNonce, setupPairToken, setupPairCsrf;
@@ -1027,8 +1028,11 @@ void drop(const char *reason) {
     else if(!strcmp(reason,"Factory Reset"))detail=LanDiagnostics::DISC_RESET;
     else if(strstr(reason,"JSON")||strstr(reason,"difficulty")||strstr(reason,"subscribe")||strstr(reason,"authorize")||strstr(reason,"subscription"))detail=LanDiagnostics::DISC_PROTOCOL;
     // Observe the existing client buffer only at a failure boundary.
-    const int buffered=pool.available();
-    LanDiagnostics::recordEvent(LanDiagnostics::EV_RX_STATE,0,activeGeneration(),buffered>0?uint32_t(buffered):0,0,255,2,line.length(),millis()-lastRx);
+    const uint32_t kernel=pool.kernelPending(),cached=pool.cached();
+    LanDiagnostics::recordEvent(LanDiagnostics::EV_TCP_STATE,0,activeGeneration(),kernel,0,255,2,cached,pool.eof()?0xffffffffU:pool.fatal());
+    uint32_t probeError=0;const uint32_t socketError=pool.closingError(probeError);
+    LanDiagnostics::recordEvent(LanDiagnostics::EV_TCP_ERROR,0,activeGeneration(),socketError,0,255,1,probeError,pool.hasFd()?1:0);
+    LanDiagnostics::recordEvent(LanDiagnostics::EV_RX_STATE,0,activeGeneration(),cached,0,255,2,line.length(),millis()-lastRx);
     LanDiagnostics::recordEvent(LanDiagnostics::EV_DISCONNECT,0,activeGeneration(),pendingCount,jobDiff,255,detail,rxSessionFrames,rxSessionBytes);
   }
   SerialTrace::event("DISCONNECT\treason=%s\tA=%lu\tR=%lu\tsent=%lu",
@@ -1208,7 +1212,7 @@ void runPool() {
     if(!pool.connect(poolHost.c_str(),poolPort,2500)) {drop("Pool unreachable");return;}
     online=true;++lanPoolConnections;lastRx=millis();sessionConnectedAt=lastRx;note("Subscribing");
     rxSessionBytes=rxSessionFrames=0;lastRxByteAt=lastRxFrameAt=0;
-    LanDiagnostics::recordEvent(LanDiagnostics::EV_CONNECT,0,0,lanPoolConnections,0,255,0);
+    LanDiagnostics::recordEvent(LanDiagnostics::EV_CONNECT,0,0,lanPoolConnections,0,255,pool.direct()?1:0);
     SerialTrace::event("CONNECT\tworker=%s\thost=%s\tport=%u",stratumWorker.c_str(),poolHost.c_str(),(unsigned)poolPort);
     if(!request(1,"mining.subscribe",{"PEPEW-Clock/" FW_VERSION}))drop("Stratum subscribe TX failed");return;
   }
@@ -1251,6 +1255,7 @@ void runPool() {
     }
   }
   if(readCount>4096)++rxBudgetHits;
+  if(!pool.connected()){if(pool.fatal())++rxReadErrors;drop("Pool reconnect");return;}
   // Drain any buffered Stratum replies before evaluating 9s deadlines.
   // This avoids expiring an ACK that is already waiting in the socket buffer.
   for(int i=0;i<MAX_OUTSTANDING_SHARES;i++) {
@@ -1258,6 +1263,7 @@ void runPool() {
       const int buffered=pool.available();
       if(buffered>0 && millis()-outstanding[i].sentAt<SHARE_ACK_TIMEOUT_MS+1000U)continue;
       rxBufferedAtTimeout=buffered>0?uint32_t(buffered):0;rxPartialAtTimeout=line.length();
+      LanDiagnostics::recordEvent(LanDiagnostics::EV_TCP_STATE,outstanding[i].id,activeGeneration(),pool.kernelPending(),0,255,1,pool.cached(),pool.eof()?0xffffffffU:pool.fatal());
       LanDiagnostics::recordEvent(LanDiagnostics::EV_RX_STATE,outstanding[i].id,activeGeneration(),rxBufferedAtTimeout,0,255,1,rxPartialAtTimeout,millis()-lastRx);
       lateAcks.add(outstanding[i].id,outstanding[i].sentAt,millis(),outstanding[i].wireDiff,outstanding[i].core);
       LanDiagnostics::recordEvent(LanDiagnostics::EV_TIMEOUT,outstanding[i].id,0,millis()-outstanding[i].sentAt,outstanding[i].wireDiff,outstanding[i].core,0);
@@ -1548,6 +1554,7 @@ void publishLanSnapshot() {
   s.core1_hash_age_ms=workerCoreLastHash[1]&&int32_t(now-workerCoreLastHash[1])>=0?now-workerCoreLastHash[1]:0;
   portEXIT_CRITICAL(&miningMux);
   s.logger_skipped=LanDiagnostics::historySkipped.load();s.event_skipped=LanDiagnostics::eventSkipped.load();
+  s.tcp_rx_mode=pool.direct()?1:0;s.tcp_recv_calls=pool.calls();s.tcp_recv_data=pool.dataCalls();s.tcp_recv_empty=pool.emptyCalls();s.tcp_recv_interrupts=pool.interrupts();s.tcp_recv_eof=pool.eof();s.tcp_recv_errno=pool.fatal();s.tcp_rx_buffered=pool.cached();
   LanDiagnostics::publish(s,ecoDue);
 }
 
