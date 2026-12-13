@@ -94,6 +94,7 @@ struct ExportMark {uint32_t magic,phase,rows,bytes,uptime,stack;};
 static RTC_NOINIT_ATTR volatile ExportMark exportMark;
 static ExportMark previousExport={};
 static uint32_t exportsStarted=0,exportsCompleted=0,exportsAborted=0;
+static uint32_t historyReallocations=0,historyExplicitClears=0,historyModeChanges=0,historyLastResetMs=0;
 inline void markExport(uint32_t phase,uint32_t rows,uint32_t bytes){
   exportMark.magic=0;exportMark.phase=phase;exportMark.rows=rows;exportMark.bytes=bytes;exportMark.uptime=millis();exportMark.stack=uxTaskGetStackHighWaterMark(nullptr);exportMark.magic=0x50455738U;
 }
@@ -188,9 +189,14 @@ inline void ensureHistory(){
   const uint8_t desired=mode.load();const uint32_t now=millis();
   if(historyMode==desired&&(desired==OFF||history.capacity()||stratumEvents.capacity()))return;
   const bool changed=historyMode!=desired;
+  // Non-OFF mode changes affect sampling cadence, not recorded data. Keep both rings.
+  if(changed&&desired!=OFF&&historyMode!=OFF&&(history.capacity()||stratumEvents.capacity())){
+    xSemaphoreTake(historyLock,portMAX_DELAY);historyMode=desired;xSemaphoreGive(historyLock);return;
+  }
   if(!changed&&historyAllocationTried&&now-lastHistoryAllocation<60000UL)return;
   lastHistoryAllocation=now;historyAllocationTried=true;
   xSemaphoreTake(historyLock,portMAX_DELAY);
+  ++historyReallocations;historyLastResetMs=now;
   void *old=history.memory(),*oldEvents=stratumEvents.memory();history.attach(nullptr,0);stratumEvents.attach(nullptr,0);historyMode=desired;
   if(changed){historySkipped.store(0);eventSkipped.store(0);}
   xSemaphoreGive(historyLock);
@@ -385,7 +391,7 @@ inline void saveMode() {
     if(!p.begin("pepewlan",false)){management->send(500,"text/plain","NVS unavailable");return;}
     const bool saved=p.putUChar("mode",next)==sizeof(uint8_t);p.end();
     if(!saved){management->send(500,"text/plain","NVS write failed");return;}
-    mode.store(next);
+    ++historyModeChanges;mode.store(next);
   }
   management->sendHeader("Location","/#diagnostics");management->send(303,"text/plain","Saved");
 }
@@ -572,7 +578,7 @@ inline void serveUnifiedLog(){
     if(n<=0||size_t(n)>=RECORD-prefix-2)return false;
     record[prefix+n]='}';return append(record,prefix+n+1);
   };
-  int n=snprintf(record,RECORD,"{\"type\":\"meta\",\"schema\":2,\"firmware\":\"%s\",\"boot_id\":\"%s\",\"history_first\":%llu,\"history_end\":%llu,\"events_first\":%llu,\"events_end\":%llu,\"history_capacity\":%u,\"event_capacity\":%u,\"sample_skips\":%u,\"event_skips\":%u,\"reset_reason\":%u,\"prior_export_phase\":%u,\"prior_export_rows\":%u,\"prior_export_bytes\":%u,\"prior_export_uptime_ms\":%u,\"prior_export_stack_free\":%u,\"exports_started\":%u,\"exports_completed\":%u,\"exports_aborted\":%u}",fw.c_str(),bootId.c_str(),(unsigned long long)hr.first,(unsigned long long)hr.end,(unsigned long long)er.first,(unsigned long long)er.end,(unsigned)hc,(unsigned)ec,(unsigned)historySkipped.load(),(unsigned)eventSkipped.load(),(unsigned)esp_reset_reason(),(unsigned)previousExport.phase,(unsigned)previousExport.rows,(unsigned)previousExport.bytes,(unsigned)previousExport.uptime,(unsigned)previousExport.stack,(unsigned)exportsStarted,(unsigned)exportsCompleted,(unsigned)exportsAborted);
+  int n=snprintf(record,RECORD,"{\"type\":\"meta\",\"schema\":2,\"firmware\":\"%s\",\"boot_id\":\"%s\",\"history_first\":%llu,\"history_end\":%llu,\"events_first\":%llu,\"events_end\":%llu,\"history_capacity\":%u,\"event_capacity\":%u,\"sample_skips\":%u,\"event_skips\":%u,\"reset_reason\":%u,\"prior_export_phase\":%u,\"prior_export_rows\":%u,\"prior_export_bytes\":%u,\"prior_export_uptime_ms\":%u,\"prior_export_stack_free\":%u,\"exports_started\":%u,\"exports_completed\":%u,\"exports_aborted\":%u,\"history_reallocations\":%u,\"history_explicit_clears\":%u,\"history_mode_changes\":%u,\"history_last_reset_ms\":%u}",fw.c_str(),bootId.c_str(),(unsigned long long)hr.first,(unsigned long long)hr.end,(unsigned long long)er.first,(unsigned long long)er.end,(unsigned)hc,(unsigned)ec,(unsigned)historySkipped.load(),(unsigned)eventSkipped.load(),(unsigned)esp_reset_reason(),(unsigned)previousExport.phase,(unsigned)previousExport.rows,(unsigned)previousExport.bytes,(unsigned)previousExport.uptime,(unsigned)previousExport.stack,(unsigned)exportsStarted,(unsigned)exportsCompleted,(unsigned)exportsAborted,(unsigned)historyReallocations,(unsigned)historyExplicitClears,(unsigned)historyModeChanges,(unsigned)historyLastResetMs);
   ok=ok&&n>0&&size_t(n)<RECORD&&append(record,n);
   if(ok&&haveCurrent)ok=addSnapshot(current,"snapshot");
   for(uint64_t seq=hr.first;ok&&hp&&seq<hr.end;++seq){
@@ -601,7 +607,7 @@ inline void reviewClearHistory(){
 inline void clearHistory(){
   if(!verifiedPost())return;
   if(management->arg("confirm")!="1"){management->send(400,"text/plain","Confirmation required");return;}
-  if(historyLock){xSemaphoreTake(historyLock,portMAX_DELAY);history.clear();stratumEvents.clear();historySkipped.store(0);eventSkipped.store(0);xSemaphoreGive(historyLock);}
+  if(historyLock){xSemaphoreTake(historyLock,portMAX_DELAY);++historyExplicitClears;historyLastResetMs=millis();history.clear();stratumEvents.clear();historySkipped.store(0);eventSkipped.store(0);xSemaphoreGive(historyLock);}
   management->sendHeader("Location","/#diagnostics");management->send(303,"text/plain","History cleared");
 }
 inline void serveAdminSnapshot(){

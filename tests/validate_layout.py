@@ -57,7 +57,7 @@ checks.update({
  'OTA cautious software recovery': 'esp_ota_set_boot_partition(old)' in ota and 'clockOtaHealthTick' in ota,
  'OTA quiescence handshake': 'clockOtaSetTransferHook(otaTransferHook)' in s and 'if(otaTransferRequested)' in s and 'gTransferHook(true)' in ota and 'gTransferHook(false)' in ota,
  'No parallel market quote during OTA': 'priceFetching=true;' in s and 'if(!otaTransferRequested) fetchPrice();' in s,
- 'Pool-only TFT display': 'showPoolEstimate' not in s and 'tft.print(" MH/s")' in s and 'poolRateMhs=' in s and 'poolRateWindowMs<300000UL' in s and 'strcmp(shown,lastRateShown)==0' in s,
+ 'TFT displays verified estimate or physical rate': 'pepewUsePoolEstimate(verifiedPoolEstimate()' in s and 'estimated?" MH/s":" H/s"' in s and 'strcmp(key,lastRateShown)==0' in s and 'tft.print(name)' in s,
  'Long BOOT setup retained': 'millis()-pressed>3000' in s and 'startSetup();' in s,
  'New frog asset': (Path(__file__).resolve().parent.parent/'assets'/'firmware-icons'/'v1.6.1'/'pepew-miner.png').exists(),
  'OTA verifies internal heap and stack headroom': 'internalFree=%u' in ota and 'taskStackFree=%u' in ota and 'heap_caps_get_free_size' in ota,

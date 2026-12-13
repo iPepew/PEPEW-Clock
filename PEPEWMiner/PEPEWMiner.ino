@@ -36,6 +36,7 @@
 #include "stratum_metrics.h"
 #include "stratum_transport.h"
 #include "pool_failover.h"
+#include "mining_recovery.h"
 #include "setup_pairing.h"
 #include "diagnostic_clock.h"
 #include "web_theme.h"
@@ -92,6 +93,12 @@ static constexpr uint16_t reservePort=13232;
 static uint32_t routeFound[2]={},routeSubmitted[2]={},routeAccepted[2]={},routeRejected[2]={},routeStale[2]={},routeTimeout[2]={};
 static double routeAcceptedDiff[2]={};
 static uint32_t routeFirstAckAt=0;
+static PepewRejectGuard rejectGuard;
+// Foztor returned 178 low-difficulty errors in the field log. Do not use it automatically until protocol vectors and real ACKs validate it.
+static constexpr bool RESERVE_PROFILE_VERIFIED=false;
+static bool primaryEdison=false;
+static bool verifiedPoolEstimate(){return primaryEdison&&!poolRoute.route;}
+static uint32_t rejectQuarantines=0;
 String setupCsrf, setupSsid, setupSession, setupLoginNonce, setupPairToken, setupPairCsrf;
 static PepewSetupPairing setupPair;
 static uint32_t setupSessionPeer=0;
@@ -318,7 +325,7 @@ static double acceptedWireAtLastBucket=0;
 bool webStarted=false;
 int prevWifiLevel=-100;
 uint32_t lastDisplayA=UINT32_MAX, lastDisplayR=UINT32_MAX;
-char lastRateShown[16]="";
+char lastRateShown[32]="";
 uint32_t lastPickFrame=0;
 uint8_t currentPickFrame=255;
 char lastPriceShown[24]="";
@@ -586,22 +593,21 @@ void drawPick(int frame,bool moving) {
   tft.drawRGBBitmap(3,153,PEPEW_PICKS[frame],PEPEW_PICK_W,PEPEW_PICK_H);
 }
 void drawRate(bool force=false) {
-  // Share-derived pool estimate; physical H/s remains available in serial diagnostics.
-  char shown[16];
-  if(poolRoute.route || (poolRateWindowMs<300000UL && poolRateMhs==0.0) || !isfinite(poolRateMhs) || poolRateMhs<0)
-    snprintf(shown,sizeof(shown),"--");
-  else if(poolRateMhs>=100000.0)
-    snprintf(shown,sizeof(shown),"%.1e",poolRateMhs);
-  else if(poolRateMhs>=1000.0)
-    snprintf(shown,sizeof(shown),"%.0f",poolRateMhs);
-  else
-    snprintf(shown,sizeof(shown),"%.2f",poolRateMhs);
-  if(!force && strcmp(shown,lastRateShown)==0) return;
-  snprintf(lastRateShown,sizeof(lastRateShown),"%s",shown);
+  const bool estimated=pepewUsePoolEstimate(verifiedPoolEstimate(),online&&authorized&&active,poolRateMhs,poolRateWindowMs);
+  const double rate=estimated?poolRateMhs:(isfinite(realRate)&&realRate>=0?realRate:0.0);
+  const char *name=poolRoute.route?"Foztor":(primaryEdison?"Edison":"Primary");
+  const char *unit=estimated?" MH/s":" H/s";
+  char shown[16],key[32];
+  if(rate>=100000.0)snprintf(shown,sizeof(shown),"%.1e",rate);
+  else if(rate>=1000.0)snprintf(shown,sizeof(shown),"%.0f",rate);
+  else snprintf(shown,sizeof(shown),"%.2f",rate);
+  snprintf(key,sizeof(key),"%s%s%s",shown,unit,name);
+  if(!force && strcmp(key,lastRateShown)==0) return;
+  snprintf(lastRateShown,sizeof(lastRateShown),"%s",key);
   tft.fillRect(45,156,113,29,BLACK);
-  tft.setTextSize(strlen(shown)>6?1:2);tft.setTextColor(CYAN);tft.setCursor(45,160);
-  tft.print(shown);
-  tft.setTextSize(1);tft.print(" MH/s");
+  tft.setTextSize(strlen(shown)>6?1:2);tft.setTextColor(CYAN);tft.setCursor(45,157);
+  tft.print(shown);tft.setTextSize(1);tft.print(unit);
+  tft.setCursor(45,176);tft.setTextColor(WHITE);tft.print(name);tft.print(online&&authorized&&active?"":" offline");
 }
 void drawShares(bool force=false) {
   if(force || lastDisplayA!=accepted) {
@@ -1063,7 +1069,9 @@ void drop(const char *reason) {
     (unsigned)(shareQueue?uxQueueMessagesWaiting(shareQueue):0U),
     (unsigned long)(lastRxByteAt?millis()-lastRxByteAt:0U),
     (unsigned long)(lastRxFrameAt?millis()-lastRxFrameAt:0U));
+  const bool incompatible=!strcmp(reason,"Stratum low difficulty quarantine");
   pool.stop();online=authorized=subscribed=active=false;pauseMining();
+  rejectGuard.reset();
   for(auto &slot:outstanding) slot.id=0;pendingCount=0;consecutiveReplyTimeouts=0;
   submitJobs.clear();lateAcks.clear();autoPace.sessionReset();firstSessionSubmitAt=0;
   // Preserve adaptive pacing through reconnects. Previous versions reset it
@@ -1074,7 +1082,13 @@ void drop(const char *reason) {
   // 30s window naturally decays while the mining worker is paused.
   nextDiff=jobDiff=0;line="";extra1="";extra2="";
   retryAt=millis()+5000;note(reason);
-  if(poolRoute.enabled&&PepewPoolFailover::networkFailure(reason)&&WiFi.status()==WL_CONNECTED){
+  if(incompatible){
+    ++rejectQuarantines;
+    if(poolRoute.route)selectPool(0,3);
+    retryAt=millis()+(primaryEdison?5000U:60000U);
+    return;
+  }
+  if(poolRoute.enabled&&RESERVE_PROFILE_VERIFIED&&PepewPoolFailover::networkFailure(reason)&&WiFi.status()==WL_CONNECTED){
     const bool toReserve=poolRoute.route==0;
     selectPool(toReserve?1:0,1);
     retryAt=millis()+(toReserve?250U:5000U);
@@ -1129,6 +1143,15 @@ void clearOutstanding(int i) {
   if(pendingCount)pendingCount--;
   lastReplyAt=millis();
 }
+static bool checkRejectGuard(bool positive,PepewReject rejection){
+  const uint8_t streak=rejectGuard.outcome(!positive&&rejection==POOL_REJECT_LOW_DIFF);
+  if(streak==3)SerialTrace::event("LOW_DIFF_WARNING\\tstreak=3");
+  if(streak>=5){
+    SerialTrace::event("LOW_DIFF_QUARANTINE\\tstreak=%u",(unsigned)streak);
+    drop("Stratum low difficulty quarantine");return true;
+  }
+  return false;
+}
 void message(cJSON *root) {
   cJSON *res=cJSON_GetObjectItem(root,"result"),*err=cJSON_GetObjectItem(root,"error");
   cJSON *params=cJSON_GetObjectItem(root,"params");
@@ -1177,7 +1200,7 @@ void message(cJSON *root) {
     const PepewReject rejection=positive?POOL_REJECT_OTHER:pepewClassifyReject(cJSON_IsNumber(cJSON_GetArrayItem(err,0))?cJSON_GetArrayItem(err,0)->valueint:0,cJSON_IsArray(err)?item(err,1).c_str():nullptr);
     if(positive) {
       accepted++;++coreAccepted[outstanding[index].core];acceptedWireDiffSum+=outstanding[index].wireDiff;++routeAccepted[poolRoute.route];routeAcceptedDiff[poolRoute.route]+=outstanding[index].wireDiff;
-      if(!poolRoute.route)poolRateWindow.credit((uint64_t)esp_timer_get_time()/1000000ULL,outstanding[index].wireDiff);
+      if(verifiedPoolEstimate())poolRateWindow.credit((uint64_t)esp_timer_get_time()/1000000ULL,outstanding[index].wireDiff);
     }
     else {
       rejected++;++routeRejected[poolRoute.route];++rejectReasons[rejection];rejectedWireDiffSum+=outstanding[index].wireDiff;
@@ -1194,12 +1217,13 @@ void message(cJSON *root) {
       (unsigned long)id,(unsigned long)elapsed);
     clearOutstanding(index);consecutiveReplyTimeouts=0;lastMatchedAckAt=millis();
     if(positive&&!routeFirstAckAt){routeFirstAckAt=millis();LanDiagnostics::recordEvent(LanDiagnostics::EV_POOL_FIRST_ACK,(uint32_t)id,activeGeneration(),routeFirstAckAt-sessionConnectedAt,0,255,0,routeFirstAckAt-poolRoute.selectedAt,0);}
+    if(checkRejectGuard(positive,rejection))return;
     // AUTO evaluates a bounded batch of responses, not a single lost ACK.
     if(pacingAuto){
       const bool backlog=shareQueue&&uxQueueMessagesWaiting(shareQueue)>0;
       if(ok&&cJSON_IsTrue(res))autoPace.positive(submitMinGapMs,backlog,elapsed);
       else if(rejection==POOL_REJECT_RATE_LIMIT)autoPace.limited(submitMinGapMs,pacingCeilMs);
-      else autoPace.reject(submitMinGapMs,backlog);
+      else if(rejection!=POOL_REJECT_LOW_DIFF)autoPace.reject(submitMinGapMs,backlog);
     }else if(!(ok&&cJSON_IsTrue(res)))replySuccessStreak=0;
     else if(++replySuccessStreak>=4) {
       replySuccessStreak=0;
@@ -1211,17 +1235,18 @@ void message(cJSON *root) {
     if(lateAcks.take((uint32_t)id,millis(),late)){
       ++lateResolved;lastMatchedAckAt=millis();consecutiveReplyTimeouts=0;
       uint8_t eventDetail=0;
+      PepewReject lateRejection=POOL_REJECT_OTHER;
       if(ok&&cJSON_IsTrue(res)){
         ++accepted;++coreAccepted[late.core];acceptedWireDiffSum+=late.wireDiff;++routeAccepted[poolRoute.route];routeAcceptedDiff[poolRoute.route]+=late.wireDiff;
-        if(!poolRoute.route)poolRateWindow.credit((uint64_t)esp_timer_get_time()/1000000ULL,late.wireDiff);
+        if(verifiedPoolEstimate())poolRateWindow.credit((uint64_t)esp_timer_get_time()/1000000ULL,late.wireDiff);
       }else{
         ++rejected;++routeRejected[poolRoute.route];rejectedWireDiffSum+=late.wireDiff;
         const PepewReject rejection=pepewClassifyReject(cJSON_IsNumber(cJSON_GetArrayItem(err,0))?cJSON_GetArrayItem(err,0)->valueint:0,cJSON_IsArray(err)?item(err,1).c_str():nullptr);
-        ++rejectReasons[rejection];eventDetail=uint8_t(rejection)+1;if(pacingAuto&&rejection==POOL_REJECT_RATE_LIMIT)autoPace.limited(submitMinGapMs,pacingCeilMs);
+        lateRejection=rejection;++rejectReasons[rejection];eventDetail=uint8_t(rejection)+1;if(pacingAuto&&rejection==POOL_REJECT_RATE_LIMIT)autoPace.limited(submitMinGapMs,pacingCeilMs);
       }
       const uint32_t elapsed=millis()-late.sentAt;++shareAckCount;totalAckLagMs+=elapsed;ackHistogram.record(elapsed);
       LanDiagnostics::recordEvent(LanDiagnostics::EV_LATE_ACK,(uint32_t)id,0,elapsed,late.wireDiff,late.core,eventDetail);
-      SerialTrace::event("LATE_ACK\tid=%lu\tok=%u",(unsigned long)id,(unsigned)(ok&&cJSON_IsTrue(res)));return;
+      SerialTrace::event("LATE_ACK\tid=%lu\tok=%u",(unsigned long)id,(unsigned)(ok&&cJSON_IsTrue(res)));checkRejectGuard(ok&&cJSON_IsTrue(res),lateRejection);return;
     }
     unmatchedAcks++;LanDiagnostics::recordEvent(LanDiagnostics::EV_UNMATCHED_ACK,(uint32_t)id,0,0,0,255,(ok&&cJSON_IsTrue(res))?0:1);
     SerialTrace::event("UNMATCHED_ACK\tid=%lu\tok=%u",
@@ -1233,13 +1258,13 @@ void runPool() {
     if(online)drop("WiFi lost");
     note("Connecting WiFi");return;
   }
-  if(online&&poolRoute.due(millis())&&pendingCount==0&&(!shareQueue||uxQueueMessagesWaiting(shareQueue)==0)){
+  if(online&&poolRoute.due(millis())&&(pendingCount==0||millis()-poolRoute.selectedAt>=poolRoute.RETURN_MS+10000U)){
     drop("Primary pool trial");selectPool(0,2);retryAt=millis()+250U;return;
   }
   if(!online) {
     if((int32_t)(millis()-retryAt)<0) return;
     if(!pool.connect(poolRoute.route?reserveHost:poolHost.c_str(),poolRoute.route?reservePort:poolPort,2500)) {drop("Pool unreachable");return;}
-    online=true;++lanPoolConnections;routeFirstAckAt=0;lastRx=millis();sessionConnectedAt=lastRx;note("Subscribing");
+    online=true;rejectGuard.reset();++lanPoolConnections;routeFirstAckAt=0;lastRx=millis();sessionConnectedAt=lastRx;note("Subscribing");
     rxSessionBytes=rxSessionFrames=0;lastRxByteAt=lastRxFrameAt=0;
     LanDiagnostics::recordEvent(LanDiagnostics::EV_CONNECT,0,0,lanPoolConnections,0,255,pool.direct()?1:0);
     SerialTrace::event("CONNECT\tworker=%s\thost=%s\tport=%u",activeWorker().c_str(),poolRoute.route?reserveHost:poolHost.c_str(),(unsigned)(poolRoute.route?reservePort:poolPort));
@@ -1349,8 +1374,9 @@ void flushFoundShares() {
     if(xQueueReceive(shareQueue,&head,0)==pdTRUE)countStale(head);
   }
   // Preserve valid queued candidates while pending slots or pacing limit submissions.
-  const uint8_t window=pacingAuto?autoPace.window:2U;
+  const uint8_t window=verifiedPoolEstimate()?(pacingAuto?autoPace.window:2U):1U;
   if(pendingCount>=window || pool.available())return;
+  if(!pool.connected()){drop("Pool reconnect");return;}
   if(lastSubmitAt && now-lastSubmitAt<submitMinGapMs)return;
   // AUTO does not let a single deferred expiry block all other slots.
   if(!pacingAuto)for(const auto &slot:outstanding)if(slot.id && now-slot.sentAt>9000U)return;
@@ -1409,7 +1435,7 @@ void updateRate() {
   // Fixed Edison 300-second denominator. ACK timestamps may differ from pool receipts.
   const uint64_t uptimeUs=(uint64_t)esp_timer_get_time();
   poolRateWindowMs=(uint32_t)std::min<uint64_t>(uptimeUs/1000ULL,300000ULL);
-  poolRateMhs=poolRoute.route?0.0:poolRateWindow.mhs(uptimeUs/1000000ULL);
+  poolRateMhs=verifiedPoolEstimate()?poolRateWindow.mhs(uptimeUs/1000000ULL):0.0;
   // The mining worker still samples once per second; USB normally prints
   // a 10-second snapshot. LOG VERBOSE enables individual 1-second buckets.
   static uint32_t lastSampleTrace=0;
@@ -1594,7 +1620,7 @@ void publishLanSnapshot() {
   portEXIT_CRITICAL(&miningMux);
   s.logger_skipped=LanDiagnostics::historySkipped.load();s.event_skipped=LanDiagnostics::eventSkipped.load();
   s.tcp_rx_mode=pool.direct()?1:0;s.tcp_recv_calls=pool.calls();s.tcp_recv_data=pool.dataCalls();s.tcp_recv_empty=pool.emptyCalls();s.tcp_recv_interrupts=pool.interruptedReads();s.tcp_recv_eof=pool.eof();s.tcp_recv_errno=pool.fatal();s.tcp_rx_buffered=pool.cached();
-  s.active_pool=poolRoute.route;s.pool_switches=poolRoute.switches;s.pool_estimate_valid=poolRoute.route==0;
+  s.active_pool=poolRoute.route;s.pool_switches=poolRoute.switches;s.pool_estimate_valid=pepewUsePoolEstimate(verifiedPoolEstimate(),online&&authorized&&active,poolRateMhs,poolRateWindowMs);
   portENTER_CRITICAL(&miningMux);s.primary_found=routeFound[0];s.reserve_found=routeFound[1];portEXIT_CRITICAL(&miningMux);
   s.primary_submitted=routeSubmitted[0];s.reserve_submitted=routeSubmitted[1];
   s.primary_accepted=routeAccepted[0];s.reserve_accepted=routeAccepted[1];
@@ -1757,6 +1783,7 @@ void setup() {
   if(!poolHost.length())poolHost="pool.pepepow.net";
   poolPort=prefs.getUShort("port",39333);if(!poolPort)poolPort=39333;
   poolRoute.configure(poolHost.c_str(),poolPort);
+  primaryEdison=poolRoute.enabled;
   const String globalId=prefs.getString("global_id","");
   if(poolHost=="pool.pepepow.net" && poolPort==39333 && globalId.length()==32 && strspn(globalId.c_str(),"0123456789abcdef")==32)
     stratumWorker=String("pepewclock-")+globalId+"-v" FW_VERSION;
