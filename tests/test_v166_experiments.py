@@ -11,14 +11,8 @@ assert 'dualWanted=!prefs.getBool("dual_off",false)' in s and 'else if(dualWante
 assert 'SINGLE_AUTO_FALLBACK' in s and 'dualMiningEnabled.store(false); // quiesce secondary during OTA' in s
 assert 'dualRetire.store(true)' in s and 'heap_caps_free(context);dualRetired.store(true)' in s
 assert 'MATRIX_CACHE' in s and 'pow_prepare_cached' in s
-assert 'name=\'globalstats\'' not in s
-assert 'web.arg("globalstats")' not in s and 'prefs.getBool("global_off"' not in s
-assert 'prefs.putBool("global_off"' not in s
-assert 'if(primaryEdison && wallet.length())' in s
-assert 'prefs.putString("global_id",globalId)!=globalId.length())globalId="";' in s
-assert '"global_id","global_off","dual_off"' in s
-assert 'has no separate off switch' in s
-assert s.index('prefs.putString("global_id",globalId)') < s.index('stratumWorker=String("pepewclock-")+globalId')
+assert 'web.arg("globalstats")=="1"' in s and 'prefs.remove("global_id")' in s
+assert 'poolHost=="pool.pepepow.net" && poolPort==39333 && globalId.length()==32' in s
 assert 'stratumWorker=worker+"-v" FW_VERSION;' in s
 assert 'pepewclock-' in s and 'core0_hashes' in lan and 'core1_hashes' in lan
-print('Dual Core and automatic Edison worker identity source contracts PASS')
+print('1.6.6 experiment / opt-in source contracts PASS')

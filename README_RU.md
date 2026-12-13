@@ -78,4 +78,4 @@ OTA использует подпись манифеста ECDSA P-256, конт
 
 ![PEPEW Global Network](https://raw.githubusercontent.com/iPepew/PEPEW-Clock/network-stats/stats/network-stats.svg)
 
-[История](https://github.com/iPepew/PEPEW-Clock/blob/network-stats/stats/history.json). Зарегистрированные устройства Edison PPLNS, один снимок пула в сутки; не точный мировой онлайн и не физический хешрейт. С 1.7.1 регистрация происходит автоматически при первом запуске и обновлении как часть протокола именования воркера Edison; отдельного переключателя отключения нет. Пул видит постоянный случайный идентификатор воркера, GitHub — только сводные показатели. При ошибке API сохраняется последний датированный снимок.
+[История](https://github.com/iPepew/PEPEW-Clock/blob/network-stats/stats/history.json). Добровольные участники Edison PPLNS, один снимок пула в сутки; не точный мировой онлайн и не физический хешрейт. При ошибке API сохраняется последний датированный снимок.

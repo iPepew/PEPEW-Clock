@@ -1,7 +1,3 @@
-# v1.7.1 — development / Global Network
-
-- Automatic Edison PPLNS worker registration for new and upgraded devices, persistent random worker ID, no separate switch. No extra device requests. See [release notes and migration limits](docs/RELEASE_V171.md).
-
 # v1.7.0 — Mining Recovery & Stability Update (emergency recovery)
 
 - Restored physical H/s fallback and route label on TFT; no unverified Foztor estimate.

@@ -841,7 +841,9 @@ void startSetup() {
       h+=F("'><datalist id='zones'></datalist><button type='button' class='secondary' onclick='usePhoneZone()'>Use phone time zone</button><button type='button' class='secondary' onclick='useFixedOffset()'>Use phone UTC offset only</button><small id='tznotice' aria-live='polite'>Choose a city/time zone. Fixed offsets do not adjust for daylight saving.</small></section><section class='step'><h2>2. Mining Setup</h2><label>PEPEW wallet</label><input name='w' maxlength='80' required value='");
       h+=htmlEscape(wallet);
       h+=F("'><label>Device / worker name</label><input name='worker' maxlength='24' value='");h+=htmlEscape(worker);
-      h+=F("'><small>PEPEW Global Network (Edison PPLNS): automatic registration is part of the Edison worker protocol from v1.7.1 and has no separate off switch. The pool receives a persistent random worker ID instead of your custom worker name. GitHub publishes aggregate counts and estimated pool rate, not wallet addresses or individual IDs. No extra requests from the clock. Other pools are not included.</small><label>Mining pool</label><div id='pools'><label class='choice'><input type='radio' name='preset' value='lab'> Edison Lab</label><label class='choice'><input type='radio' name='preset' value='foztor'> Foztor (experimental)</label><label class='choice'><input type='radio' name='preset' value='bowser'> Bowserlab</label><label class='choice'><input type='radio' name='preset' value='zpool'> Zpool</label><label class='choice'><input type='radio' name='preset' value='custom'> Custom Stratum</label></div><details id='advanced'><summary>Advanced Settings</summary><label>Pool host</label><input id='host' name='host' maxlength='80' required value='");
+      h+=F("'><label class='choice'><input type='checkbox' name='globalstats' value='1'");
+      if(prefs.getString("global_id","").length()==32)h+=F(" checked");
+      h+=F("> Participate in PEPEW Global Network (Edison PPLNS only)</label><small>Optional: the pool receives a random persistent worker ID instead of your custom worker name. GitHub will publish aggregate counts and estimated pool rate, never wallet addresses or IDs. No extra requests from the clock. Uncheck to opt out.</small><label>Mining pool</label><div id='pools'><label class='choice'><input type='radio' name='preset' value='lab'> Edison Lab</label><label class='choice'><input type='radio' name='preset' value='foztor'> Foztor (experimental)</label><label class='choice'><input type='radio' name='preset' value='bowser'> Bowserlab</label><label class='choice'><input type='radio' name='preset' value='zpool'> Zpool</label><label class='choice'><input type='radio' name='preset' value='custom'> Custom Stratum</label></div><details id='advanced'><summary>Advanced Settings</summary><label>Pool host</label><input id='host' name='host' maxlength='80' required value='");
       h+=htmlEscape(poolHost);
       h+=F("'><label>Pool port</label><input id='port' name='port' type='number' min='1' max='65535' required value='");h+=String(poolPort);
       h+=F("'><label>Stratum password</label><input id='poolpass' name='poolpass' type='password' maxlength='128' autocomplete='new-password'><small>Blank keeps the existing password for the same pool. SOLO is not configured.</small></details></section><section class='step'><h2>3. Local Access</h2><p>Access your clock and download its recorded history from your phone or computer on the same trusted Wi-Fi.</p><label>Access password (8-64 characters)</label><div class='row'><input id='lanadmin' name='lanadmin' type='password' maxlength='64' autocomplete='new-password'><button type='button' class='secondary' onclick=\"show('lanadmin')\">Show</button></div><button type='button' class='secondary' onclick=\"generate('lanadmin')\">Generate new password</button><button type='button' class='secondary' onclick=\"copyField('lanadmin')\">Copy password</button><small>Blank password preserves the existing local access settings. Never expose this device to the Internet.</small><label class='choice'><input type='checkbox' name='landisable' value='1'> Disable local access</label><p id='feedback' aria-live='polite'></p></section><section class='step'><h2>4. Review settings</h2><p id='review'></p><p>Save only when your Wi-Fi, wallet and pool are correct. Your device will restart.</p><button type='submit'>Save &amp; Restart</button></section><div class='row'><button type='button' class='secondary' id='back' onclick='step(-1)'>Back</button><button type='button' id='next' onclick='step(1)'>Continue</button></div></form>");
@@ -933,7 +935,13 @@ paint();
       saved=(prefs.putUShort("port",requestedPort)==sizeof(uint16_t)) && saved;
       saved=(prefs.putString("poolpass",pp)==pp.length()) && saved;
       saved=(prefs.putString("timezone",zone)==zone.length()) && saved;
-      // The boot path creates the persistent ID only for a configured Edison miner.
+      if(saved){
+        if(web.arg("globalstats")=="1"){
+          String gid=prefs.getString("global_id","");
+          if(gid.length()!=32 || strspn(gid.c_str(),"0123456789abcdef")!=32)gid=LanDiagnostics::randomHex();
+          saved=gid.length()==32 && prefs.putString("global_id",gid)==gid.length();
+        }else if(prefs.isKey("global_id"))saved=prefs.remove("global_id");
+      }
       if(saved)saved=LanDiagnostics::configureCredentials(lanAdmin,lanDisable);
       if(!saved) {setupMessage(500,"Settings not fully saved","Storage write failed. Verify settings and try again.");return;}
       setupCsrf="";
@@ -1639,7 +1647,7 @@ bool eraseOwnerSettings() {
   const bool wifiCleared=esp_wifi_restore()==ESP_OK;
   WiFi.mode(WIFI_OFF);
   if(!wifiCleared || !LanDiagnostics::clearOwnerCredentials())return false;
-  const char *keys[]={"ssid","pass","wallet","worker","pool","port","poolpass","timezone","global_id","global_off","dual_off"};
+  const char *keys[]={"ssid","pass","wallet","worker","pool","port","poolpass","timezone","global_id","dual_off"};
   for(const char *key:keys)if(prefs.isKey(key) && !prefs.remove(key))return false;
   return prefs.remove("reset_pending");
 }
@@ -1784,18 +1792,9 @@ void setup() {
   poolPort=prefs.getUShort("port",39333);if(!poolPort)poolPort=39333;
   poolRoute.configure(poolHost.c_str(),poolPort);
   primaryEdison=poolRoute.enabled;
-  // Automatic Edison worker registration. Existing persistent IDs survive OTA.
-  // This is a worker naming convention, not a separate telemetry connection.
-  if(primaryEdison && wallet.length()){
-    String globalId=prefs.getString("global_id","");
-    if(globalId.length()!=32 || strspn(globalId.c_str(),"0123456789abcdef")!=32){
-      globalId=LanDiagnostics::randomHex();
-      if(globalId.length()!=32 || prefs.putString("global_id",globalId)!=globalId.length())globalId="";
-    }
-    // Never advertise an unsaved ID: avoid double-counting after a restart.
-    if(globalId.length()==32 && strspn(globalId.c_str(),"0123456789abcdef")==32)
-      stratumWorker=String("pepewclock-")+globalId+"-v" FW_VERSION;
-  }
+  const String globalId=prefs.getString("global_id","");
+  if(poolHost=="pool.pepepow.net" && poolPort==39333 && globalId.length()==32 && strspn(globalId.c_str(),"0123456789abcdef")==32)
+    stratumWorker=String("pepewclock-")+globalId+"-v" FW_VERSION;
   SerialTrace::event("WORKER_ID\tconfigured=%s\tpool=%s",worker.c_str(),stratumWorker.c_str());
   poolPassword=prefs.getString("poolpass","x");if(!poolPassword.length())poolPassword="x";
   priceLock=xSemaphoreCreateMutex();
