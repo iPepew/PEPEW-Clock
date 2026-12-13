@@ -12,7 +12,12 @@ assert 'SINGLE_AUTO_FALLBACK' in s and 'dualMiningEnabled.store(false); // quies
 assert 'dualRetire.store(true)' in s and 'heap_caps_free(context);dualRetired.store(true)' in s
 assert 'MATRIX_CACHE' in s and 'pow_prepare_cached' in s
 assert 'web.arg("globalstats")=="1"' in s and 'prefs.remove("global_id")' in s
-assert 'poolHost=="pool.pepepow.net" && poolPort==39333 && globalId.length()==32' in s
+assert 'prefs.putBool("global_off",!enabled)==sizeof(bool)' in s
+assert 'if(primaryEdison && wallet.length() && !prefs.getBool("global_off",false))' in s
+assert 'prefs.putString("global_id",globalId)!=globalId.length())globalId="";' in s
+assert '"global_id","global_off","dual_off"' in s
+assert 'if(!prefs.getBool("global_off",false))h+=F(" checked");' in s
+assert s.index('prefs.putString("global_id",globalId)') < s.index('stratumWorker=String("pepewclock-")+globalId')
 assert 'stratumWorker=worker+"-v" FW_VERSION;' in s
 assert 'pepewclock-' in s and 'core0_hashes' in lan and 'core1_hashes' in lan
-print('1.6.6 experiment / opt-in source contracts PASS')
+print('Dual Core and default-on Global Network source contracts PASS')

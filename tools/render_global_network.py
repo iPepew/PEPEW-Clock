@@ -27,7 +27,7 @@ def render(sample, history):
     svg=f'''<svg xmlns="http://www.w3.org/2000/svg" width="680" height="236" viewBox="0 0 680 236">
 <rect width="680" height="236" rx="15" fill="#172438"/>
 <text x="24" y="34" fill="#b9fa57" font-family="Arial,sans-serif" font-size="22" font-weight="bold">PEPEW CLOCK · Global Network</text>
-<text x="24" y="58" fill="#b6c8d9" font-family="Arial,sans-serif" font-size="12">Edison PPLNS · voluntary tagged workers · daily snapshot</text>
+<text x="24" y="58" fill="#b6c8d9" font-family="Arial,sans-serif" font-size="12">Edison PPLNS · tagged devices · daily snapshot</text>
 <rect x="24" y="76" width="304" height="80" rx="10" fill="#101b2b"/><rect x="352" y="76" width="304" height="80" rx="10" fill="#101b2b"/>
 <g font-family="Arial,sans-serif"><g fill="#b6c8d9" font-size="13"><text x="38" y="99">Active in pool snapshot</text><text x="366" y="99">Estimated pool hashrate</text></g><g fill="#b9fa57" font-weight="bold" font-size="27"><text x="38" y="136">{count:,}</text><text x="366" y="136">{rate_text}</text></g>
 <text x="24" y="178" fill="#edf4ff" font-size="13">{version_text}</text>
