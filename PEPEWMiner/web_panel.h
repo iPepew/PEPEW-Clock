@@ -31,7 +31,8 @@ async function refresh(){
   if(response.status===401){location.replace('/login');return;}
   if(!response.ok)throw Error('HTTP '+response.status);
   const s=await response.json();
-  set('poolrate',Number(s.pool_mhs).toFixed(3)+' MH/s');
+  set('poolrate',s.pool_estimate_valid===false?'--':Number(s.pool_mhs).toFixed(3)+' MH/s');
+  set('active-pool',s.active_pool===1?'Foztor (reserve)':'Configured primary');
   set('physicalrate',Number(s.local_hps).toFixed(2)+' H/s');
   set('shares',s.accepted+' / '+s.rejected);set('uptime',uptime(s.uptime_s));
   const running=s.pool_connected&&s.authorized&&s.active;
