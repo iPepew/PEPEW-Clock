@@ -595,19 +595,20 @@ void drawPick(int frame,bool moving) {
 void drawRate(bool force=false) {
   const bool estimated=pepewUsePoolEstimate(verifiedPoolEstimate(),online&&authorized&&active,poolRateMhs,poolRateWindowMs);
   const double rate=estimated?poolRateMhs:(isfinite(realRate)&&realRate>=0?realRate:0.0);
-  const char *name=poolRoute.route?"Foztor":(primaryEdison?"Edison":"Primary");
+  const char *name=(poolRoute.route||poolHost==reserveHost)?"Foztor":(primaryEdison?"Edison":"Primary");
+  const bool live=online&&authorized&&active;
   const char *unit=estimated?" MH/s":" H/s";
   char shown[16],key[32];
   if(rate>=100000.0)snprintf(shown,sizeof(shown),"%.1e",rate);
   else if(rate>=1000.0)snprintf(shown,sizeof(shown),"%.0f",rate);
   else snprintf(shown,sizeof(shown),"%.2f",rate);
-  snprintf(key,sizeof(key),"%s%s%s",shown,unit,name);
+  snprintf(key,sizeof(key),"%s%s%s%d",shown,unit,name,(int)live);
   if(!force && strcmp(key,lastRateShown)==0) return;
   snprintf(lastRateShown,sizeof(lastRateShown),"%s",key);
   tft.fillRect(45,156,113,29,BLACK);
   tft.setTextSize(strlen(shown)>6?1:2);tft.setTextColor(CYAN);tft.setCursor(45,157);
   tft.print(shown);tft.setTextSize(1);tft.print(unit);
-  tft.setCursor(45,176);tft.setTextColor(WHITE);tft.print(name);tft.print(online&&authorized&&active?"":" offline");
+  tft.setCursor(45,176);tft.setTextColor(WHITE);tft.print(name);tft.print(live?"":" offline");
 }
 void drawShares(bool force=false) {
   if(force || lastDisplayA!=accepted) {
@@ -1052,6 +1053,7 @@ void drop(const char *reason) {
     else if(strstr(reason,"setup")||strstr(reason,"Setup")||!strcmp(reason,"Wi-Fi recovery"))detail=LanDiagnostics::DISC_SETUP;
     else if(!strcmp(reason,"OTA firmware transfer"))detail=LanDiagnostics::DISC_OTA;
     else if(!strcmp(reason,"Factory Reset"))detail=LanDiagnostics::DISC_RESET;
+    else if(!strcmp(reason,"Stratum low difficulty quarantine"))detail=LanDiagnostics::DISC_LOW_DIFF;
     else if(strstr(reason,"JSON")||strstr(reason,"difficulty")||strstr(reason,"subscribe")||strstr(reason,"authorize")||strstr(reason,"subscription"))detail=LanDiagnostics::DISC_PROTOCOL;
     // Observe the existing client buffer only at a failure boundary.
     const uint32_t kernel=pool.kernelPending(),cached=pool.cached();
@@ -1059,6 +1061,8 @@ void drop(const char *reason) {
     uint32_t probeError=0;const uint32_t socketError=pool.closingError(probeError);
     LanDiagnostics::recordEvent(LanDiagnostics::EV_TCP_ERROR,0,activeGeneration(),socketError,0,255,1,probeError,pool.hasFd()?1:0);
     LanDiagnostics::recordEvent(LanDiagnostics::EV_RX_STATE,0,activeGeneration(),cached,0,255,2,line.length(),millis()-lastRx);
+    LanDiagnostics::recordEvent(LanDiagnostics::EV_SESSION_RX,0,activeGeneration(),pool.calls(),0,255,0,pool.dataCalls(),pool.emptyCalls());
+    LanDiagnostics::recordEvent(LanDiagnostics::EV_SESSION_AGE,0,activeGeneration(),millis()-sessionConnectedAt,jobDiff,255,detail,routeFirstAckAt?routeFirstAckAt-sessionConnectedAt:0xffffffffU,rejectQuarantines);
     LanDiagnostics::recordEvent(LanDiagnostics::EV_DISCONNECT,0,activeGeneration(),pendingCount,jobDiff,255,detail,rxSessionFrames,rxSessionBytes);
   }
   SerialTrace::event("DISCONNECT\treason=%s\tA=%lu\tR=%lu\tsent=%lu",
@@ -1145,9 +1149,10 @@ void clearOutstanding(int i) {
 }
 static bool checkRejectGuard(bool positive,PepewReject rejection){
   const uint8_t streak=rejectGuard.outcome(!positive&&rejection==POOL_REJECT_LOW_DIFF);
-  if(streak==3)SerialTrace::event("LOW_DIFF_WARNING\\tstreak=3");
+  if(streak==3){SerialTrace::event("LOW_DIFF_WARNING\tstreak=3");LanDiagnostics::recordEvent(LanDiagnostics::EV_REJECT_GUARD,0,activeGeneration(),streak,jobDiff,255,1);}
   if(streak>=5){
-    SerialTrace::event("LOW_DIFF_QUARANTINE\\tstreak=%u",(unsigned)streak);
+    SerialTrace::event("LOW_DIFF_QUARANTINE\tstreak=%u",(unsigned)streak);
+    LanDiagnostics::recordEvent(LanDiagnostics::EV_REJECT_GUARD,0,activeGeneration(),streak,jobDiff,255,2);
     drop("Stratum low difficulty quarantine");return true;
   }
   return false;
@@ -1602,7 +1607,7 @@ void publishLanSnapshot() {
   if(previousCoreSample&&coreDt){coreRate[0]=(double)(s.core0_hashes-previousCoreHashes[0])*1000.0/coreDt;coreRate[1]=(double)(s.core1_hashes-previousCoreHashes[1])*1000.0/coreDt;}
   previousCoreSample=now;previousCoreHashes[0]=s.core0_hashes;previousCoreHashes[1]=s.core1_hashes;
   s.core0_hps=coreRate[0];s.core1_hps=coreRate[1];s.core0_accepted=coreAccepted[0];s.core1_accepted=coreAccepted[1];
-  s.late_resolved=lateResolved;s.tx_lost_candidates=txLostCandidates;s.inflight_limit=pacingAuto?autoPace.window:2U;
+  s.late_resolved=lateResolved;s.tx_lost_candidates=txLostCandidates;s.inflight_limit=verifiedPoolEstimate()?(pacingAuto?autoPace.window:2U):1U;
   s.queue_age_count=queueAgeCount;s.queue_age_max_ms=queueAgeMaxMs;s.queue_age_sum_ms=queueAgeSumMs;
   s.stale_clean=staleReasons[STALE_CLEAN];s.stale_session=staleReasons[STALE_SESSION];s.stale_evicted=staleReasons[STALE_EVICTED];s.stale_reused=staleReasons[STALE_REUSED];s.stale_invalid=staleReasons[STALE_INVALID];s.stale_unknown=staleReasons[STALE_UNKNOWN];
   s.ack_min_ms=ackHistogram.minMs();s.ack_max_ms=ackHistogram.maxMs();s.ack_p95_upper_ms=ackHistogram.percentileUpper(95);s.ack_p99_upper_ms=ackHistogram.percentileUpper(99);
