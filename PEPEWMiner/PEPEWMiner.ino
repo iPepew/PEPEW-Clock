@@ -154,6 +154,8 @@ uint32_t submittedShares=0;
 uint32_t discardedInflight=0, unmatchedAcks=0, rxByteCount=0, rxFrameCount=0;
 uint32_t lastRxByteAt=0, lastRxFrameAt=0, notifyClean=0, notifyKeep=0;
 static uint32_t rxSessionBytes=0,rxSessionFrames=0,rxBudgetHits=0,rxReadErrors=0,txFrames=0,txBytes=0,txMaxMs=0;
+static uint32_t rxSessionAckFrames=0,rxSessionNotifyFrames=0,rxSessionDiffFrames=0,txSessionSubmitFrames=0;
+static uint8_t rxSessionLastKind=0;
 static uint32_t loopMaxGap=0,runPoolMaxMs=0,flushMaxMs=0,loopSlowCount=0,sampleMissed=0;
 static uint32_t lastMiningLoopAt=0;
 static uint32_t rxBufferedAtTimeout=0,rxPartialAtTimeout=0;
@@ -1064,6 +1066,8 @@ void drop(const char *reason) {
     LanDiagnostics::recordEvent(LanDiagnostics::EV_RX_STATE,0,activeGeneration(),cached,0,255,2,line.length(),millis()-lastRx);
     LanDiagnostics::recordEvent(LanDiagnostics::EV_SESSION_RX,0,activeGeneration(),pool.calls(),0,255,0,pool.dataCalls(),pool.emptyCalls());
     LanDiagnostics::recordEvent(LanDiagnostics::EV_SESSION_AGE,0,activeGeneration(),millis()-sessionConnectedAt,jobDiff,255,detail,routeFirstAckAt?routeFirstAckAt-sessionConnectedAt:0xffffffffU,rejectQuarantines);
+    // Compact counters remain meaningful even if early RX_FRAME events are overwritten.
+    LanDiagnostics::recordEvent(LanDiagnostics::EV_SESSION_FLOW,rxSessionAckFrames,rxSessionNotifyFrames,txSessionSubmitFrames,0,255,pool.direct()?1:0,rxSessionDiffFrames,rxSessionLastKind);
     LanDiagnostics::recordEvent(LanDiagnostics::EV_DISCONNECT,0,activeGeneration(),pendingCount,jobDiff,255,detail,rxSessionFrames,rxSessionBytes);
   }
   SerialTrace::event("DISCONNECT\treason=%s\tA=%lu\tR=%lu\tsent=%lu",
@@ -1160,6 +1164,16 @@ static bool checkRejectGuard(bool positive,PepewReject rejection){
   }
   return false;
 }
+// Encode wire shape and numeric error only; never export untrusted server text.
+static uint32_t ackErrorCode(const cJSON *err){
+  const cJSON *code=cJSON_IsArray(err)?cJSON_GetArrayItem(err,0):(cJSON_IsObject(err)?cJSON_GetObjectItem(err,"code"):nullptr);
+  return cJSON_IsNumber(code)?uint32_t(int32_t(code->valueint)):0U;
+}
+static uint32_t ackWireShape(const cJSON *res,const cJSON *err){
+  const uint32_t resultKind=!res?0U:(cJSON_IsTrue(res)?1U:(cJSON_IsFalse(res)?2U:(cJSON_IsNull(res)?3U:4U)));
+  const uint32_t errorKind=!err?0U:(cJSON_IsNull(err)?1U:(cJSON_IsArray(err)?2U:(cJSON_IsObject(err)?3U:(cJSON_IsString(err)?4U:5U))));
+  return resultKind|(errorKind<<4);
+}
 void message(cJSON *root) {
   cJSON *res=cJSON_GetObjectItem(root,"result"),*err=cJSON_GetObjectItem(root,"error");
   cJSON *params=cJSON_GetObjectItem(root,"params");
@@ -1220,7 +1234,7 @@ void message(cJSON *root) {
       outstanding[index].wireDiff,(unsigned long)accepted,(unsigned long)rejected);
     uint32_t elapsed=millis()-outstanding[index].sentAt;
     totalAckLagMs+=elapsed;shareAckCount++;ackHistogram.record(elapsed);
-    LanDiagnostics::recordEvent(LanDiagnostics::EV_ACK,(uint32_t)id,0,elapsed,outstanding[index].wireDiff,outstanding[index].core,positive?0:uint8_t(rejection)+1);
+    LanDiagnostics::recordEvent(LanDiagnostics::EV_ACK,(uint32_t)id,0,elapsed,outstanding[index].wireDiff,outstanding[index].core,positive?0:uint8_t(rejection)+1,ackErrorCode(err),ackWireShape(res,err));
     SerialTrace::event("ACK_LATENCY\tid=%lu\tms=%lu",
       (unsigned long)id,(unsigned long)elapsed);
     clearOutstanding(index);consecutiveReplyTimeouts=0;lastMatchedAckAt=millis();
@@ -1253,7 +1267,7 @@ void message(cJSON *root) {
         lateRejection=rejection;++rejectReasons[rejection];eventDetail=uint8_t(rejection)+1;if(pacingAuto&&rejection==POOL_REJECT_RATE_LIMIT)autoPace.limited(submitMinGapMs,pacingCeilMs);
       }
       const uint32_t elapsed=millis()-late.sentAt;++shareAckCount;totalAckLagMs+=elapsed;ackHistogram.record(elapsed);
-      LanDiagnostics::recordEvent(LanDiagnostics::EV_LATE_ACK,(uint32_t)id,0,elapsed,late.wireDiff,late.core,eventDetail);
+      LanDiagnostics::recordEvent(LanDiagnostics::EV_LATE_ACK,(uint32_t)id,0,elapsed,late.wireDiff,late.core,eventDetail,ackErrorCode(err),ackWireShape(res,err));
       SerialTrace::event("LATE_ACK\tid=%lu\tok=%u",(unsigned long)id,(unsigned)(ok&&cJSON_IsTrue(res)));checkRejectGuard(ok&&cJSON_IsTrue(res),lateRejection);return;
     }
     unmatchedAcks++;LanDiagnostics::recordEvent(LanDiagnostics::EV_UNMATCHED_ACK,(uint32_t)id,0,0,0,255,(ok&&cJSON_IsTrue(res))?0:1);
@@ -1274,7 +1288,8 @@ void runPool() {
     if(!pool.connect(poolRoute.route?reserveHost:poolHost.c_str(),poolRoute.route?reservePort:poolPort,2500)) {drop("Pool unreachable");return;}
     online=true;rejectGuard.reset();++lanPoolConnections;routeFirstAckAt=0;lastRx=millis();sessionConnectedAt=lastRx;note("Subscribing");
     rxSessionBytes=rxSessionFrames=0;lastRxByteAt=lastRxFrameAt=0;
-    LanDiagnostics::recordEvent(LanDiagnostics::EV_CONNECT,0,0,lanPoolConnections,0,255,pool.direct()?1:0);
+    rxSessionAckFrames=rxSessionNotifyFrames=rxSessionDiffFrames=txSessionSubmitFrames=0;rxSessionLastKind=0;
+    LanDiagnostics::recordEvent(LanDiagnostics::EV_CONNECT,0,0,lanPoolConnections,0,255,pool.direct()?1:0,submitMinGapMs,verifiedPoolEstimate()?(pacingAuto?autoPace.window:2U):1U);
     SerialTrace::event("CONNECT\tworker=%s\thost=%s\tport=%u",activeWorker().c_str(),poolRoute.route?reserveHost:poolHost.c_str(),(unsigned)(poolRoute.route?reservePort:poolPort));
     if(!request(1,"mining.subscribe",{"PEPEW-Clock/" FW_VERSION}))drop("Stratum subscribe TX failed");return;
   }
@@ -1308,6 +1323,8 @@ void runPool() {
       const double rawId=cJSON_GetNumberValue(cJSON_GetObjectItem(doc,"id"));
       const uint32_t frameId=rawId>=1&&rawId<=2000000000.0&&rawId==floor(rawId)?uint32_t(rawId):0;
       const uint8_t frameKind=method?(!strcmp(method,"mining.notify")?4:(!strcmp(method,"mining.set_difficulty")?5:(!strcmp(method,"mining.set_extranonce")?6:7))):(frameId==1?1:(frameId==2?2:(frameId>=3?3:0)));
+      rxSessionLastKind=frameKind;
+      if(frameKind==3)++rxSessionAckFrames;else if(frameKind==4)++rxSessionNotifyFrames;else if(frameKind==5)++rxSessionDiffFrames;
       LanDiagnostics::recordEvent(LanDiagnostics::EV_RX_FRAME,frameId,activeGeneration(),frameLength,0,255,frameKind,rxSessionFrames,rxSessionBytes);
       message(doc);cJSON_Delete(doc);
       if(!online)return;
@@ -1400,7 +1417,7 @@ void flushFoundShares() {
     if(!request(id,"mining.submit",{wallet+"."+activeWorker(),String(original->id),String(original->extra2),String(original->ntime),hex})){
       ++txLostCandidates;LanDiagnostics::recordEvent(LanDiagnostics::EV_TX_LOST,id,candidate.generation,millis()-candidate.foundAt,original->wireDiff,candidate.core,0);drop("Stratum submit TX failed");return;
     }
-    ++submittedShares;++routeSubmitted[poolRoute.route];
+    ++submittedShares;++routeSubmitted[poolRoute.route];++txSessionSubmitFrames;
     const uint32_t age=millis()-candidate.foundAt;queueAgeSumMs+=age;++queueAgeCount;
     if(age>queueAgeMaxMs)queueAgeMaxMs=age;
     if(!addOutstanding(id,millis(),original->wireDiff,candidate.core)){++discardedInflight;drop("Share ledger capacity error");return;}
