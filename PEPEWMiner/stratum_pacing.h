@@ -19,6 +19,7 @@ struct PepewAutoPace {
   // Retain outcome batches and route-specific backoff across sessions.
   // A new connection is not proof of recovery; require ACKs in one session.
   void sessionReset(){recoverySuccess=0;}
+  void interruptRecovery(){recoverySuccess=0;}
   void feedback(uint32_t &gap,bool backlog,uint8_t outcome,uint32_t latency){
     ++observed;
     if(outcome==0){++accepted;if(latency>1500U)++slow;}

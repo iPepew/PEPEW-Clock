@@ -16,3 +16,7 @@ Scope approved in issue #24: concentrate on Edison ACK + NOTIFY ~= 10 and share 
 
 ## Acceptance
 Issue #24: sustained live session, disappearance of the repeated ten-frame pattern, reduction in session stale/reconnects and improved accepted work per time, no loss of physical throughput or OTA/security regression. A compile or host test alone cannot establish live success.
+
+## Development stage 2
+- First CI compiled successfully, then failed the legacy pacing expectation (accelerate with 25% timeouts). Regression now requires holding pace under that loss rate and checks clean-batch acceleration and explicit rate-limit recovery separately. Low-difficulty and late negative replies interrupt recovery streak.
+- Controlled automatic RX fallback on primary Edison AUTO only: after two natural ACK-silent disconnects at identical capped 5000 ms / one in-flight settings, the next socket uses the alternate reader. Two further comparable failures switch back; 24 positive replies in a session clear the failure count. No healthy socket is disconnected for the experiment, no reader changes on an open socket, compile-time legacy override stays intact. CONNECT/SESSION_FLOW record the selected reader. This is diagnostic recovery, not proof of root cause. Full CI and field verification required.

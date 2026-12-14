@@ -23,11 +23,15 @@ int main(){
  for(unsigned batch=0;batch<6;++batch){
    for(unsigned k=0;k<3;++k){p.positive(gap,true,640);p.positive(gap,true,640);p.positive(gap,true,640);p.timeout(gap,true);}
  }
+ // A 25% timeout rate must not trigger acceleration.
+ assert(gap==1200&&p.window==4);
+ // Clean batches with backlog still accelerate, with the original bounds.
+ for(unsigned i=0;i<72;++i)p.positive(gap,true,640);
  assert(gap==500&&p.window==8);
  for(unsigned i=0;i<12;i++)p.timeout(gap,true);assert(gap==900&&p.window==7);
  for(unsigned i=0;i<120;i++)p.timeout(gap,true);assert(gap==2500&&p.window==2);
- p.limited(gap,5000);assert(gap==5000&&p.window==2);
- p.sessionReset();assert(gap==5000&&p.window==2);
+ p.limited(gap,5000);assert(gap==5000&&p.window==1&&p.recovering);
+ p.sessionReset();assert(gap==5000&&p.window==1&&p.recovering);
  assert(pepewRateLimitText("Too Many Requests")&&!pepewRateLimitText("stale share"));
  p.reset();assert(p.window==4);
  puts("Stratum job retention, bounded late ACK and adaptive pacing PASS");

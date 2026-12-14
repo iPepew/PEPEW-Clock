@@ -14,5 +14,17 @@ int main(){
  assert(!pepewAutoAckStalled(90999,1000,0,8));
  assert(!pepewAutoAckStalled(100000,0,0,20));
  assert(pepewAutoAckStalled(100000,0xfffff000U,0xfffffff0U,8));
- std::puts("Stratum manual and sustained AUTO recovery PASS");
+ PepewRxProbe probe;
+ assert(probe.preferDirect&&!probe.silent(false));
+ assert(!probe.silent(true)&&probe.preferDirect);
+ probe.sessionReset();
+ for(int i=0;i<9;++i)probe.positive();
+ probe.interrupt();assert(probe.silent(true)&&!probe.preferDirect);
+ // At equal pacing, two failures on legacy return to direct.
+ assert(!probe.silent(true));assert(probe.silent(true)&&probe.preferDirect);
+ assert(!probe.silent(true));
+ for(int i=0;i<24;++i)probe.positive();
+ assert(probe.cappedStalls==0&&!probe.silent(true)&&probe.preferDirect);
+ assert(!probe.silent(false)&&probe.cappedStalls==0);
+ std::puts("Stratum manual and sustained AUTO recovery and RX probe PASS");
 }

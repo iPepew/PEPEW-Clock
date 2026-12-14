@@ -122,6 +122,7 @@ uint32_t retryAt=0, lastRx=0, sessionConnectedAt=0;
 struct OutstandingShare { uint32_t id; uint32_t sentAt; double wireDiff; uint8_t core; };
 static const uint8_t MAX_OUTSTANDING_SHARES = PepewAutoPace::MAX_WINDOW;
 static PepewAutoPace autoPace;
+static PepewRxProbe edisonRxProbe;
 static PepewAutoPace routePace[2];
 static uint32_t routeGap[2]={1200U,1200U};
 static PepewJobLedger submitJobs;
@@ -1238,6 +1239,7 @@ void message(cJSON *root) {
     SerialTrace::event("ACK_LATENCY\tid=%lu\tms=%lu",
       (unsigned long)id,(unsigned long)elapsed);
     clearOutstanding(index);consecutiveReplyTimeouts=0;lastMatchedAckAt=millis();
+    if(verifiedPoolEstimate()){if(positive)edisonRxProbe.positive();else edisonRxProbe.interrupt();}
     if(positive&&!routeFirstAckAt){routeFirstAckAt=millis();LanDiagnostics::recordEvent(LanDiagnostics::EV_POOL_FIRST_ACK,(uint32_t)id,activeGeneration(),routeFirstAckAt-sessionConnectedAt,0,255,0,routeFirstAckAt-poolRoute.selectedAt,0);}
     if(checkRejectGuard(positive,rejection))return;
     // AUTO evaluates a bounded batch of responses, not a single lost ACK.
@@ -1246,6 +1248,7 @@ void message(cJSON *root) {
       if(ok&&cJSON_IsTrue(res))autoPace.positive(submitMinGapMs,backlog,elapsed);
       else if(rejection==POOL_REJECT_RATE_LIMIT)autoPace.limited(submitMinGapMs,pacingCeilMs);
       else if(rejection!=POOL_REJECT_LOW_DIFF)autoPace.reject(submitMinGapMs,backlog);
+      else autoPace.interruptRecovery();
     }else if(!(ok&&cJSON_IsTrue(res)))replySuccessStreak=0;
     else if(++replySuccessStreak>=4) {
       replySuccessStreak=0;
@@ -1264,6 +1267,8 @@ void message(cJSON *root) {
       }else{
         ++rejected;++routeRejected[poolRoute.route];rejectedWireDiffSum+=late.wireDiff;
         const PepewReject rejection=pepewClassifyReject(cJSON_IsNumber(cJSON_GetArrayItem(err,0))?cJSON_GetArrayItem(err,0)->valueint:0,cJSON_IsArray(err)?item(err,1).c_str():nullptr);
+        if(pacingAuto)autoPace.interruptRecovery();
+        if(verifiedPoolEstimate())edisonRxProbe.interrupt();
         lateRejection=rejection;++rejectReasons[rejection];eventDetail=uint8_t(rejection)+1;if(pacingAuto&&rejection==POOL_REJECT_RATE_LIMIT)autoPace.limited(submitMinGapMs,pacingCeilMs);
       }
       const uint32_t elapsed=millis()-late.sentAt;++shareAckCount;totalAckLagMs+=elapsed;ackHistogram.record(elapsed);
@@ -1285,10 +1290,12 @@ void runPool() {
   }
   if(!online) {
     if((int32_t)(millis()-retryAt)<0) return;
-    if(!pool.connect(poolRoute.route?reserveHost:poolHost.c_str(),poolRoute.route?reservePort:poolPort,2500)) {drop("Pool unreachable");return;}
+    const bool directProbe=!verifiedPoolEstimate()||!pacingAuto||edisonRxProbe.preferDirect;
+    if(!pool.connect(poolRoute.route?reserveHost:poolHost.c_str(),poolRoute.route?reservePort:poolPort,2500,directProbe)) {drop("Pool unreachable");return;}
     online=true;rejectGuard.reset();++lanPoolConnections;routeFirstAckAt=0;lastRx=millis();sessionConnectedAt=lastRx;note("Subscribing");
     rxSessionBytes=rxSessionFrames=0;lastRxByteAt=lastRxFrameAt=0;
     rxSessionAckFrames=rxSessionNotifyFrames=rxSessionDiffFrames=txSessionSubmitFrames=0;rxSessionLastKind=0;
+    if(verifiedPoolEstimate())edisonRxProbe.sessionReset();
     LanDiagnostics::recordEvent(LanDiagnostics::EV_CONNECT,0,0,lanPoolConnections,0,255,pool.direct()?1:0,submitMinGapMs,verifiedPoolEstimate()?(pacingAuto?autoPace.window:2U):1U);
     SerialTrace::event("CONNECT\tworker=%s\thost=%s\tport=%u",activeWorker().c_str(),poolRoute.route?reserveHost:poolHost.c_str(),(unsigned)(poolRoute.route?reservePort:poolPort));
     if(!request(1,"mining.subscribe",{"PEPEW-Clock/" FW_VERSION}))drop("Stratum subscribe TX failed");return;
@@ -1351,6 +1358,7 @@ void runPool() {
         (unsigned long)(millis()-lastRx),(unsigned)pendingCount,
         (unsigned)pool.connected(),WiFi.RSSI());
       shareReplyTimeouts++;++routeTimeout[poolRoute.route];consecutiveReplyTimeouts++;replySuccessStreak=0;
+      if(verifiedPoolEstimate())edisonRxProbe.interrupt();
       if(pacingAuto)autoPace.timeout(submitMinGapMs,shareQueue&&uxQueueMessagesWaiting(shareQueue)>0);
       else submitMinGapMs=std::min(pacingCeilMs,submitMinGapMs+750U);
       clearOutstanding(i);
@@ -1371,7 +1379,12 @@ void runPool() {
   if(ackSilent) {
     SerialTrace::event("POOL_STALL\treason=ACK_TIMEOUT_NO_RX rxAgeMs=%lu pending=%u",
       (unsigned long)(millis()-lastRx),(unsigned)pendingCount);
-    if(pacingAuto)autoPace.stalled(submitMinGapMs);
+    if(pacingAuto){
+      // Compare transports only after repeated stalls at identical gap/window.
+      if(verifiedPoolEstimate()&&PepewStratumTransport::defaultDirect())
+        edisonRxProbe.silent(autoPace.recovering&&submitMinGapMs==PepewAutoPace::RECOVERY_CAP&&autoPace.window==1);
+      autoPace.stalled(submitMinGapMs);
+    }
     drop("Stratum silent after share ACK timeout");return;
   }
   if(pacingAuto){

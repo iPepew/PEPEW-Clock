@@ -22,6 +22,8 @@ int main(){
   }
   // Recovery must not be inferred from repeated short connections.
   for(int i=0;i<23;++i)p.positive(gap,true,650);
+  p.interruptRecovery();assert(p.recovering&&p.recoverySuccess==0);
+  for(int i=0;i<23;++i)p.positive(gap,true,650);
   assert(p.recovering&&gap==5000);
   p.positive(gap,true,650);
   assert(!p.recovering&&p.window==2&&gap==5000);

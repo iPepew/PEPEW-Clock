@@ -11,15 +11,19 @@ class PepewStratumTransport {
   PepewStratumRxBuffer rx;
   uint32_t lastEmptyPoll=0;
   bool emptyPolled=false;
+  bool useDirect=defaultDirect();
  public:
-  static constexpr bool direct(){
+  static constexpr bool defaultDirect(){
 #ifdef PEPEW_STRATUM_LEGACY_RX
     return false;
 #else
     return true;
 #endif
   }
-  bool connect(const char *host,uint16_t port,int32_t timeout){
+  bool direct()const{return useDirect;}
+  bool connect(const char *host,uint16_t port,int32_t timeout,bool preferDirect=defaultDirect()){
+    // Mode is immutable for this socket's lifetime. Never mix readers.
+    useDirect=defaultDirect()&&preferDirect;
     rx.reset();emptyPolled=false;
     return owner.connect(host,port,timeout);
   }

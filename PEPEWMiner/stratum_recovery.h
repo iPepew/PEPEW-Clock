@@ -14,3 +14,22 @@ static inline bool pepewAutoAckStalled(uint32_t now,uint32_t firstSubmit,uint32_
   const uint32_t anchor=lastAck?lastAck:firstSubmit;
   return uint32_t(now-anchor)>=90000U;
 }
+
+// Controlled fallback experiment: only natural ACK-silent reconnects at the
+// same capped pacing profile count. No forced reconnect of a healthy socket.
+struct PepewRxProbe {
+  bool preferDirect=true;
+  uint8_t cappedStalls=0,positiveRun=0;
+  void sessionReset(){positiveRun=0;}
+  void interrupt(){positiveRun=0;}
+  void positive(){
+    if(positiveRun<24)++positiveRun;
+    if(positiveRun>=24)cappedStalls=0;
+  }
+  bool silent(bool capped){
+    positiveRun=0;
+    if(!capped){cappedStalls=0;return false;}
+    if(++cappedStalls<2)return false;
+    cappedStalls=0;preferDirect=!preferDirect;return true;
+  }
+};
