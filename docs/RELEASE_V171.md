@@ -1,6 +1,6 @@
 # PEPEW Clock 1.7.1 — Stratum Stability & Share Recovery (development, not released)
 
-Scope approved in issue #24: concentrate on Edison ACK + NOTIFY ~= 10 and share loss. Global Network (#23), UI, new pools and HooHash math are deferred. No USB/manual mode changes by the owner. Stable v1.7.0 and signed manifest unchanged. The version string remains 1.7.0 during development; this is not an OTA candidate yet.
+Scope approved in issue #24: concentrate on Edison ACK + NOTIFY ~= 10 and share loss. Global Network (#23), UI, new pools and HooHash math are deferred. No USB/manual mode changes by the owner. Stable v1.7.0 and signed manifest unchanged. Development candidate now identifies as 1.7.1; not a signed stable OTA release.
 
 ## Evidence (v1.7.0 field log)
 - 245/251 fully recorded sessions contain exactly 10 share-response frames + NOTIFY; one session reached 11. Total JSON frames, received bytes and successful recv calls vary; last frame types: 207 share response, 31 notify, 13 difficulty. Not a fixed ten-packet or ten-byte-buffer boundary.
@@ -20,3 +20,8 @@ Issue #24: sustained live session, disappearance of the repeated ten-frame patte
 ## Development stage 2
 - First CI compiled successfully, then failed the legacy pacing expectation (accelerate with 25% timeouts). Regression now requires holding pace under that loss rate and checks clean-batch acceleration and explicit rate-limit recovery separately. Low-difficulty and late negative replies interrupt recovery streak.
 - Controlled automatic RX fallback on primary Edison AUTO only: after two natural ACK-silent disconnects at identical capped 5000 ms / one in-flight settings, the next socket uses the alternate reader. Two further comparable failures switch back; 24 positive replies in a session clear the failure count. No healthy socket is disconnected for the experiment, no reader changes on an open socket, compile-time legacy override stays intact. CONNECT/SESSION_FLOW record the selected reader. This is diagnostic recovery, not proof of root cause. Full CI and field verification required.
+
+## Candidate preparation
+- Commit ab58e575 passed local C++ job/late ACK, recovery/RX selection, short-session replay and synthetic Stratum model tests (source blob hashes checked). Full GitHub development validation run 49270047948 succeeded; unsigned artifact was produced for that earlier commit with version string 1.7.0. Version identifiers synchronized to 1.7.1 in the subsequent candidate commit, requiring its own CI result. No stable manifest or release approval changes.
+- Reanalysis of the original NDJSON: among 245 sessions with exactly ten share-response + NOTIFY frames, 177 sent four more SUBMIT requests after the last RX frame, 65 sent three, and three sent two. Median time from last RX to disconnect was 12002 ms. This confirms outgoing application submissions continued and recovery was triggered after silence, not a ten-submit limit. It does not establish server receipt or identify the fault location.
+- Existing v1.7.0 firmware accepts only the signed stable manifest at main/ota/stable.json. The development artifact is unsigned and is not an installable OTA for existing devices. No hardware verification has been performed; stable publication still requires an explicit release decision and field validation plan.

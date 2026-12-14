@@ -1,4 +1,4 @@
-// PEPEW Clock 1.6.6 development candidate — ESP32-S3 N16R8 + 2.8" ILI9341 320x240
+// PEPEW Clock 1.7.1 development candidate — ESP32-S3 N16R8 + 2.8" ILI9341 320x240
 // Based on the PEPEW Miner v1.2 working Stratum/HooHash experimental source.
 // GPL-3.0-or-later. Preserve existing license notices; release via signed OTA only.
 #include <Arduino.h>
@@ -49,7 +49,7 @@
 #include <ctype.h>
 #include <atomic>
 
-#define FW_VERSION "1.7.0"
+#define FW_VERSION "1.7.1"
 #define PEPEW_BENCHMARK_BUILD FW_VERSION
 // The WORKING wiring verified with v1.4.x. DO NOT use the old v1.2 ZIP pin order.
 #define TFT_CS   10
