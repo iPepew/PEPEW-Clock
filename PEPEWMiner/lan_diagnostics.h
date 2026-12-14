@@ -59,7 +59,7 @@ struct Snapshot {
 static QueueHandle_t snapshots=nullptr;
 static SemaphoreHandle_t historyLock=nullptr;
 static PepewHistory<Snapshot> history;
-enum EventKind : uint8_t {EV_CONNECT=1,EV_NOTIFY,EV_SUBMIT,EV_ACK,EV_TIMEOUT,EV_LATE_ACK,EV_UNMATCHED_ACK,EV_DISCONNECT,EV_TX_LOST,EV_RX_FRAME,EV_TX_FRAME,EV_RX_STATE,EV_PACE,EV_LOOP_SLOW,EV_TCP_STATE,EV_TCP_ERROR,EV_POOL_SWITCH,EV_POOL_FIRST_ACK,EV_REJECT_GUARD,EV_SESSION_RX,EV_SESSION_AGE};
+enum EventKind : uint8_t {EV_CONNECT=1,EV_NOTIFY,EV_SUBMIT,EV_ACK,EV_TIMEOUT,EV_LATE_ACK,EV_UNMATCHED_ACK,EV_DISCONNECT,EV_TX_LOST,EV_RX_FRAME,EV_TX_FRAME,EV_RX_STATE,EV_PACE,EV_LOOP_SLOW,EV_TCP_STATE,EV_TCP_ERROR,EV_POOL_SWITCH,EV_POOL_FIRST_ACK,EV_REJECT_GUARD,EV_SESSION_RX,EV_SESSION_AGE,EV_SESSION_FLOW};
 enum DisconnectKind : uint8_t {DISC_OTHER=0,DISC_ACK_SILENT,DISC_ACK_STALL,DISC_TCP,DISC_HANDSHAKE,DISC_WIFI,DISC_SETUP,DISC_OTA,DISC_RESET,DISC_PROTOCOL,DISC_LOW_DIFF};
 struct StratumEvent {
   uint64_t uptime_ms;
@@ -518,7 +518,7 @@ inline void sendSnapshot(WebServer &server,bool download) {
 }
 
 inline const char *eventName(uint8_t kind){
-  switch(kind){case EV_CONNECT:return "CONNECT";case EV_NOTIFY:return "NOTIFY";case EV_SUBMIT:return "SUBMIT";case EV_ACK:return "ACK";case EV_TIMEOUT:return "TIMEOUT";case EV_LATE_ACK:return "LATE_ACK";case EV_UNMATCHED_ACK:return "UNMATCHED_ACK";case EV_DISCONNECT:return "DISCONNECT";case EV_TX_LOST:return "TX_LOST";case EV_RX_FRAME:return "RX_FRAME";case EV_TX_FRAME:return "TX_FRAME";case EV_RX_STATE:return "RX_STATE";case EV_PACE:return "PACE";case EV_LOOP_SLOW:return "LOOP_SLOW";case EV_TCP_STATE:return "TCP_STATE";case EV_TCP_ERROR:return "TCP_ERROR";case EV_POOL_SWITCH:return "POOL_SWITCH";case EV_POOL_FIRST_ACK:return "POOL_FIRST_ACK";case EV_REJECT_GUARD:return "REJECT_GUARD";case EV_SESSION_RX:return "SESSION_RX";case EV_SESSION_AGE:return "SESSION_AGE";default:return "UNKNOWN";}
+  switch(kind){case EV_CONNECT:return "CONNECT";case EV_NOTIFY:return "NOTIFY";case EV_SUBMIT:return "SUBMIT";case EV_ACK:return "ACK";case EV_TIMEOUT:return "TIMEOUT";case EV_LATE_ACK:return "LATE_ACK";case EV_UNMATCHED_ACK:return "UNMATCHED_ACK";case EV_DISCONNECT:return "DISCONNECT";case EV_TX_LOST:return "TX_LOST";case EV_RX_FRAME:return "RX_FRAME";case EV_TX_FRAME:return "TX_FRAME";case EV_RX_STATE:return "RX_STATE";case EV_PACE:return "PACE";case EV_LOOP_SLOW:return "LOOP_SLOW";case EV_TCP_STATE:return "TCP_STATE";case EV_TCP_ERROR:return "TCP_ERROR";case EV_POOL_SWITCH:return "POOL_SWITCH";case EV_POOL_FIRST_ACK:return "POOL_FIRST_ACK";case EV_REJECT_GUARD:return "REJECT_GUARD";case EV_SESSION_RX:return "SESSION_RX";case EV_SESSION_AGE:return "SESSION_AGE";case EV_SESSION_FLOW:return "SESSION_FLOW";default:return "UNKNOWN";}
 }
 // Nonblocking socket writes, not NetworkClient::write retry loops. A hard
 // deadline and idle deadline cover every chunk, including response headers.
