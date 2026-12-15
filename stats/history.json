@@ -23,5 +23,10 @@
     "date_utc": "2026-12-14",
     "active_devices": 0,
     "estimated_pool_hps": 0
+  },
+  {
+    "date_utc": "2026-12-15",
+    "active_devices": 0,
+    "estimated_pool_hps": 0
   }
 ]
