@@ -37,7 +37,7 @@
 #include "stratum_transport.h"
 #include "pool_failover.h"
 #include "mining_recovery.h"
-#include "setup_pairing.h"
+#include "mining_config.h"
 #include "diagnostic_clock.h"
 #include "web_theme.h"
 #include "pepew_qr.h"
@@ -49,7 +49,7 @@
 #include <ctype.h>
 #include <atomic>
 
-#define FW_VERSION "1.7.2"
+#define FW_VERSION "1.7.3"
 #define PEPEW_BENCHMARK_BUILD FW_VERSION
 // The WORKING wiring verified with v1.4.x. DO NOT use the old v1.2 ZIP pin order.
 #define TFT_CS   10
@@ -100,8 +100,7 @@ static bool primaryEdison=false;
 static bool verifiedPoolEstimate(){return primaryEdison&&!poolRoute.route;}
 static uint32_t rejectQuarantines=0;
 static uint32_t rejectCooldownMs=0;
-String setupCsrf, setupSsid, setupSession, setupLoginNonce, setupPairToken, setupPairCsrf;
-static PepewSetupPairing setupPair;
+String setupCsrf, setupSsid, setupSession, setupLoginNonce;
 static uint32_t setupSessionPeer=0;
 static uint8_t setupScreenState=255;
 String ownerTimezone;
@@ -521,10 +520,10 @@ void showSetupScreen() {
   tft.setCursor(164,111);tft.print("Temporary password");
   tft.setCursor(164,127);tft.setTextColor(LIME);tft.print(setupKey);
   tft.setCursor(164,150);tft.setTextColor(WHITE);
-  tft.print(setupSession.length()==32?"Setup in progress":(setupPair.live(millis())?(setupPair.approved?"Access approved":"Tap BOOT to approve"):(WiFi.softAPgetStationNum()?"Open settings":"Waiting for phone")));
+  tft.print(WiFi.softAPgetStationNum()?"Open setup page":"Waiting for phone");
   tft.setCursor(164,166);tft.print("If needed, open:");
   tft.setCursor(164,182);tft.print("192.168.4.1");
-  tft.setCursor(8,218);tft.print(setupWasConfigured?"Hold BOOT 3 sec to exit.":"Password login available if needed.");
+  tft.setCursor(8,218);tft.print(setupWasConfigured?"Hold BOOT 3 sec to exit.":"Scan QR to join and open setup.");
 }
 void showBootAccess() {
   if(!displayEnabled())return;
@@ -742,7 +741,7 @@ void setupMessage(int code,const char *title,const char *message) {
 bool setupLocal() {
   setupHeaders();
   const IPAddress peer=web.client().remoteIP();
-  if(!configure || !setupKey.length() || peer[0]!=192 || peer[1]!=168 || peer[2]!=4 ||
+  if(!configure || WiFi.getMode()!=WIFI_AP || WiFi.softAPgetStationNum()!=1 || !setupKey.length() || peer[0]!=192 || peer[1]!=168 || peer[2]!=4 ||
      (web.hostHeader()!="192.168.4.1" && web.hostHeader()!="192.168.4.1:80")) {
     setupMessage(403,"Setup unavailable","Connect directly to the PEPEW setup Wi-Fi.");return false;
   }return true;
@@ -754,41 +753,25 @@ void setupLoginPage(int code=200) {
   if(code!=200)h+=F("<p class='notice error'>Incorrect password or expired request. Wait a moment and try again.</p>");
   h+=pepewPageEnd();web.send(code,"text/html; charset=utf-8",h);
 }
-bool setupCookie(const char *name,const String &value){
-  if(value.length()!=32)return false;
-  const String cookie=web.header("Cookie"),expected=String(name)+"="+value;
-  int begin=0;while(begin<(int)cookie.length()){int end=cookie.indexOf(';',begin);if(end<0)end=cookie.length();String part=cookie.substring(begin,end);part.trim();if(LanDiagnostics::sameSecret(part,expected))return true;begin=end+1;}
-  return false;
-}
-void setupPairPage(){
-  const uint32_t now=millis(),peer=(uint32_t)web.client().remoteIP();
-  if(!displayEnabled()){setupLoginPage();return;}
-  if(!setupPair.live(now)){
-    setupPair.begin(now,peer);setupPairToken=LanDiagnostics::randomHex();setupPairCsrf=LanDiagnostics::randomHex();
-    web.sendHeader("Set-Cookie","pepew_pair="+setupPairToken+"; Path=/; HttpOnly; SameSite=Strict");
-  }else if(setupPair.peer!=peer||!setupCookie("pepew_pair",setupPairToken)){
-    setupMessage(409,"Another setup request is pending","Wait until the request expires or use the temporary password.");return;
-  }
-  String h=pepewPage("Confirm device access",FW_VERSION);
-  h+=F("<section><h2>Confirm access on your PEPEW Clock</h2><p>Briefly press and release BOOT on the clock. This request expires after 90 seconds.</p><p id='pair-status' role='status'>Waiting for physical confirmation...</p><p><a href='/login'>Use temporary password instead</a></p></section><script>const token='");
-  h+=setupPairCsrf;
-  h+=F("';async function poll(){try{const r=await fetch('/pair/claim',{method:'POST',body:new URLSearchParams({csrf:token}),cache:'no-store'});if(r.status===200){location.replace('/');return;}if(r.status===410||r.status===403){document.getElementById('pair-status').textContent='Request expired. Reload this page or use the password.';return;}}catch(_){}setTimeout(poll,1000);}poll();</script>");
-  h+=pepewPageEnd();web.send(200,"text/html; charset=utf-8",h);
-}
 bool setupAccess() {
   if(!setupLocal())return false;
+  // TFT QR conveys the unique WPA password for this isolated single-station AP.
+  // All mutations still require setup CSRF. Headless keeps password login.
+  if(displayEnabled())return true;
   const String cookie=web.header("Cookie");bool authorizedCookie=false;
   int begin=0;while(begin<(int)cookie.length()){int end=cookie.indexOf(';',begin);if(end<0)end=cookie.length();String part=cookie.substring(begin,end);part.trim();if(LanDiagnostics::sameSecret(part,String("pepew_setup=")+setupSession)){authorizedCookie=true;break;}begin=end+1;}
   if(setupSession.length()!=32 || !authorizedCookie || setupSessionPeer!=(uint32_t)web.client().remoteIP()) {
-    if(web.method()==HTTP_GET && web.uri()=="/")setupPairPage();else setupLoginPage();return false;
+    setupLoginPage();return false;
   }return true;
 }
 String setupRandomPassword() {
   static const char alphabet[]="ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
   String out;out.reserve(12);while(out.length()<12){uint8_t v=(uint8_t)esp_random();const unsigned n=sizeof(alphabet)-1;if(v<256-(256%n))out+=alphabet[v%n];}return out;
 }
+static void cancelMiningTrial();
 void startSetup() {
   if(configure) return;
+  cancelMiningTrial();
   configure=true; clockOtaSuspend(true); online=authorized=subscribed=active=false; pauseMining(); pool.stop();
   if(!LanDiagnostics::suspendForSetup()){Serial.println("LAN task did not stop; rebooting safely");ESP.restart();return;}
   discardedInflight+=(uint32_t)pendingCount;
@@ -797,7 +780,7 @@ void startSetup() {
   WiFi.setAutoReconnect(false);WiFi.mode(WIFI_AP);
   setupKey=setupRandomPassword();setupCsrf=LanDiagnostics::randomHex();setupLoginNonce=LanDiagnostics::randomHex();setupSession="";
   char name[20];snprintf(name,sizeof(name),"PEPEW-%06lX",(unsigned long)(ESP.getEfuseMac()&0xffffff));setupSsid=name;
-  setupStartedAt=millis();setupScreenState=255;setupLoginFailed=false;setupPair.clear();setupPairToken="";setupPairCsrf="";setupSessionPeer=0;
+  setupStartedAt=millis();setupScreenState=255;setupLoginFailed=false;setupSessionPeer=0;
   setupWasConfigured=ssid.length()>0 && wallet.length()>0;
   if(!WiFi.softAP(setupSsid.c_str(),setupKey.c_str(),1,0,1)) {note("Setup AP failed");delay(1000);ESP.restart();return;}
   setupDnsActive=setupDns.start(53,"*",WiFi.softAPIP());
@@ -806,17 +789,6 @@ void startSetup() {
   if(!webStarted) {
     const char *keys[]={"Cookie"};web.collectHeaders(keys,1);
     web.on("/login",HTTP_GET,[](){if(setupLocal())setupLoginPage();});
-    web.on("/pair/claim",HTTP_POST,[](){
-      if(!setupLocal())return;
-      if(!setupPair.live(millis())){web.send(410,"text/plain","Expired");return;}
-      const uint32_t peer=(uint32_t)web.client().remoteIP();
-      if(setupPair.peer!=peer||!setupCookie("pepew_pair",setupPairToken)||!LanDiagnostics::sameSecret(web.arg("csrf"),setupPairCsrf)){web.send(403,"text/plain","Invalid request");return;}
-      if(!setupPair.claim(millis(),peer,true,true)){web.send(202,"text/plain","Pending");return;}
-      setupPair.clear();setupPairToken="";setupPairCsrf="";
-      setupSession=LanDiagnostics::randomHex();setupCsrf=LanDiagnostics::randomHex();setupSessionPeer=peer;
-      web.sendHeader("Set-Cookie","pepew_setup="+setupSession+"; Path=/; HttpOnly; SameSite=Strict");
-      web.send(200,"text/plain","Confirmed");
-    });
     web.on("/login",HTTP_POST,[](){
       if(!setupLocal())return;
       if(setupLoginFailed && millis()-setupLastFailure<3000UL){setupLoginPage(429);return;}
@@ -824,7 +796,7 @@ void startSetup() {
         setupLoginFailed=true;setupLastFailure=millis();setupLoginPage(401);return;
       }
       setupLoginFailed=false;setupSession=LanDiagnostics::randomHex();setupCsrf=LanDiagnostics::randomHex();setupLoginNonce=LanDiagnostics::randomHex();
-      setupSessionPeer=(uint32_t)web.client().remoteIP();setupPair.clear();setupPairToken="";setupPairCsrf="";
+      setupSessionPeer=(uint32_t)web.client().remoteIP();
       web.sendHeader("Set-Cookie","pepew_setup="+setupSession+"; Path=/; HttpOnly; SameSite=Strict");
       web.sendHeader("Location","/");web.send(303,"text/plain","");
     });
@@ -946,6 +918,7 @@ paint();
         }else if(prefs.isKey("global_id"))saved=prefs.remove("global_id");
       }
       if(saved)saved=LanDiagnostics::configureCredentials(lanAdmin,lanDisable);
+      if(saved&&prefs.isKey("mining_cfg"))saved=prefs.remove("mining_cfg");
       if(!saved) {setupMessage(500,"Settings not fully saved","Storage write failed. Verify settings and try again.");return;}
       setupCsrf="";
       setupMessage(200,"Settings saved!","Your PEPEW Clock is restarting. Reconnect your phone to your home Wi-Fi. Check the clock display for its local IP and QR code. Mining will start after connection to the selected pool. You can close this page."); delay(800);ESP.restart();
@@ -1279,6 +1252,58 @@ void message(cJSON *root) {
     SerialTrace::event("UNMATCHED_ACK\tid=%lu\tok=%u",
       (unsigned long)id,(unsigned)(ok&&cJSON_IsTrue(res)));
   }
+}
+// Main loop exclusively owns live credentials, jobs, socket and mining NVS.
+static PepewMiningConfig previousMiningConfig={},trialMiningConfig={};
+static uint32_t trialStarted=0,trialAccepted=0;
+static bool miningTrial=false;
+static PepewMiningConfig currentMiningConfig(){
+  PepewMiningConfig c={};c.magic=PEPEW_CONFIG_MAGIC;c.port=poolPort;
+  wallet.toCharArray(c.wallet,sizeof(c.wallet));worker.toCharArray(c.worker,sizeof(c.worker));
+  poolHost.toCharArray(c.host,sizeof(c.host));poolPassword.toCharArray(c.password,sizeof(c.password));return c;
+}
+static void loadMiningConfig(const PepewMiningConfig &c){
+  wallet=c.wallet;worker=c.worker;poolHost=c.host;poolPort=c.port;poolPassword=c.password;
+  stratumWorker=worker+"-v" FW_VERSION;
+  const String gid=prefs.getString("global_id","");
+  if(poolHost=="pool.pepepow.net"&&poolPort==39333&&gid.length()==32&&strspn(gid.c_str(),"0123456789abcdef")==32)
+    stratumWorker=String("pepewclock-")+gid+"-v" FW_VERSION;
+  poolRoute.configure(poolHost.c_str(),poolPort);poolRoute.route=0;primaryEdison=poolRoute.enabled;
+  LanDiagnostics::setActivePool(0);
+}
+static void switchMiningConfig(const PepewMiningConfig &c){
+  drop("Local mining settings change"); // invalidates all prior job generations
+  loadMiningConfig(c);poolRateWindow.clear();poolRateMhs=0;poolRateWindowMs=0;
+  autoPace.reset();edisonRxProbe=PepewRxProbe{};
+  routePace[0].reset();routePace[1].reset();routeGap[0]=routeGap[1]=1200U;
+  submitMinGapMs=pacingAuto?1200U:pacingFloorMs;rejectCooldownMs=0;
+}
+static void cancelMiningTrial(){
+  if(miningTrial){switchMiningConfig(previousMiningConfig);miningTrial=false;LanDiagnostics::miningConfigState.store(4);}
+  PepewMiningConfig discarded={};
+  if(LanDiagnostics::miningConfigRequests&&xQueueReceive(LanDiagnostics::miningConfigRequests,&discarded,0)==pdTRUE)
+    LanDiagnostics::miningConfigState.store(4);
+}
+static void pollMiningSettings(){
+  if(miningTrial){
+    if(accepted!=trialAccepted){
+      const bool saved=prefs.putBytes("mining_cfg",&trialMiningConfig,sizeof(trialMiningConfig))==sizeof(trialMiningConfig);
+      if(!saved)switchMiningConfig(previousMiningConfig);
+      miningTrial=false;LanDiagnostics::miningConfigState.store(saved?3:5);
+    }else if(millis()-trialStarted>=120000U){
+      switchMiningConfig(previousMiningConfig);miningTrial=false;LanDiagnostics::miningConfigState.store(4);
+    }
+    return;
+  }
+  if(!LanDiagnostics::miningConfigRequests)return;
+  PepewMiningConfig next={};
+  if(xQueueReceive(LanDiagnostics::miningConfigRequests,&next,0)!=pdTRUE)return;
+  previousMiningConfig=currentMiningConfig();
+  if(!next.password[0])poolPassword.toCharArray(next.password,sizeof(next.password));
+  if(!pepewMiningConfigValid(next)){LanDiagnostics::miningConfigState.store(4);return;}
+  if(next.port==poolPort&&wallet==next.wallet&&worker==next.worker&&poolHost==next.host&&poolPassword==next.password){LanDiagnostics::miningConfigState.store(6);return;}
+  trialMiningConfig=next;trialAccepted=accepted;trialStarted=millis();miningTrial=true;
+  LanDiagnostics::miningConfigState.store(2);switchMiningConfig(next);
 }
 void runPool() {
   if(WiFi.status()!=WL_CONNECTED) {
@@ -1677,7 +1702,7 @@ bool eraseOwnerSettings() {
   const bool wifiCleared=esp_wifi_restore()==ESP_OK;
   WiFi.mode(WIFI_OFF);
   if(!wifiCleared || !LanDiagnostics::clearOwnerCredentials())return false;
-  const char *keys[]={"ssid","pass","wallet","worker","pool","port","poolpass","timezone","global_id","dual_off"};
+  const char *keys[]={"ssid","pass","wallet","worker","pool","port","poolpass","timezone","global_id","dual_off","mining_cfg"};
   for(const char *key:keys)if(prefs.isKey(key) && !prefs.remove(key))return false;
   return prefs.remove("reset_pending");
 }
@@ -1827,6 +1852,8 @@ void setup() {
     stratumWorker=String("pepewclock-")+globalId+"-v" FW_VERSION;
   SerialTrace::event("WORKER_ID\tconfigured=%s\tpool=%s",worker.c_str(),stratumWorker.c_str());
   poolPassword=prefs.getString("poolpass","x");if(!poolPassword.length())poolPassword="x";
+  PepewMiningConfig stored={};
+  if(prefs.getBytesLength("mining_cfg")==sizeof(stored)&&prefs.getBytes("mining_cfg",&stored,sizeof(stored))==sizeof(stored)&&pepewMiningConfigValid(stored))loadMiningConfig(stored);
   priceLock=xSemaphoreCreateMutex();
   // POSIX TZ sign is inverted: MSK-3 == UTC+03:00, no DST.
   // NTP supplies UTC; the saved IANA zone maps to local recurring POSIX rules.
@@ -1839,7 +1866,7 @@ void setup() {
   if(ssid.length() && wallet.length()) {
     WiFi.mode(WIFI_STA);WiFi.begin(ssid.c_str(),password.c_str());
     note("Connecting WiFi");
-    LanDiagnostics::begin(FW_VERSION,deviceTypeName(),ssid,poolHost,poolPort,wallet,stratumWorker,ownerTimezone);
+    LanDiagnostics::begin(FW_VERSION,deviceTypeName(),ssid,poolHost,poolPort,wallet,worker,ownerTimezone);
   } else startSetup();
   if(xTaskCreatePinnedToCore(priceTask,"price",12288,nullptr,1,nullptr,0)!=pdPASS)
     Serial.println("Price background task creation failed");
@@ -1863,7 +1890,6 @@ void loop() {
       setupTriggered=true;WiFi.softAPdisconnect(true);ESP.restart();return;
     }
   } else {
-    if(pressed && configure && displayEnabled())setupPair.confirm(millis(),millis()-pressed,setupTriggered,WiFi.softAPgetStationNum());
     pressed=0;setupTriggered=false;
   }
   if(!healthy) {delay(500);return;}
@@ -1871,7 +1897,7 @@ void loop() {
     if(setupWasConfigured && millis()-setupStartedAt>=SETUP_TIMEOUT_MS) {WiFi.softAPdisconnect(true);ESP.restart();return;}
     if(setupDnsActive)setupDns.processNextRequest();
     if(displayEnabled()){
-      const uint8_t state=setupSession.length()==32?4:(setupPair.live(millis())?(setupPair.approved?3:2):(WiFi.softAPgetStationNum()?1:0));
+      const uint8_t state=WiFi.softAPgetStationNum()?1:0;
       if(state!=setupScreenState){setupScreenState=state;showSetupScreen();}
     }
     if(webStarted)web.handleClient();delay(2);return;
@@ -1927,6 +1953,7 @@ void loop() {
     Serial.println("Factory Reset marker write failed; no settings erased.");
   }
   if(LanDiagnostics::setupRequested.exchange(false)){drop("Web setup");startSetup();return;}
+  pollMiningSettings();
   if(WiFi.status()!=WL_CONNECTED){
     if(!wifiLostAt)wifiLostAt=millis();
     if(millis()-wifiLostAt>=WIFI_RECOVERY_MS && ssid.length() && wallet.length()){drop("Wi-Fi recovery");startSetup();return;}
