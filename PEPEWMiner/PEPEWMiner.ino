@@ -49,7 +49,7 @@
 #include <ctype.h>
 #include <atomic>
 
-#define FW_VERSION "1.7.3"
+#define FW_VERSION "1.7.4"
 #define PEPEW_BENCHMARK_BUILD FW_VERSION
 // The WORKING wiring verified with v1.4.x. DO NOT use the old v1.2 ZIP pin order.
 #define TFT_CS   10
@@ -97,6 +97,9 @@ static PepewRejectGuard rejectGuard;
 // Foztor returned 178 low-difficulty errors in the field log. Do not use it automatically until protocol vectors and real ACKs validate it.
 static constexpr bool RESERVE_PROFILE_VERIFIED=false;
 static bool primaryEdison=false;
+static PoolVisit visit;
+static bool refreshVisit=false;
+static uint8_t poolProfile(){return poolRoute.route?1:pepewPresetIndex(poolHost.c_str(),poolPort);}
 static bool verifiedPoolEstimate(){return primaryEdison&&!poolRoute.route;}
 static uint32_t rejectQuarantines=0;
 static uint32_t rejectCooldownMs=0;
@@ -598,7 +601,7 @@ void drawPick(int frame,bool moving) {
 void drawRate(bool force=false) {
   const bool estimated=pepewUsePoolEstimate(verifiedPoolEstimate(),online&&authorized&&active,poolRateMhs,poolRateWindowMs);
   const double rate=estimated?poolRateMhs:(isfinite(realRate)&&realRate>=0?realRate:0.0);
-  const char *name=(poolRoute.route||poolHost==reserveHost)?"Foztor":(primaryEdison?"Edison":"Primary");
+  const char *name=pepewPoolLabel(poolProfile());
   const bool live=online&&authorized&&active;
   const char *unit=estimated?" MH/s":" H/s";
   char shown[16],key[32];
@@ -611,23 +614,23 @@ void drawRate(bool force=false) {
   tft.fillRect(45,156,113,29,BLACK);
   tft.setTextSize(strlen(shown)>6?1:2);tft.setTextColor(CYAN);tft.setCursor(45,157);
   tft.print(shown);tft.setTextSize(1);tft.print(unit);
-  tft.setCursor(45,176);tft.setTextColor(WHITE);tft.print(name);tft.print(live?"":" offline");
+  tft.setCursor(45,176);tft.setTextColor(WHITE);tft.print(name);tft.print(live?"":(online?" wait":(strlen(name)>10?" off":" offline")));
 }
 void drawShares(bool force=false) {
-  if(force || lastDisplayA!=accepted) {
-    lastDisplayA=accepted;
+  if(force || lastDisplayA!=visit.acceptedSince(accepted)) {
+    lastDisplayA=visit.acceptedSince(accepted);
     tft.fillRect(166,156,80,27,BLACK);
     tft.setTextSize(2);tft.setTextColor(GREEN);tft.setCursor(166,160);
-    String s=String(accepted);
+    String s=String(visit.acceptedSince(accepted));
     tft.print("A");
     if(s.length()>5) {tft.setTextSize(1);tft.setCursor(181,166);}
     tft.print(s);
   }
-  if(force || lastDisplayR!=rejected) {
-    lastDisplayR=rejected;
+  if(force || lastDisplayR!=visit.rejectedSince(rejected)) {
+    lastDisplayR=visit.rejectedSince(rejected);
     tft.fillRect(251,156,68,27,BLACK);
     tft.setTextSize(2);tft.setTextColor(RED);tft.setCursor(251,160);
-    String s=String(rejected);
+    String s=String(visit.rejectedSince(rejected));
     tft.print("R");
     if(s.length()>3) {tft.setTextSize(1);tft.setCursor(266,166);}
     tft.print(s);
@@ -768,10 +771,10 @@ String setupRandomPassword() {
   static const char alphabet[]="ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
   String out;out.reserve(12);while(out.length()<12){uint8_t v=(uint8_t)esp_random();const unsigned n=sizeof(alphabet)-1;if(v<256-(256%n))out+=alphabet[v%n];}return out;
 }
-static void cancelMiningTrial();
+static void cancelQueuedSettings();
 void startSetup() {
   if(configure) return;
-  cancelMiningTrial();
+  cancelQueuedSettings();
   configure=true; clockOtaSuspend(true); online=authorized=subscribed=active=false; pauseMining(); pool.stop();
   if(!LanDiagnostics::suspendForSetup()){Serial.println("LAN task did not stop; rebooting safely");ESP.restart();return;}
   discardedInflight+=(uint32_t)pendingCount;
@@ -1254,14 +1257,6 @@ void message(cJSON *root) {
   }
 }
 // Main loop exclusively owns live credentials, jobs, socket and mining NVS.
-static PepewMiningConfig previousMiningConfig={},trialMiningConfig={};
-static uint32_t trialStarted=0,trialAccepted=0;
-static bool miningTrial=false;
-static PepewMiningConfig currentMiningConfig(){
-  PepewMiningConfig c={};c.magic=PEPEW_CONFIG_MAGIC;c.port=poolPort;
-  wallet.toCharArray(c.wallet,sizeof(c.wallet));worker.toCharArray(c.worker,sizeof(c.worker));
-  poolHost.toCharArray(c.host,sizeof(c.host));poolPassword.toCharArray(c.password,sizeof(c.password));return c;
-}
 static void loadMiningConfig(const PepewMiningConfig &c){
   wallet=c.wallet;worker=c.worker;poolHost=c.host;poolPort=c.port;poolPassword=c.password;
   stratumWorker=worker+"-v" FW_VERSION;
@@ -1272,38 +1267,45 @@ static void loadMiningConfig(const PepewMiningConfig &c){
   LanDiagnostics::setActivePool(0);
 }
 static void switchMiningConfig(const PepewMiningConfig &c){
+  const bool changed=poolHost!=c.host||poolPort!=c.port;
+  const uint8_t previous=poolProfile();
   drop("Local mining settings change"); // invalidates all prior job generations
-  loadMiningConfig(c);poolRateWindow.clear();poolRateMhs=0;poolRateWindowMs=0;
+  loadMiningConfig(c);
+  if(changed){
+    visit.begin(accepted,rejected);
+    poolRateWindow.clear();poolRateMhs=0;poolRateWindowMs=0;
+    bucketPos=bucketCount=0;bucketHashTotal=bucketMsTotal=0;
+    bucketSince=millis();lastMeterHashCount=readMinerSnapshot().hashes;
+    oneSecondRate=realRate=0;acceptedWireAtLastBucket=acceptedWireDiffSum;
+    auditFilled=auditPos=0;
+    LanDiagnostics::setEndpoint(poolProfile(),poolPort,visit.number);
+    LanDiagnostics::recordEvent(LanDiagnostics::EV_POOL_SWITCH,0,activeGeneration(),visit.number,0,255,4,previous,poolProfile());
+  }
+  refreshVisit=true;retryAt=millis()+100U;
   autoPace.reset();edisonRxProbe=PepewRxProbe{};
   routePace[0].reset();routePace[1].reset();routeGap[0]=routeGap[1]=1200U;
   submitMinGapMs=pacingAuto?1200U:pacingFloorMs;rejectCooldownMs=0;
 }
-static void cancelMiningTrial(){
-  if(miningTrial){switchMiningConfig(previousMiningConfig);miningTrial=false;LanDiagnostics::miningConfigState.store(4);}
+static void cancelQueuedSettings(){
   PepewMiningConfig discarded={};
   if(LanDiagnostics::miningConfigRequests&&xQueueReceive(LanDiagnostics::miningConfigRequests,&discarded,0)==pdTRUE)
     LanDiagnostics::miningConfigState.store(4);
 }
 static void pollMiningSettings(){
-  if(miningTrial){
-    if(accepted!=trialAccepted){
-      const bool saved=prefs.putBytes("mining_cfg",&trialMiningConfig,sizeof(trialMiningConfig))==sizeof(trialMiningConfig);
-      if(!saved)switchMiningConfig(previousMiningConfig);
-      miningTrial=false;LanDiagnostics::miningConfigState.store(saved?3:5);
-    }else if(millis()-trialStarted>=120000U){
-      switchMiningConfig(previousMiningConfig);miningTrial=false;LanDiagnostics::miningConfigState.store(4);
-    }
-    return;
-  }
   if(!LanDiagnostics::miningConfigRequests)return;
   PepewMiningConfig next={};
   if(xQueueReceive(LanDiagnostics::miningConfigRequests,&next,0)!=pdTRUE)return;
-  previousMiningConfig=currentMiningConfig();
+
   if(!next.password[0])poolPassword.toCharArray(next.password,sizeof(next.password));
   if(!pepewMiningConfigValid(next)){LanDiagnostics::miningConfigState.store(4);return;}
   if(next.port==poolPort&&wallet==next.wallet&&worker==next.worker&&poolHost==next.host&&poolPassword==next.password){LanDiagnostics::miningConfigState.store(6);return;}
-  trialMiningConfig=next;trialAccepted=accepted;trialStarted=millis();miningTrial=true;
-  LanDiagnostics::miningConfigState.store(2);switchMiningConfig(next);
+  // Persist validated settings before disconnecting. A pool reply is never a save condition.
+  if(prefs.putBytes("mining_cfg",&next,sizeof(next))!=sizeof(next)){
+    LanDiagnostics::miningConfigState.store(5);return;
+  }
+  switchMiningConfig(next);
+  LanDiagnostics::miningConfigState.store(3);
+
 }
 void runPool() {
   if(WiFi.status()!=WL_CONNECTED) {
@@ -1639,11 +1641,16 @@ void publishLanSnapshot() {
   const uint32_t now=millis();const uint8_t current=LanDiagnostics::currentMode();
   const uint32_t liveInterval=current==LanDiagnostics::DEBUG?1000U:10000U;
   uint32_t missed=0;bool ecoDue=false;
-  if(!sampleClock.tick(now,current,liveInterval,missed,ecoDue))return;
+  if(!sampleClock.tick(now,current,liveInterval,missed,ecoDue)&&!refreshVisit)return;
+  refreshVisit=false;
   sampleMissed+=missed;
   LanDiagnostics::Snapshot s={};const MinerSnapshot m=readMinerSnapshot();
   s.uptime_s=(double)esp_timer_get_time()/1000000.0;
   const time_t wall=time(nullptr);s.sample_unix_s=wall>=1700000000?uint64_t(wall):0;
+  s.pool_profile=poolProfile();s.pool_port=poolPort;s.visit_id=visit.number;
+  s.visit_accepted=visit.acceptedSince(accepted);s.visit_rejected=visit.rejectedSince(rejected);
+  if(pepewSafeHostname(poolHost.c_str(),poolHost.length())&&poolHost.length()<=80)
+    poolHost.toCharArray(s.pool_host,sizeof(s.pool_host));
   s.local_hps=realRate;s.pool_mhs=poolRateMhs;s.hashes=m.hashes;s.found=m.found;
   s.benchmark_hps=benchmarkRate;s.reference_hps=benchmarkReferenceRate;
   s.bench_prepare_us=benchmarkPrepareUs;s.bench_first_us=benchmarkFirstUs;s.bench_matrix_us=benchmarkMatrixUs;s.bench_final_us=benchmarkFinalUs;
@@ -1854,6 +1861,7 @@ void setup() {
   poolPassword=prefs.getString("poolpass","x");if(!poolPassword.length())poolPassword="x";
   PepewMiningConfig stored={};
   if(prefs.getBytesLength("mining_cfg")==sizeof(stored)&&prefs.getBytes("mining_cfg",&stored,sizeof(stored))==sizeof(stored)&&pepewMiningConfigValid(stored))loadMiningConfig(stored);
+  LanDiagnostics::setEndpoint(poolProfile(),poolPort,visit.number);
   priceLock=xSemaphoreCreateMutex();
   // POSIX TZ sign is inverted: MSK-3 == UTC+03:00, no DST.
   // NTP supplies UTC; the saved IANA zone maps to local recurring POSIX rules.

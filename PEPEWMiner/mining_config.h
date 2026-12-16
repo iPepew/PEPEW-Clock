@@ -30,3 +30,13 @@ inline int pepewPresetIndex(const char *host,uint16_t port){
  for(int i=0;i<4;i++)if(port==PEPEW_POOLS[i].port&&!strcmp(host,PEPEW_POOLS[i].host))return i;
  return 4;
 }
+
+inline const char *pepewPoolLabel(unsigned id){
+  return id==0?"Edison":id<4?PEPEW_POOLS[id].name:"Custom Pool";
+}
+struct PoolVisit {
+  uint32_t firstA=0,firstR=0,number=0;
+  void begin(uint32_t a,uint32_t r){firstA=a;firstR=r;++number;}
+  uint32_t acceptedSince(uint32_t a)const{return a-firstA;}
+  uint32_t rejectedSince(uint32_t r)const{return r-firstR;}
+};

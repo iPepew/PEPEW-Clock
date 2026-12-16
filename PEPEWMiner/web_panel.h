@@ -32,9 +32,9 @@ async function refresh(){
   if(!response.ok)throw Error('HTTP '+response.status);
   const s=await response.json();
   set('poolrate',s.pool_estimate_valid===false?'--':Number(s.pool_mhs).toFixed(3)+' MH/s');
-  set('active-pool',s.active_pool===1?'Foztor (reserve)':'Configured primary');
+  set('active-pool',s.pool_label);
   set('physicalrate',Number(s.local_hps).toFixed(2)+' H/s');
-  set('shares',s.accepted+' / '+s.rejected);set('uptime',uptime(s.uptime_s));
+  set('shares',s.visit_accepted+' / '+s.visit_rejected);set('uptime',uptime(s.uptime_s));
   const running=s.pool_connected&&s.authorized&&s.active;
   set('connected',running?'Mining':s.pool_connected?'Waiting for work':'Disconnected');
   const status=document.getElementById('connected');if(status)status.dataset.state=running?'running':'waiting';
@@ -56,28 +56,30 @@ if(settings){
    if(e.target.value==='4'){advanced.open=true;}
    else{settings.elements.host.value=e.target.dataset.host;settings.elements.port.value=e.target.dataset.port;advanced.open=false;}
  });
- let checking=false,waiting=false;
+ let checking=false,waiting=false,posting=false,started=0;
  async function check(){
-   if(checking)return;checking=true;
+   if(checking||posting)return;
+   if(waiting&&Date.now()-started>12000){waiting=false;lock(false);result.textContent='Save status unknown. Refresh to verify.';return;}
+   checking=true;
    const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),3500);
    try{
      const r=await fetch('/mining-settings/status',{cache:'no-store',signal:controller.signal});
      if(!r.ok){if(waiting)result.textContent='Cannot read status. Refresh this page to check.';return;}
-     const state=Number(await r.text());
-     if(state===1||state===2){waiting=true;lock(true);result.textContent='Testing new pool...';}
+     const state=Number(await r.text());if(posting)return;
+     if(state===1||state===2){if(!waiting)started=Date.now();waiting=true;lock(true);result.textContent='Saving settings...';}
      else{
-       if(waiting){waiting=false;location.reload();return;}
+       if(waiting){waiting=false;if(state===3||state===4||state===5){location.reload();return;}}
        lock(false);
-       if(state===3)result.textContent='Settings saved. Mining resumed.';
-       else if(state===4)result.textContent='Previous settings restored: new pool did not accept a share.';
-       else if(state===5)result.textContent='Storage error. Previous settings restored.';
+       if(state===3)result.textContent='Settings saved. Check Overview for connection status.';
+       else if(state===4)result.textContent='Settings not applied. Check the form and retry.';
+       else if(state===5)result.textContent='Storage error. Settings unchanged.';
        else if(state===6)result.textContent='Settings unchanged.';
      }
    }catch(_){if(waiting)result.textContent='Status unavailable; retrying.';}
    finally{clearTimeout(timeout);checking=false;}
  }
  settings.addEventListener('submit',async e=>{
-   e.preventDefault();if(waiting||checking)return;
+   e.preventDefault();if(waiting||posting)return;posting=true;started=Date.now();
    const data=new URLSearchParams(new FormData(settings));lock(true);
    const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),6000);
    try{
@@ -86,9 +88,9 @@ if(settings){
      if(r.status===202){waiting=true;settings.elements.poolpass.value='';await check();}
      else lock(false);
    }catch(_){waiting=true;result.textContent='Request status uncertain; checking.';await check();}
-   finally{clearTimeout(timeout);}
+   finally{clearTimeout(timeout);posting=false;if(waiting)check();}
  });
- check();setInterval(()=>{if(waiting)check();},2000);
+ check();setInterval(()=>{if(waiting)check();},750);
 }
 refresh();setInterval(refresh,10000);document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh();});
 })();

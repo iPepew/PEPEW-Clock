@@ -30,6 +30,10 @@
 namespace LanDiagnostics {
 enum Mode : uint8_t { OFF=0, ECO=1, NORMAL=2, DEBUG=3 };
 struct Snapshot {
+  uint32_t visit_id,visit_accepted,visit_rejected;
+  uint16_t pool_port;
+  uint8_t pool_profile;
+  char pool_host[81];
   double uptime_s, local_hps, pool_mhs, accepted_wire_diff_sum, rejected_wire_diff_sum, wire_diff;
   uint64_t hashes, ack_latency_sum_ms, sample_unix_s;
   uint64_t core0_hashes, core1_hashes;
@@ -67,11 +71,19 @@ struct StratumEvent {
   double wire_diff;
   uint32_t request_id,generation,value,session,sequence,aux1,aux2;
   uint8_t kind,core,detail,pool;
+  uint32_t visit_id;
+  uint16_t port;
+  uint8_t profile_id;
 };
 static PepewHistory<StratumEvent> stratumEvents;
 static std::atomic<uint32_t> eventSkipped{0};
 static uint32_t eventSession=0,eventSequence=0;
-static uint8_t activeEventPool=0;
+static uint8_t activeEventPool=0,eventProfile=0;
+static uint16_t eventPort=0;
+static uint32_t eventVisit=0;
+inline void setEndpoint(uint8_t id,uint16_t port,uint32_t visit){
+  eventProfile=id;eventPort=port;eventVisit=visit;
+}
 inline void setActivePool(uint8_t next){activeEventPool=next;}
 static uint8_t historyMode=OFF;
 static uint32_t lastHistoryAllocation=0;
@@ -186,7 +198,7 @@ inline void recordEvent(uint8_t kind,uint32_t id,uint32_t generation,uint32_t va
   if(m==ECO && (kind==EV_SUBMIT || (kind==EV_ACK&&detail==0)||kind==EV_RX_FRAME||kind==EV_TX_FRAME))return;
   const uint32_t seq=++eventSequence;
   if(!historyLock||xSemaphoreTake(historyLock,0)!=pdTRUE){eventSkipped.fetch_add(1);return;}
-  StratumEvent e={uint64_t(esp_timer_get_time()/1000),diff,id,generation,value,eventSession,seq,aux1,aux2,kind,core,detail,activeEventPool};
+  StratumEvent e={uint64_t(esp_timer_get_time()/1000),diff,id,generation,value,eventSession,seq,aux1,aux2,kind,core,detail,activeEventPool,eventVisit,eventPort,eventProfile};
   if(historyMode!=m||!stratumEvents.append(e))eventSkipped.fetch_add(1);
   xSemaphoreGive(historyLock);
 }
@@ -366,7 +378,7 @@ inline void miningSettings(String &html){
   html+=F("'><details id='pool-advanced'");if(selected==4)html+=" open";
   html+=F("><summary>Advanced Pool Settings</summary><label>Stratum host</label><input name='host' maxlength='80' value='");html+=escapeHtml(poolName);
   html+=F("'><label>Port</label><input name='port' type='number' min='1' max='65535' value='");html+=String(stratumPort);
-  html+=F("'><label>Pool password</label><input name='poolpass' type='password' maxlength='128' autocomplete='new-password'><small>Blank keeps the password for the same endpoint; a new preset uses its default.</small></details><button id='mining-save'>Save &amp; Apply</button><small>Tests the new pool before saving. No device restart. Reverts if no accepted share within 120 seconds.</small><p id='mining-result' role='status'></p></form>");
+  html+=F("'><label>Pool password</label><input name='poolpass' type='password' maxlength='128' autocomplete='new-password'><small>Blank keeps the password for the same endpoint; a new preset uses its default.</small></details><button id='mining-save'>Save &amp; Apply</button><small>Saves immediately. The clock retries the selected pool until you change it.</small><p id='mining-result' role='status'></p></form>");
 }
 inline void serveHome() {
   if(!adminAccess())return;
@@ -382,9 +394,9 @@ inline void serveHome() {
   html+=(ready&&s.pool_connected&&s.authorized&&s.active?"running":"waiting");
   html+=F("'>");
   html+=(ready?(s.pool_connected?(s.authorized&&s.active?"Mining":"Waiting for work"):"Disconnected"):"--");
-  html+=F("</dd><dt>Active pool</dt><dd id='active-pool'>");html+=(ready?(s.active_pool?"Foztor (reserve)":"Configured primary"):"--");
-  html+=F("</dd><dt>Accepted / Rejected</dt><dd id='shares'>");
-  if(ready){html+=String(s.accepted);html+=" / ";html+=String(s.rejected);}else html+="--";
+  html+=F("</dd><dt>Active pool</dt><dd id='active-pool'>");html+=(ready?pepewPoolLabel(s.pool_profile):"--");
+  html+=F("</dd><dt>Pool accepted / rejected</dt><dd id='shares'>");
+  if(ready){html+=String(s.visit_accepted);html+=" / ";html+=String(s.visit_rejected);}else html+="--";
   html+=F("</dd><dt>Mining mode</dt><dd id='core-mode'>");
   html+=(ready?(s.dual_requested?"Dual core":"Single core"):"--");
   html+=F("</dd><dt>Uptime</dt><dd id='uptime'>");
@@ -447,7 +459,7 @@ inline void saveMiningSettings(){
   lanPending=next;
   miningConfigState.store(1);
   if(xQueueSend(miningConfigRequests,&next,0)!=pdTRUE){miningConfigState.store(0);management->send(503,"text/plain","Request queue busy");return;}
-  management->send(202,"text/plain","Testing new mining settings...");
+  management->send(202,"text/plain","Saving settings...");
 }
 inline void miningSettingsStatus(){
   if(!adminAccess())return;
@@ -539,7 +551,7 @@ inline int formatSnapshotJson(const Snapshot &s,char *json,size_t capacity) {
     "\"ack_count\":%lu,\"ack_latency_sum_ms\":%llu,\"wire_diff\":%.12g,\"gap_ms\":%lu,\"pace\":\"%s\",\"rssi_dbm\":%ld,"
     "\"heap_free\":%lu,\"heap_min\":%lu,\"psram_free\":%lu,\"max_alloc\":%lu,\"reconnects\":%lu,\"wifi_reconnects\":%lu,"
     "\"notify_clean\":%lu,\"notify_keep\":%lu,\"reset_reason\":%lu,\"pool_connected\":%s,\"active\":%s,\"authorized\":%s,"
-    "\"matrix_ms\":%lu,\"matrix_count\":%lu,\"tx_failures\":%lu,\"last_job_ms\":%lu,\"last_hash_ms\":%lu,\"mining_stack_free\":%lu,\"pool_window_ms\":%lu,\"benchmark_hps\":%.5f,\"reference_hps\":%.5f,\"bench_prepare_us\":%llu,\"bench_first_us\":%llu,\"bench_matrix_us\":%llu,\"bench_final_us\":%llu,\"core0_hashes\":%llu,\"core1_hashes\":%llu,\"dual_requested\":%s,\"dual_wanted\":%s,\"dual_reason\":%lu,\"dual_fallbacks\":%lu,\"core0_found\":%lu,\"core1_found\":%lu,\"core0_accepted\":%lu,\"core1_accepted\":%lu,\"core0_hps\":%.4f,\"core1_hps\":%.4f,\"late_resolved\":%lu,\"tx_lost_candidates\":%lu,\"inflight_limit\":%lu,\"queue_age_count\":%lu,\"queue_age_max_ms\":%lu,\"queue_age_sum_ms\":%llu,\"stale_clean\":%lu,\"stale_session\":%lu,\"stale_evicted\":%lu,\"stale_reused\":%lu,\"stale_invalid\":%lu,\"stale_unknown\":%lu,\"ack_min_ms\":%lu,\"ack_max_ms\":%lu,\"ack_p95_upper_ms\":%lu,\"ack_p99_upper_ms\":%lu,\"reject_stale\":%lu,\"reject_duplicate\":%lu,\"reject_low_diff\":%lu,\"reject_rate_limit\":%lu,\"reject_other\":%lu,\"disconnect_ack_silent\":%lu,\"disconnect_ack_stall\":%lu,\"disconnect_tcp\":%lu,\"disconnect_handshake\":%lu,\"disconnect_wifi\":%lu,\"rx_bytes\":%lu,\"rx_frames\":%lu,\"session_rx_bytes\":%lu,\"session_rx_frames\":%lu,\"rx_byte_age_ms\":%lu,\"rx_frame_age_ms\":%lu,\"rx_budget_hits\":%lu,\"rx_read_errors\":%lu,\"rx_partial_bytes\":%lu,\"rx_timeout_buffered\":%lu,\"rx_timeout_partial\":%lu,\"tx_frames\":%lu,\"tx_bytes\":%lu,\"tx_max_ms\":%lu,\"loop_max_gap_ms\":%lu,\"pool_loop_max_ms\":%lu,\"flush_max_ms\":%lu,\"loop_slow_count\":%lu,\"sample_missed\":%lu,\"internal_heap_free\":%lu,\"core0_matrix_ms_total\":%lu,\"core1_matrix_ms_total\":%lu,\"core0_matrix_count\":%lu,\"core1_matrix_count\":%lu,\"core0_hash_age_ms\":%lu,\"core1_hash_age_ms\":%lu,\"logger_skipped\":%lu,\"event_skipped\":%lu,\"tcp_rx_mode\":%lu,\"tcp_recv_calls\":%lu,\"tcp_recv_data\":%lu,\"tcp_recv_empty\":%lu,\"tcp_recv_interrupts\":%lu,\"tcp_recv_eof\":%lu,\"tcp_recv_errno\":%lu,\"tcp_rx_buffered\":%lu,\"active_pool\":%lu,\"pool_switches\":%lu,\"primary_found\":%lu,\"reserve_found\":%lu,\"primary_submitted\":%lu,\"reserve_submitted\":%lu,\"primary_accepted\":%lu,\"reserve_accepted\":%lu,\"primary_rejected\":%lu,\"reserve_rejected\":%lu,\"primary_stale\":%lu,\"reserve_stale\":%lu,\"primary_timeouts\":%lu,\"reserve_timeouts\":%lu,\"primary_diff\":%.12g,\"reserve_diff\":%.12g,\"pool_estimate_valid\":%s}",
+    "\"matrix_ms\":%lu,\"matrix_count\":%lu,\"tx_failures\":%lu,\"last_job_ms\":%lu,\"last_hash_ms\":%lu,\"mining_stack_free\":%lu,\"pool_window_ms\":%lu,\"benchmark_hps\":%.5f,\"reference_hps\":%.5f,\"bench_prepare_us\":%llu,\"bench_first_us\":%llu,\"bench_matrix_us\":%llu,\"bench_final_us\":%llu,\"core0_hashes\":%llu,\"core1_hashes\":%llu,\"dual_requested\":%s,\"dual_wanted\":%s,\"dual_reason\":%lu,\"dual_fallbacks\":%lu,\"core0_found\":%lu,\"core1_found\":%lu,\"core0_accepted\":%lu,\"core1_accepted\":%lu,\"core0_hps\":%.4f,\"core1_hps\":%.4f,\"late_resolved\":%lu,\"tx_lost_candidates\":%lu,\"inflight_limit\":%lu,\"queue_age_count\":%lu,\"queue_age_max_ms\":%lu,\"queue_age_sum_ms\":%llu,\"stale_clean\":%lu,\"stale_session\":%lu,\"stale_evicted\":%lu,\"stale_reused\":%lu,\"stale_invalid\":%lu,\"stale_unknown\":%lu,\"ack_min_ms\":%lu,\"ack_max_ms\":%lu,\"ack_p95_upper_ms\":%lu,\"ack_p99_upper_ms\":%lu,\"reject_stale\":%lu,\"reject_duplicate\":%lu,\"reject_low_diff\":%lu,\"reject_rate_limit\":%lu,\"reject_other\":%lu,\"disconnect_ack_silent\":%lu,\"disconnect_ack_stall\":%lu,\"disconnect_tcp\":%lu,\"disconnect_handshake\":%lu,\"disconnect_wifi\":%lu,\"rx_bytes\":%lu,\"rx_frames\":%lu,\"session_rx_bytes\":%lu,\"session_rx_frames\":%lu,\"rx_byte_age_ms\":%lu,\"rx_frame_age_ms\":%lu,\"rx_budget_hits\":%lu,\"rx_read_errors\":%lu,\"rx_partial_bytes\":%lu,\"rx_timeout_buffered\":%lu,\"rx_timeout_partial\":%lu,\"tx_frames\":%lu,\"tx_bytes\":%lu,\"tx_max_ms\":%lu,\"loop_max_gap_ms\":%lu,\"pool_loop_max_ms\":%lu,\"flush_max_ms\":%lu,\"loop_slow_count\":%lu,\"sample_missed\":%lu,\"internal_heap_free\":%lu,\"core0_matrix_ms_total\":%lu,\"core1_matrix_ms_total\":%lu,\"core0_matrix_count\":%lu,\"core1_matrix_count\":%lu,\"core0_hash_age_ms\":%lu,\"core1_hash_age_ms\":%lu,\"logger_skipped\":%lu,\"event_skipped\":%lu,\"tcp_rx_mode\":%lu,\"tcp_recv_calls\":%lu,\"tcp_recv_data\":%lu,\"tcp_recv_empty\":%lu,\"tcp_recv_interrupts\":%lu,\"tcp_recv_eof\":%lu,\"tcp_recv_errno\":%lu,\"tcp_rx_buffered\":%lu,\"active_pool\":%lu,\"pool_switches\":%lu,\"primary_found\":%lu,\"reserve_found\":%lu,\"primary_submitted\":%lu,\"reserve_submitted\":%lu,\"primary_accepted\":%lu,\"reserve_accepted\":%lu,\"primary_rejected\":%lu,\"reserve_rejected\":%lu,\"primary_stale\":%lu,\"reserve_stale\":%lu,\"primary_timeouts\":%lu,\"reserve_timeouts\":%lu,\"primary_diff\":%.12g,\"reserve_diff\":%.12g,\"pool_estimate_valid\":%s,\"pool_label\":\"%s\",\"pool_host\":\"%s\",\"pool_port\":%u,\"visit_id\":%lu,\"visit_accepted\":%lu,\"visit_rejected\":%lu}",
     deviceId.c_str(),bootId.c_str(),fw.c_str(),profile.c_str(),modeName(mode.load()),(unsigned long long)s.sample_unix_s,s.uptime_s,(unsigned long)s.cpu_mhz,s.local_hps,s.pool_mhs,(unsigned long long)s.hashes,
     (unsigned long)s.found,(unsigned long)s.submitted,(unsigned long)s.accepted,(unsigned long)s.rejected,s.accepted_wire_diff_sum,s.rejected_wire_diff_sum,
     (unsigned long)s.stale,(unsigned long)s.queue_dropped,(unsigned long)s.queue_depth,(unsigned long)s.ack_timeouts,(unsigned long)s.unmatched_acks,(unsigned long)s.abandoned,(unsigned long)s.inflight,
@@ -557,12 +569,12 @@ inline int formatSnapshotJson(const Snapshot &s,char *json,size_t capacity) {
     (unsigned long)s.reject_stale,(unsigned long)s.reject_duplicate,(unsigned long)s.reject_low_diff,(unsigned long)s.reject_rate_limit,(unsigned long)s.reject_other,
     (unsigned long)s.disconnect_ack_silent,(unsigned long)s.disconnect_ack_stall,(unsigned long)s.disconnect_tcp,(unsigned long)s.disconnect_handshake,(unsigned long)s.disconnect_wifi,
     (unsigned long)s.rx_bytes,(unsigned long)s.rx_frames,(unsigned long)s.session_rx_bytes,(unsigned long)s.session_rx_frames,(unsigned long)s.rx_byte_age_ms,(unsigned long)s.rx_frame_age_ms,(unsigned long)s.rx_budget_hits,(unsigned long)s.rx_read_errors,(unsigned long)s.rx_partial_bytes,(unsigned long)s.rx_timeout_buffered,(unsigned long)s.rx_timeout_partial,(unsigned long)s.tx_frames,(unsigned long)s.tx_bytes,(unsigned long)s.tx_max_ms,(unsigned long)s.loop_max_gap_ms,(unsigned long)s.pool_loop_max_ms,(unsigned long)s.flush_max_ms,(unsigned long)s.loop_slow_count,(unsigned long)s.sample_missed,(unsigned long)s.internal_heap_free,(unsigned long)s.core0_matrix_ms_total,(unsigned long)s.core1_matrix_ms_total,(unsigned long)s.core0_matrix_count,(unsigned long)s.core1_matrix_count,(unsigned long)s.core0_hash_age_ms,(unsigned long)s.core1_hash_age_ms,(unsigned long)s.logger_skipped,(unsigned long)s.event_skipped,
-    (unsigned long)s.tcp_rx_mode,(unsigned long)s.tcp_recv_calls,(unsigned long)s.tcp_recv_data,(unsigned long)s.tcp_recv_empty,(unsigned long)s.tcp_recv_interrupts,(unsigned long)s.tcp_recv_eof,(unsigned long)s.tcp_recv_errno,(unsigned long)s.tcp_rx_buffered,(unsigned long)s.active_pool,(unsigned long)s.pool_switches,(unsigned long)s.primary_found,(unsigned long)s.reserve_found,(unsigned long)s.primary_submitted,(unsigned long)s.reserve_submitted,(unsigned long)s.primary_accepted,(unsigned long)s.reserve_accepted,(unsigned long)s.primary_rejected,(unsigned long)s.reserve_rejected,(unsigned long)s.primary_stale,(unsigned long)s.reserve_stale,(unsigned long)s.primary_timeouts,(unsigned long)s.reserve_timeouts,s.primary_diff,s.reserve_diff,s.pool_estimate_valid?"true":"false");
+    (unsigned long)s.tcp_rx_mode,(unsigned long)s.tcp_recv_calls,(unsigned long)s.tcp_recv_data,(unsigned long)s.tcp_recv_empty,(unsigned long)s.tcp_recv_interrupts,(unsigned long)s.tcp_recv_eof,(unsigned long)s.tcp_recv_errno,(unsigned long)s.tcp_rx_buffered,(unsigned long)s.active_pool,(unsigned long)s.pool_switches,(unsigned long)s.primary_found,(unsigned long)s.reserve_found,(unsigned long)s.primary_submitted,(unsigned long)s.reserve_submitted,(unsigned long)s.primary_accepted,(unsigned long)s.reserve_accepted,(unsigned long)s.primary_rejected,(unsigned long)s.reserve_rejected,(unsigned long)s.primary_stale,(unsigned long)s.reserve_stale,(unsigned long)s.primary_timeouts,(unsigned long)s.reserve_timeouts,s.primary_diff,s.reserve_diff,s.pool_estimate_valid?"true":"false",pepewPoolLabel(s.pool_profile),s.pool_host,(unsigned)s.pool_port,(unsigned long)s.visit_id,(unsigned long)s.visit_accepted,(unsigned long)s.visit_rejected);
 }
 
 inline void sendSnapshot(WebServer &server,bool download) {
   Snapshot s={};if(xQueuePeek(snapshots,&s,0)!=pdTRUE){server.send(503,"text/plain","Snapshot not ready");return;}
-  constexpr size_t cap=4608;
+  constexpr size_t cap=5632;
   char *json=(char*)heap_caps_malloc(cap,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
   if(!json){server.send(503,"text/plain","Snapshot memory unavailable");return;}
   const int len=formatSnapshotJson(s,json,cap);
@@ -604,7 +616,7 @@ inline void serveUnifiedLog(){
   if(!adminAccess())return;
   if(!historyLock){management->send(503,"text/plain","History unavailable");return;}
   // Formatting/batching storage lives in PSRAM, never on the LAN task stack.
-  constexpr size_t RECORD=4608,BATCH=12288;
+  constexpr size_t RECORD=5632,BATCH=12288;
   char *mem=(char*)heap_caps_malloc(RECORD+BATCH,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
   if(!mem){management->send(503,"text/plain","Not enough PSRAM for export");return;}
   char *record=mem,*batch=mem+RECORD;
@@ -641,7 +653,7 @@ inline void serveUnifiedLog(){
   }
   for(uint64_t seq=er.first;ok&&ep&&seq<er.end;++seq){
     StratumEvent e={};xSemaphoreTake(historyLock,portMAX_DELAY);const bool found=stratumEvents.read(seq,e);xSemaphoreGive(historyLock);
-    n=snprintf(record,RECORD,"{\"type\":\"event\",\"uptime_ms\":%llu,\"event\":\"%s\",\"request_id\":%lu,\"generation\":%lu,\"value\":%lu,\"wire_diff\":%.12g,\"core\":%u,\"detail\":%u,\"session\":%lu,\"sequence\":%lu,\"aux1\":%lu,\"aux2\":%lu,\"pool\":%u}",(unsigned long long)e.uptime_ms,eventName(e.kind),(unsigned long)e.request_id,(unsigned long)e.generation,(unsigned long)e.value,e.wire_diff,(unsigned)e.core,(unsigned)e.detail,(unsigned long)e.session,(unsigned long)e.sequence,(unsigned long)e.aux1,(unsigned long)e.aux2,(unsigned)e.pool);
+    n=snprintf(record,RECORD,"{\"type\":\"event\",\"uptime_ms\":%llu,\"event\":\"%s\",\"request_id\":%lu,\"generation\":%lu,\"value\":%lu,\"wire_diff\":%.12g,\"core\":%u,\"detail\":%u,\"session\":%lu,\"sequence\":%lu,\"aux1\":%lu,\"aux2\":%lu,\"pool\":%u,\"pool_label\":\"%s\",\"pool_port\":%u,\"visit_id\":%lu}",(unsigned long long)e.uptime_ms,eventName(e.kind),(unsigned long)e.request_id,(unsigned long)e.generation,(unsigned long)e.value,e.wire_diff,(unsigned)e.core,(unsigned)e.detail,(unsigned long)e.session,(unsigned long)e.sequence,(unsigned long)e.aux1,(unsigned long)e.aux2,(unsigned)e.pool,pepewPoolLabel(e.profile_id),(unsigned)e.port,(unsigned long)e.visit_id);
     ok=!paused.load()&&found&&n>0&&size_t(n)<RECORD&&append(record,n);if(ok)++es;
   }
   xSemaphoreTake(historyLock,portMAX_DELAY);if(hp)history.unpin();if(ep)stratumEvents.unpin();xSemaphoreGive(historyLock);

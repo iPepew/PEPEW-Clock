@@ -13,5 +13,14 @@ int main(){
  assert(pepewPresetIndex("stratum-eu.pepepow.foztor.net",13232)==1);
  assert(pepewPresetIndex("custom.example.com",3333)==4);
  assert(strcmp(PEPEW_POOLS[1].name,"Foztor")==0);
+ PoolVisit v;
+ assert(v.acceptedSince(5733)==5733);
+ v.begin(5733,750);
+ assert(v.acceptedSince(5733)==0 && v.rejectedSince(750)==0);
+ assert(v.acceptedSince(5735)==2 && v.rejectedSince(785)==35);
+ v.begin(5735,785);
+ assert(v.number==2 && !v.acceptedSince(5735) && !v.rejectedSince(785));
+ assert(!strcmp(pepewPoolLabel(2),"Bowserlab") && !strcmp(pepewPoolLabel(3),"Zpool"));
+ assert(!strcmp(pepewPoolLabel(4),"Custom Pool"));
  puts("Mining config bounds and preset validation PASS");
 }
