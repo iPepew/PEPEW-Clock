@@ -19,6 +19,7 @@
 #include <atomic>
 #include <new>
 #include "network_guard.h"
+#include "mining_config.h"
 #include "web_theme.h"
 #include "web_panel.h"
 #include "web_login.h"
@@ -88,6 +89,13 @@ static std::atomic<uint32_t> pauseEpoch{0}, acknowledgedEpoch{0};
 static String adminPassword, csrf, deviceId, bootId;
 static String fw, profile, networkName, poolName, walletAddress, workerName, timezoneName;
 static uint16_t stratumPort=0;
+static QueueHandle_t miningConfigRequests=nullptr;
+// 0 idle, 1 queued, 2 testing, 3 saved, 4 reverted, 5 storage failure, 6 unchanged.
+static std::atomic<uint8_t> miningConfigState{0};
+static PepewMiningConfig lanPending={};
+inline void syncMiningConfig(){
+  if(miningConfigState.load()==3){poolName=lanPending.host;stratumPort=lanPending.port;walletAddress=lanPending.wallet;workerName=lanPending.worker;}
+}
 static WebServer *management=nullptr;
 // One writer (LAN task). Best-effort retained breadcrumb, not a crash dump.
 struct ExportMark {uint32_t magic,phase,rows,bytes,uptime,stack;};
@@ -342,12 +350,29 @@ inline void loginSubmit(){
   }
   authFailed=true;lastAuthFailure=now;management->send(401,"text/plain","Invalid sign-in");
 }
+inline void miningSettings(String &html){
+  syncMiningConfig();
+  html+=F("<h3>Select Mining Pool</h3><form id='mining-settings' method='post' action='/mining-settings'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'>");
+  const int selected=pepewPresetIndex(poolName.c_str(),stratumPort);
+  for(int i=0;i<5;i++){
+    html+=F("<label class='pool-card'><input type='radio' name='preset' value='");html+=String(i);html+="'";
+    if(i==selected)html+=" checked";html+=F("><span><strong>");html+=i<4?PEPEW_POOLS[i].name:"Custom Pool";html+=F("</strong><small>");
+    if(i<4){html+=PEPEW_POOLS[i].host;html+=":";html+=String(PEPEW_POOLS[i].port);}else html+="Manual Stratum settings";
+    html+=F("</small></span></label>");
+  }
+  html+=F("<label>Wallet address</label><input name='wallet' maxlength='80' required value='");html+=escapeHtml(walletAddress);
+  html+=F("'><label>Worker name</label><input name='worker' maxlength='24' value='");html+=escapeHtml(workerName);
+  html+=F("'><details id='pool-advanced'");if(selected==4)html+=" open";
+  html+=F("><summary>Advanced Pool Settings</summary><label>Stratum host</label><input name='host' maxlength='80' value='");html+=escapeHtml(poolName);
+  html+=F("'><label>Port</label><input name='port' type='number' min='1' max='65535' value='");html+=String(stratumPort);
+  html+=F("'><label>Pool password</label><input name='poolpass' type='password' maxlength='128' autocomplete='new-password'><small>Blank keeps the password for the same endpoint; a new preset uses its default.</small></details><button id='mining-save'>Save &amp; Apply</button><small>Tests the new pool before saving. No device restart. Reverts if no accepted share within 120 seconds.</small><p id='mining-result' role='status'></p></form>");
+}
 inline void serveHome() {
   if(!adminAccess())return;
   Snapshot s={};const bool ready=xQueuePeek(snapshots,&s,0)==pdTRUE;
   String html;html.reserve(3600);
   html=pepewPage("PEPEW Clock Local Access",fw.c_str());
-  html+=F("<p class='sub'>Local Access</p><nav aria-label='Sections'><a href='#overview' aria-current='location'>Overview</a><a href='#settings'>Settings</a><a href='#diagnostics'>Monitoring</a><a href='#system'>System</a></nav><section id='overview'><h2>Overview</h2>");
+  html+=F("<p class='sub'>Local Access</p><nav aria-label='Sections'><a href='#overview' aria-current='location'>Overview</a><a href='#settings'>Settings</a><a href='#diagnostics'>Logs</a><a href='#system'>System</a></nav><section id='overview'><h2>Overview</h2>");
   html+=F("<div class='overview-rates'><div><small>Pool estimate</small><strong id='poolrate'>");
   if(ready&&s.pool_estimate_valid){html+=String(s.pool_mhs,3);html+=" MH/s";}else html+="--";
   html+=F("</strong></div><div><small>Physical rate</small><strong id='physicalrate'>");
@@ -364,10 +389,8 @@ inline void serveHome() {
   html+=F("</dd><dt>Uptime</dt><dd id='uptime'>");
   if(ready){const uint64_t seconds=uint64_t(s.uptime_s);html+=String((unsigned long)(seconds/86400));html+="d ";html+=String((unsigned long)((seconds/3600)%24));html+="h ";html+=String((unsigned long)((seconds/60)%60));html+="m";}else html+="--";
   html+=F("</dd></dl><small id='live-status' role='status'>Snapshot</small><div class='action-stack'><a class='action-button' href='#diagnostics'>Download Logs</a></div><script src='/panel.js' defer></script>");
-  html+=F("</section><section id='settings'><h2>Settings</h2><dl><dt>Wi-Fi</dt><dd>");
-  html+=escapeHtml(networkName);html+=F("</dd><dt>Wallet</dt><dd>");html+=escapeHtml(walletAddress);
-  html+=F("</dd><dt>Pool</dt><dd>");html+=escapeHtml(poolName);html+=":";html+=String(stratumPort);
-  html+=F("</dd><dt>Worker</dt><dd>");html+=escapeHtml(workerName);html+=F("</dd><dt>Clock time zone</dt><dd>");html+=escapeHtml(timezoneName.length()?timezoneName:String("Europe/Moscow (legacy default)"));html+=F("</dd></dl><form method='post' action='/miner-mode'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'><fieldset class='compact-mode'><legend>Mining mode</legend><div class='mode-grid'><button type='submit' class='action-button' name='mode' value='dual' id='mode-dual'>Dual (auto)</button><button type='submit' class='action-button' name='mode' value='single' id='mode-single'>Single</button></div><small>Single is saved across restarts.</small></fieldset></form><div class='action-stack'><a class='action-button' href='/timezone'>Change Time Zone</a><small>Open the setup wizard to change Wi-Fi, wallet or pool.</small><form method='post' action='/setup'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'><button class='action-button'>Open Setup Wizard</button></form></div></section><section id='diagnostics'><h2>Monitoring</h2><p>Current mode: <strong>");
+  html+=F("</section><section id='settings'><h2>Settings</h2>");miningSettings(html);
+  html+=F("<h3>Device Settings</h3><dl><dt>Wi-Fi</dt><dd>");html+=escapeHtml(networkName);html+=F("</dd><dt>Clock time zone</dt><dd>");html+=escapeHtml(timezoneName.length()?timezoneName:String("Europe/Moscow (legacy default)"));html+=F("</dd></dl><form method='post' action='/miner-mode'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'><fieldset class='compact-mode'><legend>Mining mode</legend><div class='mode-grid'><button type='submit' class='action-button' name='mode' value='dual' id='mode-dual'>Dual (auto)</button><button type='submit' class='action-button' name='mode' value='single' id='mode-single'>Single</button></div><small>Single is saved across restarts.</small></fieldset></form><div class='action-stack'><a class='action-button' href='/timezone'>Change Time Zone</a><small>Change Wi-Fi or local access credentials only using the separate recovery wizard.</small><form method='post' action='/setup'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'><button class='action-button'>Wi-Fi &amp; Access Setup</button></form></div></section><section id='diagnostics'><h2>Logs</h2><p>Current mode: <strong>");
   const uint8_t current=mode.load();html+=modeName(current);
   html+=F("</strong></p><form method='post' action='/diagnostics'><input type='hidden' name='csrf' value='");html+=csrf;
   html+=F("'><fieldset><legend>Data Logger mode</legend>");
@@ -399,6 +422,36 @@ inline bool verifiedPost() {
   if(!adminAccess())return false;
   if(!sameSecret(management->arg("csrf"),csrf)){management->send(403,"text/plain","Invalid CSRF token");return false;}
   return true;
+}
+inline void saveMiningSettings(){
+  if(!verifiedPost())return;
+  syncMiningConfig();
+  const uint8_t state=miningConfigState.load();
+  if(state==1||state==2||!miningConfigRequests||resetRequested.load()||setupRequested.load()){management->send(409,"text/plain","Another device operation is active");return;}
+  const String preset=management->arg("preset");
+  if(preset.length()!=1||preset[0]<'0'||preset[0]>'4'){management->send(400,"text/plain","Invalid pool");return;}
+  const int i=preset[0]-'0';
+  String w=management->arg("wallet"),wr=management->arg("worker"),h=management->arg("host"),pp=management->arg("poolpass");
+  w.trim();wr.trim();h.trim();pp.trim();if(!wr.length())wr="esp32";
+  uint16_t port=0;
+  if(i<4){h=PEPEW_POOLS[i].host;port=PEPEW_POOLS[i].port;}
+  else {const String p=management->arg("port");if(!pepewParsePort(p.c_str(),p.length(),port)){management->send(400,"text/plain","Invalid port");return;}}
+  if(w.length()>80||wr.length()>24||h.length()>80||pp.length()>128){management->send(400,"text/plain","Invalid settings length");return;}
+  if(strlen(w.c_str())!=w.length()||strlen(wr.c_str())!=wr.length()||strlen(h.c_str())!=h.length()||strlen(pp.c_str())!=pp.length()){management->send(400,"text/plain","Invalid characters");return;}
+  PepewMiningConfig next={};next.magic=PEPEW_CONFIG_MAGIC;next.port=port;
+  strcpy(next.wallet,w.c_str());strcpy(next.worker,wr.c_str());strcpy(next.host,h.c_str());
+  strcpy(next.password,pp.length()?pp.c_str():(i<4?PEPEW_POOLS[i].password:"x"));
+  if(!pepewMiningConfigValid(next)){management->send(400,"text/plain","Check wallet, worker and pool settings");return;}
+  if(!pp.length()&&h==poolName&&port==stratumPort)next.password[0]=0;
+  lanPending=next;
+  miningConfigState.store(1);
+  if(xQueueSend(miningConfigRequests,&next,0)!=pdTRUE){miningConfigState.store(0);management->send(503,"text/plain","Request queue busy");return;}
+  management->send(202,"text/plain","Testing new mining settings...");
+}
+inline void miningSettingsStatus(){
+  if(!adminAccess())return;
+  syncMiningConfig();
+  management->send(200,"text/plain",String(miningConfigState.load()));
 }
 inline void saveMiningMode(){
   if(!verifiedPost())return;
@@ -639,7 +692,7 @@ inline void task(void*) {
     }
     if(!management){
       management=new(std::nothrow) WebServer(80);
-      if(management){management->collectHeaders(keys,1);management->on("/",HTTP_GET,serveHome);management->on("/login",HTTP_GET,loginPage);management->on("/login",HTTP_POST,loginSubmit);management->on("/login.js",HTTP_GET,loginScript);management->on("/logout",HTTP_POST,logout);management->on("/miner-mode",HTTP_POST,saveMiningMode);management->on("/snapshot.json",HTTP_GET,serveAdminSnapshot);management->on("/logs.ndjson",HTTP_GET,serveUnifiedLog);management->on("/history/clear/review",HTTP_POST,reviewClearHistory);management->on("/history/clear",HTTP_POST,clearHistory);management->on("/panel.js",HTTP_GET,panelScript);management->on("/diagnostics",HTTP_POST,saveMode);management->on("/timezone",HTTP_GET,timezonePage);management->on("/timezone",HTTP_POST,saveTimezone);management->on("/timezone.js",HTTP_GET,timezoneScript);management->on("/setup",HTTP_POST,openSetup);management->on("/setup/confirm",HTTP_POST,confirmSetup);management->on("/reset",HTTP_POST,resetWarning);management->on("/reset/review",HTTP_POST,resetReview);management->on("/reset/confirm",HTTP_POST,resetConfirm);management->begin();}
+      if(management){management->collectHeaders(keys,1);management->on("/",HTTP_GET,serveHome);management->on("/login",HTTP_GET,loginPage);management->on("/login",HTTP_POST,loginSubmit);management->on("/login.js",HTTP_GET,loginScript);management->on("/logout",HTTP_POST,logout);management->on("/miner-mode",HTTP_POST,saveMiningMode);management->on("/mining-settings",HTTP_POST,saveMiningSettings);management->on("/mining-settings/status",HTTP_GET,miningSettingsStatus);management->on("/snapshot.json",HTTP_GET,serveAdminSnapshot);management->on("/logs.ndjson",HTTP_GET,serveUnifiedLog);management->on("/history/clear/review",HTTP_POST,reviewClearHistory);management->on("/history/clear",HTTP_POST,clearHistory);management->on("/panel.js",HTTP_GET,panelScript);management->on("/diagnostics",HTTP_POST,saveMode);management->on("/timezone",HTTP_GET,timezonePage);management->on("/timezone",HTTP_POST,saveTimezone);management->on("/timezone.js",HTTP_GET,timezoneScript);management->on("/setup",HTTP_POST,openSetup);management->on("/setup/confirm",HTTP_POST,confirmSetup);management->on("/reset",HTTP_POST,resetWarning);management->on("/reset/review",HTTP_POST,resetReview);management->on("/reset/confirm",HTTP_POST,resetConfirm);management->begin();}
     }
     if(sessionToken.length() && (millis()-sessionSeen>=1800000U || millis()-sessionBorn>=28800000U)){sessionToken="";csrf="";}
     if(management)management->handleClient();
@@ -656,11 +709,13 @@ inline void begin(const char *version,const char *deviceProfile,const String &ss
   fw=version;profile=deviceProfile;networkName=ssid;poolName=poolHost;stratumPort=port;walletAddress=wallet;workerName=worker;timezoneName=zone;
   char id[17];snprintf(id,sizeof(id),"%012llx",(unsigned long long)ESP.getEfuseMac());deviceId=id;bootId=randomHex();csrf=randomHex();
   snapshots=xQueueCreate(1,sizeof(Snapshot));if(!snapshots)return;
+  miningConfigRequests=xQueueCreate(1,sizeof(PepewMiningConfig));
   historyLock=xSemaphoreCreateMutex(); // failure disables history, not LAN or mining
   mode.store(saved<=DEBUG?saved:OFF);
   started.store(true);
   if(xTaskCreatePinnedToCore(task,"lan_diag",12288,nullptr,1,nullptr,0)!=pdPASS){
     started.store(false);vQueueDelete(snapshots);snapshots=nullptr;
+    if(miningConfigRequests){vQueueDelete(miningConfigRequests);miningConfigRequests=nullptr;}
     if(historyLock){vSemaphoreDelete(historyLock);historyLock=nullptr;}
   }
 }
