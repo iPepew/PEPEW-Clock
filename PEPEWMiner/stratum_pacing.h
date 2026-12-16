@@ -7,11 +7,14 @@ struct PepewAutoPace {
   static constexpr uint32_t MIN_GAP=500;
   static constexpr uint32_t START_GAP=1200;
   static constexpr uint32_t NORMAL_BACKOFF_CAP=2500;
-  static constexpr uint32_t RECOVERY_GAP=2500;
-  static constexpr uint32_t RECOVERY_CAP=5000;
+  // Silence alone does not establish a pool rate limit. Retry at the
+  // conservative baseline instead of locking into the explicit limit mode.
+  static constexpr uint32_t SILENCE_GAP=START_GAP;
+  static constexpr uint8_t SILENCE_WINDOW=2;
   static constexpr uint8_t OUTCOMES=12;
   static constexpr uint8_t RECOVERY_ACKS=24;
   uint8_t window=4,observed=0,accepted=0,missed=0,rejected=0,slow=0,pressure=0;
+  // Reserved for an explicit pool rate-limit reply, not a silent socket.
   bool recovering=false;
   uint8_t recoverySuccess=0;
   void clearFeedback(){observed=accepted=missed=rejected=slow=pressure=0;}
@@ -49,8 +52,9 @@ struct PepewAutoPace {
   void reject(uint32_t &gap,bool backlog){feedback(gap,backlog,2,0);}
   void limited(uint32_t &gap,uint32_t ceiling){clearFeedback();window=1;gap=ceiling;recovering=true;recoverySuccess=0;}
   void stalled(uint32_t &gap){
-    recovering=true;recoverySuccess=0;window=1;
-    gap=gap<RECOVERY_GAP?RECOVERY_GAP:RECOVERY_CAP;
+    recoverySuccess=0;clearFeedback();
+    if(recovering){window=1;return;} // honor explicit pool limit across reconnects
+    window=SILENCE_WINDOW;gap=SILENCE_GAP;
   }
 };
 inline bool pepewRateLimitText(const char *s){

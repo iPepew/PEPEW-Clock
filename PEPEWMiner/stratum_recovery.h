@@ -16,7 +16,7 @@ static inline bool pepewAutoAckStalled(uint32_t now,uint32_t firstSubmit,uint32_
 }
 
 // Controlled fallback experiment: only natural ACK-silent reconnects at the
-// same capped pacing profile count. No forced reconnect of a healthy socket.
+// same baseline pacing profile count. No forced reconnect of a healthy socket.
 struct PepewRxProbe {
   bool preferDirect=true;
   uint8_t cappedStalls=0,positiveRun=0;
