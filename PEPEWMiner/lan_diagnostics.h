@@ -356,6 +356,7 @@ inline void miningSettings(String &html){
   const int selected=pepewPresetIndex(poolName.c_str(),stratumPort);
   for(int i=0;i<5;i++){
     html+=F("<label class='pool-card'><input type='radio' name='preset' value='");html+=String(i);html+="'";
+    if(i<4){html+=F(" data-host='");html+=PEPEW_POOLS[i].host;html+=F("' data-port='");html+=String(PEPEW_POOLS[i].port);html+="'";}
     if(i==selected)html+=" checked";html+=F("><span><strong>");html+=i<4?PEPEW_POOLS[i].name:"Custom Pool";html+=F("</strong><small>");
     if(i<4){html+=PEPEW_POOLS[i].host;html+=":";html+=String(PEPEW_POOLS[i].port);}else html+="Manual Stratum settings";
     html+=F("</small></span></label>");

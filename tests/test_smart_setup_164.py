@@ -6,9 +6,9 @@ src=(root/'PEPEWMiner/PEPEWMiner.ino').read_text()
 lan=(root/'PEPEWMiner/lan_diagnostics.h').read_text()
 assert 'PepewQR::encode' in src and 'WIFI:T:WPA;S:' in src
 assert 'setupQrUrl' not in src and 'setupQrAt' not in src
-assert 'setupPair.confirm(' in src and 'setupPair.claim(' in src
-assert 'setupCookie("pepew_pair",setupPairToken)' in src and 'setupSessionPeer!=' in src
-assert 'web.on("/login",HTTP_GET' in src and 'web.on("/pair/claim",HTTP_POST' in src
+assert 'Another setup request is pending' not in src and '/pair/claim' not in src
+assert 'if(displayEnabled())return true;' in src and 'setupSessionPeer!=' in src
+assert 'web.on("/login",HTTP_GET' in src and 'WiFi.softAPgetStationNum()!=1' in src
 assert 'WiFi.scanNetworks(true,false)' in src and 'WiFi.scanDelete()' in src
 assert 'WIFI_RECOVERY_MS=180000UL' in src and 'now-bootQrAt>=15000UL' in src
 assert 's!=ssid' in src and 'getString("pass","")==p' in src

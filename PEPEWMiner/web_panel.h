@@ -45,6 +45,51 @@ async function refresh(){
  }catch(e){set('live-status','Snapshot unavailable; retrying');}
  finally{clearTimeout(timeout);busy=false;}
 }
+const settings=document.getElementById('mining-settings');
+if(settings){
+ const save=document.getElementById('mining-save'),result=document.getElementById('mining-result'),advanced=document.getElementById('pool-advanced');
+ const controls=Array.from(settings.querySelectorAll('input,button'));
+ const lock=busy=>controls.forEach(e=>{e.disabled=busy;});
+ settings.addEventListener('change',e=>{
+   if(e.target.name!=='preset')return;
+   settings.elements.poolpass.value='';
+   if(e.target.value==='4'){advanced.open=true;}
+   else{settings.elements.host.value=e.target.dataset.host;settings.elements.port.value=e.target.dataset.port;advanced.open=false;}
+ });
+ let checking=false,waiting=false;
+ async function check(){
+   if(checking)return;checking=true;
+   const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),3500);
+   try{
+     const r=await fetch('/mining-settings/status',{cache:'no-store',signal:controller.signal});
+     if(!r.ok){if(waiting)result.textContent='Cannot read status. Refresh this page to check.';return;}
+     const state=Number(await r.text());
+     if(state===1||state===2){waiting=true;lock(true);result.textContent='Testing new pool...';}
+     else{
+       if(waiting){waiting=false;location.reload();return;}
+       lock(false);
+       if(state===3)result.textContent='Settings saved. Mining resumed.';
+       else if(state===4)result.textContent='Previous settings restored: new pool did not accept a share.';
+       else if(state===5)result.textContent='Storage error. Previous settings restored.';
+       else if(state===6)result.textContent='Settings unchanged.';
+     }
+   }catch(_){if(waiting)result.textContent='Status unavailable; retrying.';}
+   finally{clearTimeout(timeout);checking=false;}
+ }
+ settings.addEventListener('submit',async e=>{
+   e.preventDefault();if(waiting||checking)return;
+   const data=new URLSearchParams(new FormData(settings));lock(true);
+   const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),6000);
+   try{
+     const r=await fetch('/mining-settings',{method:'POST',body:data,cache:'no-store',signal:controller.signal});
+     result.textContent=await r.text();
+     if(r.status===202){waiting=true;settings.elements.poolpass.value='';await check();}
+     else lock(false);
+   }catch(_){waiting=true;result.textContent='Request status uncertain; checking.';await check();}
+   finally{clearTimeout(timeout);}
+ });
+ check();setInterval(()=>{if(waiting)check();},2000);
+}
 refresh();setInterval(refresh,10000);document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh();});
 })();
 )JS";

@@ -26,6 +26,11 @@ a.action-button:active,button.action-button:active{filter:brightness(.91)}
 button.action-button.danger{background:#34232e;border-color:#a65a64;color:#ffb5bb}
 .action-stack.separated{margin-top:20px;padding-top:14px;border-top:1px solid #34465e}
 @media(max-width:420px){a.action-button,button.action-button{min-height:48px;font-size:15px}}
+.pool-card{display:flex;align-items:center;gap:12px;padding:14px;border:1px solid #40546a;border-radius:12px;background:#172438;cursor:pointer;margin:8px 0}
+.pool-card:has(input:checked){border-color:#b9fa57;background:#24372c}
+.pool-card span{min-width:0;overflow-wrap:anywhere}.pool-card small{font-weight:400;font-size:12px}.pool-card input{flex:none}
+nav a{white-space:nowrap;overflow-wrap:normal;font-size:12px}
+@media(max-width:420px){nav{grid-template-columns:repeat(4,minmax(0,1fr));margin-inline:0;gap:3px;padding:4px}nav a{font-size:11px;padding:6px 1px}}
 </style>
 )CSS";
 inline String pepewPage(const char *title,const char *version) {

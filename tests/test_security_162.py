@@ -9,8 +9,9 @@ assert 'http.writeToStream(&sink)' in src and 'PriceBodySink::LIMIT' in src
 assert 'sameSecret(web.arg("password"),setupKey)' in src
 assert 'sameSecret(web.arg("nonce"),setupLoginNonce)' in src
 assert 'setupSession.length()!=32 || !authorizedCookie || setupSessionPeer!=' in src
-assert 'setupPair.peer!=peer||!setupCookie("pepew_pair",setupPairToken)' in src
-assert 'sameSecret(web.arg("csrf"),setupPairCsrf)' in src
+assert 'WiFi.getMode()!=WIFI_AP' in src and 'WiFi.softAPgetStationNum()!=1' in src
+assert 'if(!setupLocal())return false;' in src and 'if(displayEnabled())return true;' in src
+assert '/pair/claim' not in src
 assert 'HttpOnly; SameSite=Strict' in src and 'setupLocal()' in src
 assert 'setupLastFailure<3000UL' in src
 assert 'web.arg("csrf")!=setupCsrf' in src and 'htmlEscape(poolPassword)' not in src
