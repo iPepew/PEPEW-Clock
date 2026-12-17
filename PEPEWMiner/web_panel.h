@@ -31,13 +31,23 @@ async function refresh(){
   if(response.status===401){location.replace('/login');return;}
   if(!response.ok)throw Error('HTTP '+response.status);
   const s=await response.json();
-  set('poolrate',s.pool_estimate_valid===false?'--':Number(s.pool_mhs).toFixed(3)+' MH/s');
+  const model=s.rate_model==='experimental_ack',live=s.pool_connected&&s.authorized&&s.active;
+  const total=s.visit_accepted+s.visit_rejected;
+  set('rate-label',model?'ACK estimate':'Pool estimate');
+  set('poolrate',s.pool_estimate_valid?Number(s.pool_mhs).toFixed(3)+' MH/s':
+    model&&live&&s.model_hps>0?'~'+Number(s.model_hps).toPrecision(4)+' H/s':'--');
+  set('pool-server',s.pool_host+':'+s.pool_port);set('rate-source',model?'Experimental · current visit · unverified':s.rate_model==='edison_300s'?'Edison · 5 min estimate':'Unknown profile');
+  set('wire-diff',s.wire_diff||'--');set('net-diff',s.net_diff||'--');
+  set('accept-ratio',total?(100*s.visit_accepted/total).toFixed(2)+'%':'--');
+  set('last-accept',s.visit_accepted?s.last_accept_s+' s ago':'None');
+  set('last-error',s.last_error||'--');set('pool-age',uptime(s.visit_s));
   set('active-pool',s.pool_label);
   set('physicalrate',Number(s.local_hps).toFixed(2)+' H/s');
-  set('shares',s.visit_accepted+' / '+s.visit_rejected);set('uptime',uptime(s.uptime_s));
+  set('share-a',s.visit_accepted);set('share-r',s.visit_rejected);set('uptime',uptime(s.uptime_s));
   const running=s.pool_connected&&s.authorized&&s.active;
-  set('connected',running?'Mining':s.pool_connected?'Waiting for work':'Disconnected');
-  const status=document.getElementById('connected');if(status)status.dataset.state=running?'running':'waiting';
+  set('connected',!s.pool_connected?(s.retry_s?'Retry in '+s.retry_s+' s':'Disconnected'):
+    !running?'Waiting for work':s.reject_run>=3?'Rejected '+(s.last_error||''):s.visit_accepted?'Mining':'Waiting for shares');
+  const status=document.getElementById('connected');if(status)status.dataset.state=running&&s.visit_accepted&&s.reject_run<3?'running':'waiting';
   set('live-status','Updated '+new Date().toLocaleTimeString());
   set('core-mode',s.dual_requested?'Dual core':'Single core');
   const dual=document.getElementById('mode-dual'),single=document.getElementById('mode-single');

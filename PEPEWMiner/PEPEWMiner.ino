@@ -1,4 +1,4 @@
-// PEPEW Clock 1.7.2 — ESP32-S3 N16R8 + 2.8" ILI9341 320x240
+// PEPEW Clock 1.7.5 — ESP32-S3 N16R8 + 2.8" ILI9341 320x240
 // Based on the PEPEW Miner v1.2 working Stratum/HooHash experimental source.
 // GPL-3.0-or-later. Preserve existing license notices; release via signed OTA only.
 #include <Arduino.h>
@@ -30,6 +30,7 @@
 #include "network_guard.h"
 #include "lan_diagnostics.h"
 #include "pool_rate_window.h"
+#include "pool_model.h"
 #include "stratum_recovery.h"
 #include "stratum_jobs.h"
 #include "stratum_pacing.h"
@@ -49,7 +50,7 @@
 #include <ctype.h>
 #include <atomic>
 
-#define FW_VERSION "1.7.4"
+#define FW_VERSION "1.7.5"
 #define PEPEW_BENCHMARK_BUILD FW_VERSION
 // The WORKING wiring verified with v1.4.x. DO NOT use the old v1.2 ZIP pin order.
 #define TFT_CS   10
@@ -98,8 +99,11 @@ static PepewRejectGuard rejectGuard;
 static constexpr bool RESERVE_PROFILE_VERIFIED=false;
 static bool primaryEdison=false;
 static PoolVisit visit;
+static VisitWork visitWork;
+static uint64_t rateSeconds(){return uint64_t(esp_timer_get_time())/1000000ULL;}
 static bool refreshVisit=false;
-static uint8_t poolProfile(){return poolRoute.route?1:pepewPresetIndex(poolHost.c_str(),poolPort);}
+static uint8_t poolProfile(){if(poolPort==8335 && poolHost==PEPEW_POOLS[4].host)return 3;
+  return poolRoute.route?1:pepewPresetIndex(poolHost.c_str(),poolPort);}
 static bool verifiedPoolEstimate(){return primaryEdison&&!poolRoute.route;}
 static uint32_t rejectQuarantines=0;
 static uint32_t rejectCooldownMs=0;
@@ -600,7 +604,8 @@ void drawPick(int frame,bool moving) {
 }
 void drawRate(bool force=false) {
   const bool estimated=pepewUsePoolEstimate(verifiedPoolEstimate(),online&&authorized&&active,poolRateMhs,poolRateWindowMs);
-  const double rate=estimated?poolRateMhs:(isfinite(realRate)&&realRate>=0?realRate:0.0);
+  const bool modeled=usesHooTarget(poolProfile())&&online&&active&&authorized&&visitWork.sum>0;
+  const double rate=estimated?poolRateMhs:(modeled?visitWork.modelHps(rateSeconds()):(isfinite(realRate)&&realRate>=0?realRate:0.0));
   const char *name=pepewPoolLabel(poolProfile());
   const bool live=online&&authorized&&active;
   const char *unit=estimated?" MH/s":" H/s";
@@ -608,13 +613,15 @@ void drawRate(bool force=false) {
   if(rate>=100000.0)snprintf(shown,sizeof(shown),"%.1e",rate);
   else if(rate>=1000.0)snprintf(shown,sizeof(shown),"%.0f",rate);
   else snprintf(shown,sizeof(shown),"%.2f",rate);
-  snprintf(key,sizeof(key),"%s%s%s%d",shown,unit,name,(int)live);
+  const char *state=!live?(online?" wait":(strlen(name)>10?" off":" offline")):
+      (visitWork.failures>=3?" reject":(estimated?" est":(modeled?" model":" local")));
+  snprintf(key,sizeof(key),"%s%s%s%s",shown,unit,name,state);
   if(!force && strcmp(key,lastRateShown)==0) return;
   snprintf(lastRateShown,sizeof(lastRateShown),"%s",key);
   tft.fillRect(45,156,113,29,BLACK);
   tft.setTextSize(strlen(shown)>6?1:2);tft.setTextColor(CYAN);tft.setCursor(45,157);
   tft.print(shown);tft.setTextSize(1);tft.print(unit);
-  tft.setCursor(45,176);tft.setTextColor(WHITE);tft.print(name);tft.print(live?"":(online?" wait":(strlen(name)>10?" off":" offline")));
+  tft.setCursor(45,176);tft.setTextColor(WHITE);tft.print(name);tft.print(state);
 }
 void drawShares(bool force=false) {
   if(force || lastDisplayA!=visit.acceptedSince(accepted)) {
@@ -952,13 +959,10 @@ String item(cJSON *a,int i) {
   const char *s=cJSON_GetStringValue(cJSON_GetArrayItem(a,i));return s?s:"";
 }
 void setTarget(double wire) {
-  // v1.2 Lab Pool uses wire difficulty scale 65536.
-  double value=ldexp(65535.0,224)/(wire/65536.0);
-  if(value>=ldexp(1.0,256)) {memset(target,255,32);return;}
-  for(int i=0;i<32;i++) {
-    int shift=248-8*i;target[i]=(uint8_t)ldexp(value,-shift);
-    value-=ldexp((double)target[i],shift);
-  }
+  // Keep the legacy convention for Edison and unknown custom hosts.
+  const double diff1=usesHooTarget(poolProfile())?ldexp(65535.0,208):ldexp(65535.0,224);
+  encodeThreshold(diff1/(wire/65536.0),target);
+  includeBlockThreshold(visitWork.bits,target);
 }
 // Portable, host-validated double SHA-256 (no mbedTLS dependency).
 void sha256d(const uint8_t *data,size_t size,uint8_t *digest) {
@@ -988,6 +992,7 @@ bool newJob(cJSON *p) {
   }
   memcpy(h+36,branch,32);
   for(int i=0;i<36;i+=4) std::reverse(h+i,h+i+4);
+  visitWork.bits=(uint32_t(h[72])<<24)|(uint32_t(h[73])<<16)|(uint32_t(h[74])<<8)|h[75];
   std::reverse(h+68,h+72);std::reverse(h+72,h+76);
   setTarget(nextDiff);jobDiff=nextDiff;
   job=id;jobTime=tm;
@@ -995,7 +1000,7 @@ bool newJob(cJSON *p) {
   publishMiningWork(h,target);
   const uint32_t generation=activeGeneration();
   if(!submitJobs.put(generation,id.c_str(),extra2.c_str(),tm.c_str(),jobDiff,cJSON_IsTrue(cJSON_GetArrayItem(p,8))))return false;
-  LanDiagnostics::recordEvent(LanDiagnostics::EV_NOTIFY,0,generation,shareQueue?uxQueueMessagesWaiting(shareQueue):0,jobDiff,255,cJSON_IsTrue(cJSON_GetArrayItem(p,8))?1:0);
+  LanDiagnostics::recordEvent(LanDiagnostics::EV_NOTIFY,0,generation,shareQueue?uxQueueMessagesWaiting(shareQueue):0,jobDiff,255,cJSON_IsTrue(cJSON_GetArrayItem(p,8))?1:0,visitWork.bits,usesHooTarget(poolProfile())?208:224);
   SerialTrace::event("JOB\tgen=%lu\tjob=%s\twireDiff=%.9g\tntime=%s",
      (unsigned long)generation,job.c_str(),jobDiff,jobTime.c_str());
   // Detailed headers (150+ hex chars) are useful only during PoW debugging;
@@ -1017,7 +1022,7 @@ static void selectPool(uint8_t next,uint8_t reason){
   routePace[old]=autoPace;routeGap[old]=submitMinGapMs;
   autoPace=routePace[next];autoPace.sessionReset();
   submitMinGapMs=pacingAuto?routeGap[next]:pacingFloorMs;
-  poolRateWindow.clear();poolRateMhs=0;poolRateWindowMs=0;
+  visitWork.begin(rateSeconds());poolRateWindow.clear();poolRateMhs=0;poolRateWindowMs=0;
   routeFirstAckAt=0;
   LanDiagnostics::setActivePool(next);
   LanDiagnostics::recordEvent(LanDiagnostics::EV_POOL_SWITCH,0,activeGeneration(),poolRoute.switches,0,255,reason,old,next);
@@ -1066,7 +1071,7 @@ void drop(const char *reason) {
   lastSubmitAt=0;sessionConnectedAt=0;lastMatchedAckAt=0;
   // Do NOT zero the hashrate meter on a network event. Its real-hash
   // 30s window naturally decays while the mining worker is paused.
-  nextDiff=jobDiff=0;line="";extra1="";extra2="";
+  visitWork.bits=0;nextDiff=jobDiff=0;line="";extra1="";extra2="";
   retryAt=millis()+5000;note(reason);
   if(incompatible){
     ++rejectQuarantines;
@@ -1132,7 +1137,7 @@ void clearOutstanding(int i) {
 }
 static bool checkRejectGuard(bool positive,PepewReject rejection){
   if(positive)rejectCooldownMs=0;
-  const uint8_t streak=rejectGuard.outcome(!positive&&rejection==POOL_REJECT_LOW_DIFF);
+  const uint8_t streak=rejectGuard.outcome(!positive&&(rejection==POOL_REJECT_LOW_DIFF || (usesHooTarget(poolProfile()) && rejection==POOL_REJECT_OTHER && visitWork.code==25)));
   if(streak==3){SerialTrace::event("LOW_DIFF_WARNING\tstreak=3");LanDiagnostics::recordEvent(LanDiagnostics::EV_REJECT_GUARD,0,activeGeneration(),streak,jobDiff,255,1);}
   if(streak>=5){
     SerialTrace::event("LOW_DIFF_QUARANTINE\tstreak=%u",(unsigned)streak);
@@ -1199,10 +1204,11 @@ void message(cJSON *root) {
     const PepewReject rejection=positive?POOL_REJECT_OTHER:pepewClassifyReject(cJSON_IsNumber(cJSON_GetArrayItem(err,0))?cJSON_GetArrayItem(err,0)->valueint:0,cJSON_IsArray(err)?item(err,1).c_str():nullptr);
     if(positive) {
       accepted++;++coreAccepted[outstanding[index].core];acceptedWireDiffSum+=outstanding[index].wireDiff;++routeAccepted[poolRoute.route];routeAcceptedDiff[poolRoute.route]+=outstanding[index].wireDiff;
-      if(verifiedPoolEstimate())poolRateWindow.credit((uint64_t)esp_timer_get_time()/1000000ULL,outstanding[index].wireDiff);
+      visitWork.credit(rateSeconds(),outstanding[index].wireDiff);
+      if(verifiedPoolEstimate())poolRateWindow.credit(rateSeconds(),outstanding[index].wireDiff);
     }
     else {
-      rejected++;++routeRejected[poolRoute.route];++rejectReasons[rejection];rejectedWireDiffSum+=outstanding[index].wireDiff;
+      rejected++;++routeRejected[poolRoute.route];++rejectReasons[rejection];visitWork.reject(ackErrorCode(err));rejectedWireDiffSum+=outstanding[index].wireDiff;
       Serial.printf("[SHARE] rejected id=%lu reason=%s wireDiff=%.9g\n",
         (unsigned long)id,cJSON_IsArray(err)?item(err,1).c_str():"unknown",outstanding[index].wireDiff);
     }
@@ -1239,13 +1245,14 @@ void message(cJSON *root) {
       PepewReject lateRejection=POOL_REJECT_OTHER;
       if(ok&&cJSON_IsTrue(res)){
         ++accepted;++coreAccepted[late.core];acceptedWireDiffSum+=late.wireDiff;++routeAccepted[poolRoute.route];routeAcceptedDiff[poolRoute.route]+=late.wireDiff;
-        if(verifiedPoolEstimate())poolRateWindow.credit((uint64_t)esp_timer_get_time()/1000000ULL,late.wireDiff);
+        visitWork.credit(rateSeconds(),late.wireDiff);
+        if(verifiedPoolEstimate())poolRateWindow.credit(rateSeconds(),late.wireDiff);
       }else{
         ++rejected;++routeRejected[poolRoute.route];rejectedWireDiffSum+=late.wireDiff;
         const PepewReject rejection=pepewClassifyReject(cJSON_IsNumber(cJSON_GetArrayItem(err,0))?cJSON_GetArrayItem(err,0)->valueint:0,cJSON_IsArray(err)?item(err,1).c_str():nullptr);
         if(pacingAuto)autoPace.interruptRecovery();
         if(verifiedPoolEstimate())edisonRxProbe.interrupt();
-        lateRejection=rejection;++rejectReasons[rejection];eventDetail=uint8_t(rejection)+1;if(pacingAuto&&rejection==POOL_REJECT_RATE_LIMIT)autoPace.limited(submitMinGapMs,pacingCeilMs);
+        lateRejection=rejection;++rejectReasons[rejection];visitWork.reject(ackErrorCode(err));eventDetail=uint8_t(rejection)+1;if(pacingAuto&&rejection==POOL_REJECT_RATE_LIMIT)autoPace.limited(submitMinGapMs,pacingCeilMs);
       }
       const uint32_t elapsed=millis()-late.sentAt;++shareAckCount;totalAckLagMs+=elapsed;ackHistogram.record(elapsed);
       LanDiagnostics::recordEvent(LanDiagnostics::EV_LATE_ACK,(uint32_t)id,0,elapsed,late.wireDiff,late.core,eventDetail,ackErrorCode(err),ackWireShape(res,err));
@@ -1267,13 +1274,13 @@ static void loadMiningConfig(const PepewMiningConfig &c){
   LanDiagnostics::setActivePool(0);
 }
 static void switchMiningConfig(const PepewMiningConfig &c){
-  const bool changed=poolHost!=c.host||poolPort!=c.port;
+  const bool changed=poolHost!=c.host||poolPort!=c.port||wallet!=c.wallet||worker!=c.worker;
   const uint8_t previous=poolProfile();
   drop("Local mining settings change"); // invalidates all prior job generations
   loadMiningConfig(c);
   if(changed){
     visit.begin(accepted,rejected);
-    poolRateWindow.clear();poolRateMhs=0;poolRateWindowMs=0;
+    visitWork.begin(rateSeconds());poolRateWindow.clear();poolRateMhs=0;poolRateWindowMs=0;
     bucketPos=bucketCount=0;bucketHashTotal=bucketMsTotal=0;
     bucketSince=millis();lastMeterHashCount=readMinerSnapshot().hashes;
     oneSecondRate=realRate=0;acceptedWireAtLastBucket=acceptedWireDiffSum;
@@ -1499,7 +1506,7 @@ void updateRate() {
   if(auditFilled<600)++auditFilled;
   // Fixed Edison 300-second denominator. ACK timestamps may differ from pool receipts.
   const uint64_t uptimeUs=(uint64_t)esp_timer_get_time();
-  poolRateWindowMs=(uint32_t)std::min<uint64_t>(uptimeUs/1000ULL,300000ULL);
+  poolRateWindowMs=(uint32_t)std::min<uint64_t>(uptimeUs/1000ULL-visitWork.start*1000ULL,300000ULL);
   poolRateMhs=verifiedPoolEstimate()?poolRateWindow.mhs(uptimeUs/1000000ULL):0.0;
   // The mining worker still samples once per second; USB normally prints
   // a 10-second snapshot. LOG VERBOSE enables individual 1-second buckets.
@@ -1648,6 +1655,13 @@ void publishLanSnapshot() {
   s.uptime_s=(double)esp_timer_get_time()/1000000.0;
   const time_t wall=time(nullptr);s.sample_unix_s=wall>=1700000000?uint64_t(wall):0;
   s.pool_profile=poolProfile();s.pool_port=poolPort;s.visit_id=visit.number;
+  const uint64_t seconds=rateSeconds();
+  s.bits=visitWork.bits;s.net_diff=blockDifficulty(s.bits);
+  s.visit_s=seconds-visitWork.start;s.model_hps=usesHooTarget(s.pool_profile)?visitWork.modelHps(seconds):0;
+  s.last_accept_s=visitWork.sum?seconds-visitWork.last:0;
+  s.last_error=visitWork.code;s.reject_run=visitWork.failures;
+  const int32_t waitMs=int32_t(retryAt-now);
+  s.retry_s=(!online&&waitMs>0)?(uint32_t(waitMs)+999)/1000:0;
   s.visit_accepted=visit.acceptedSince(accepted);s.visit_rejected=visit.rejectedSince(rejected);
   if(pepewSafeHostname(poolHost.c_str(),poolHost.length())&&poolHost.length()<=80)
     poolHost.toCharArray(s.pool_host,sizeof(s.pool_host));
@@ -1862,6 +1876,7 @@ void setup() {
   PepewMiningConfig stored={};
   if(prefs.getBytesLength("mining_cfg")==sizeof(stored)&&prefs.getBytes("mining_cfg",&stored,sizeof(stored))==sizeof(stored)&&pepewMiningConfigValid(stored))loadMiningConfig(stored);
   LanDiagnostics::setEndpoint(poolProfile(),poolPort,visit.number);
+  visitWork.begin(rateSeconds());
   priceLock=xSemaphoreCreateMutex();
   // POSIX TZ sign is inverted: MSK-3 == UTC+03:00, no DST.
   // NTP supplies UTC; the saved IANA zone maps to local recurring POSIX rules.

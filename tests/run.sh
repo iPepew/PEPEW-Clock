@@ -39,6 +39,8 @@ c++ -std=c++11 "$root/tests/test_network_guard.cpp" -o network_guard
 ./network_guard
 c++ -std=c++11 "$root/tests/test_pool_rate_window.cpp" -o pool_rate_window
 ./pool_rate_window
+c++ -std=c++11 -Wall -Werror "$root/tests/test_pool_model175.cpp" -o pool_model175
+./pool_model175
 c++ -std=c++11 "$root/tests/test_pepew_qr.cpp" -o pepew_qr
 ./pepew_qr
 c++ -std=c++11 "$root/tests/test_pepew_timezone.cpp" -o pepew_timezone

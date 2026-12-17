@@ -30,6 +30,8 @@
 namespace LanDiagnostics {
 enum Mode : uint8_t { OFF=0, ECO=1, NORMAL=2, DEBUG=3 };
 struct Snapshot {
+  double model_hps,net_diff;
+  uint32_t visit_s,bits,last_accept_s,last_error,reject_run,retry_s;
   uint32_t visit_id,visit_accepted,visit_rejected;
   uint16_t pool_port;
   uint8_t pool_profile;
@@ -365,12 +367,14 @@ inline void loginSubmit(){
 inline void miningSettings(String &html){
   syncMiningConfig();
   html+=F("<h3>Select Mining Pool</h3><form id='mining-settings' method='post' action='/mining-settings'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'>");
-  const int selected=pepewPresetIndex(poolName.c_str(),stratumPort);
-  for(int i=0;i<5;i++){
+  const int selected=(poolName==PEPEW_POOLS[4].host&&stratumPort==8335)?5:pepewPresetIndex(poolName.c_str(),stratumPort);
+  for(int pos=0;pos<6;pos++){
+    const int i=pos==4?5:(pos==5?4:pos);
+    const int idx=i==5?4:i;
     html+=F("<label class='pool-card'><input type='radio' name='preset' value='");html+=String(i);html+="'";
-    if(i<4){html+=F(" data-host='");html+=PEPEW_POOLS[i].host;html+=F("' data-port='");html+=String(PEPEW_POOLS[i].port);html+="'";}
-    if(i==selected)html+=" checked";html+=F("><span><strong>");html+=i<4?PEPEW_POOLS[i].name:"Custom Pool";html+=F("</strong><small>");
-    if(i<4){html+=PEPEW_POOLS[i].host;html+=":";html+=String(PEPEW_POOLS[i].port);}else html+="Manual Stratum settings";
+    if(i!=4){html+=F(" data-host='");html+=PEPEW_POOLS[idx].host;html+=F("' data-port='");html+=String(PEPEW_POOLS[idx].port);html+="'";}
+    if(i==selected)html+=" checked";html+=F("><span><strong>");html+=i!=4?PEPEW_POOLS[idx].name:"Custom Pool";html+=F("</strong><small>");
+    if(i!=4){html+=PEPEW_POOLS[idx].host;html+=":";html+=String(PEPEW_POOLS[idx].port);}else html+="Manual Stratum settings";
     html+=F("</small></span></label>");
   }
   html+=F("<label>Wallet address</label><input name='wallet' maxlength='80' required value='");html+=escapeHtml(walletAddress);
@@ -386,8 +390,9 @@ inline void serveHome() {
   String html;html.reserve(3600);
   html=pepewPage("PEPEW Clock Local Access",fw.c_str());
   html+=F("<p class='sub'>Local Access</p><nav aria-label='Sections'><a href='#overview' aria-current='location'>Overview</a><a href='#settings'>Settings</a><a href='#diagnostics'>Logs</a><a href='#system'>System</a></nav><section id='overview'><h2>Overview</h2>");
-  html+=F("<div class='overview-rates'><div><small>Pool estimate</small><strong id='poolrate'>");
-  if(ready&&s.pool_estimate_valid){html+=String(s.pool_mhs,3);html+=" MH/s";}else html+="--";
+  html+=F("<div class='overview-rates'><div><small id='rate-label'>Pool estimate</small><strong id='poolrate'>");
+  if(ready&&s.pool_estimate_valid){html+=String(s.pool_mhs,3);html+=" MH/s";}
+  else if(ready&&s.model_hps>0&&s.active&&s.authorized&&s.pool_connected){html+="~";html+=String(s.model_hps,2);html+=" H/s";}else html+="--";
   html+=F("</strong></div><div><small>Physical rate</small><strong id='physicalrate'>");
   if(ready){html+=String(s.local_hps,2);html+=" H/s";}else html+="--";
   html+=F("</strong></div></div><dl class='overview-rows'><dt>Status</dt><dd id='connected' data-state='");
@@ -395,13 +400,16 @@ inline void serveHome() {
   html+=F("'>");
   html+=(ready?(s.pool_connected?(s.authorized&&s.active?"Mining":"Waiting for work"):"Disconnected"):"--");
   html+=F("</dd><dt>Active pool</dt><dd id='active-pool'>");html+=(ready?pepewPoolLabel(s.pool_profile):"--");
-  html+=F("</dd><dt>Pool accepted / rejected</dt><dd id='shares'>");
-  if(ready){html+=String(s.visit_accepted);html+=" / ";html+=String(s.visit_rejected);}else html+="--";
-  html+=F("</dd><dt>Mining mode</dt><dd id='core-mode'>");
+  html+=F("</dd><div class='share-row'><dt>Shares</dt><dd id='shares'><span title='Accepted'>A<span id='share-a'>");
+  if(ready)html+=String(s.visit_accepted);else html+="--";
+  html+=F("</span></span> <span title='Rejected'>R<span id='share-r'>");
+  if(ready)html+=String(s.visit_rejected);else html+="--";
+  html+=F("</span></span></dd></div><dt>Mining mode</dt><dd id='core-mode'>");
   html+=(ready?(s.dual_requested?"Dual core":"Single core"):"--");
   html+=F("</dd><dt>Uptime</dt><dd id='uptime'>");
   if(ready){const uint64_t seconds=uint64_t(s.uptime_s);html+=String((unsigned long)(seconds/86400));html+="d ";html+=String((unsigned long)((seconds/3600)%24));html+="h ";html+=String((unsigned long)((seconds/60)%60));html+="m";}else html+="--";
   html+=F("</dd></dl><small id='live-status' role='status'>Snapshot</small><div class='action-stack'><a class='action-button' href='#diagnostics'>Download Logs</a></div><script src='/panel.js' defer></script>");
+  html+=F("<details><summary>Mining diagnostics</summary><dl><dt>Server</dt><dd id='pool-server'>--</dd><dt>Rate source</dt><dd id='rate-source'>Waiting for snapshot</dd><dt>Share difficulty</dt><dd id='wire-diff'>--</dd><dt>Network difficulty</dt><dd id='net-diff'>--</dd><dt>Accepted responses</dt><dd id='accept-ratio'>--</dd><dt>Last accepted</dt><dd id='last-accept'>--</dd><dt>Last reject code</dt><dd id='last-error'>--</dd><dt>Time on this pool</dt><dd id='pool-age'>--</dd></dl><small>Shares count Stratum responses. Pool credit requires confirmation on the worker dashboard.</small></details>");
   html+=F("</section><section id='settings'><h2>Settings</h2>");miningSettings(html);
   html+=F("<h3>Device Settings</h3><dl><dt>Wi-Fi</dt><dd>");html+=escapeHtml(networkName);html+=F("</dd><dt>Clock time zone</dt><dd>");html+=escapeHtml(timezoneName.length()?timezoneName:String("Europe/Moscow (legacy default)"));html+=F("</dd></dl><form method='post' action='/miner-mode'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'><fieldset class='compact-mode'><legend>Mining mode</legend><div class='mode-grid'><button type='submit' class='action-button' name='mode' value='dual' id='mode-dual'>Dual (auto)</button><button type='submit' class='action-button' name='mode' value='single' id='mode-single'>Single</button></div><small>Single is saved across restarts.</small></fieldset></form><div class='action-stack'><a class='action-button' href='/timezone'>Change Time Zone</a><small>Change Wi-Fi or local access credentials only using the separate recovery wizard.</small><form method='post' action='/setup'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'><button class='action-button'>Wi-Fi &amp; Access Setup</button></form></div></section><section id='diagnostics'><h2>Logs</h2><p>Current mode: <strong>");
   const uint8_t current=mode.load();html+=modeName(current);
@@ -442,18 +450,18 @@ inline void saveMiningSettings(){
   const uint8_t state=miningConfigState.load();
   if(state==1||state==2||!miningConfigRequests||resetRequested.load()||setupRequested.load()){management->send(409,"text/plain","Another device operation is active");return;}
   const String preset=management->arg("preset");
-  if(preset.length()!=1||preset[0]<'0'||preset[0]>'4'){management->send(400,"text/plain","Invalid pool");return;}
-  const int i=preset[0]-'0';
+  if(preset.length()!=1||preset[0]<'0'||preset[0]>'5'){management->send(400,"text/plain","Invalid pool");return;}
+  const int i=preset[0]-'0',idx=i==5?4:i;
   String w=management->arg("wallet"),wr=management->arg("worker"),h=management->arg("host"),pp=management->arg("poolpass");
   w.trim();wr.trim();h.trim();pp.trim();if(!wr.length())wr="esp32";
   uint16_t port=0;
-  if(i<4){h=PEPEW_POOLS[i].host;port=PEPEW_POOLS[i].port;}
+  if(i!=4){h=PEPEW_POOLS[idx].host;port=PEPEW_POOLS[idx].port;}
   else {const String p=management->arg("port");if(!pepewParsePort(p.c_str(),p.length(),port)){management->send(400,"text/plain","Invalid port");return;}}
   if(w.length()>80||wr.length()>24||h.length()>80||pp.length()>128){management->send(400,"text/plain","Invalid settings length");return;}
   if(strlen(w.c_str())!=w.length()||strlen(wr.c_str())!=wr.length()||strlen(h.c_str())!=h.length()||strlen(pp.c_str())!=pp.length()){management->send(400,"text/plain","Invalid characters");return;}
   PepewMiningConfig next={};next.magic=PEPEW_CONFIG_MAGIC;next.port=port;
   strcpy(next.wallet,w.c_str());strcpy(next.worker,wr.c_str());strcpy(next.host,h.c_str());
-  strcpy(next.password,pp.length()?pp.c_str():(i<4?PEPEW_POOLS[i].password:"x"));
+  strcpy(next.password,pp.length()?pp.c_str():(i!=4?PEPEW_POOLS[idx].password:"x"));
   if(!pepewMiningConfigValid(next)){management->send(400,"text/plain","Check wallet, worker and pool settings");return;}
   if(!pp.length()&&h==poolName&&port==stratumPort)next.password[0]=0;
   lanPending=next;
@@ -544,7 +552,8 @@ inline void resetConfirm(){
 inline int formatSnapshotJson(const Snapshot &s,char *json,size_t capacity) {
   // All strings here are fixed firmware/profile labels or hex identifiers.
   return snprintf(json,capacity,
-    "{\"schema\":1,\"device_id\":\"%s\",\"boot_id\":\"%s\",\"firmware\":\"%s\",\"profile\":\"%s\",\"mode\":\"%s\","
+    "{\"visit_s\":%lu,\"model_hps\":%.9g,\"net_diff\":%.12g,\"nbits\":\"%08lx\",\"last_accept_s\":%lu,\"last_error\":%lu,\"reject_run\":%lu,\"retry_s\":%lu,\"rate_model\":\"%s\","
+    "\"schema\":1,\"device_id\":\"%s\",\"boot_id\":\"%s\",\"firmware\":\"%s\",\"profile\":\"%s\",\"mode\":\"%s\","
     "\"sample_unix_s\":%llu,\"uptime_s\":%.3f,\"cpu_mhz\":%lu,\"local_hps\":%.5f,\"pool_mhs\":%.7f,\"hashes\":%llu,"
     "\"found\":%lu,\"submitted\":%lu,\"accepted\":%lu,\"rejected\":%lu,\"accepted_wire_diff_sum\":%.12g,\"rejected_wire_diff_sum\":%.12g,"
     "\"stale\":%lu,\"queue_dropped\":%lu,\"queue_depth\":%lu,\"ack_timeouts\":%lu,\"unmatched_acks\":%lu,\"abandoned\":%lu,\"inflight\":%lu,"
@@ -552,6 +561,9 @@ inline int formatSnapshotJson(const Snapshot &s,char *json,size_t capacity) {
     "\"heap_free\":%lu,\"heap_min\":%lu,\"psram_free\":%lu,\"max_alloc\":%lu,\"reconnects\":%lu,\"wifi_reconnects\":%lu,"
     "\"notify_clean\":%lu,\"notify_keep\":%lu,\"reset_reason\":%lu,\"pool_connected\":%s,\"active\":%s,\"authorized\":%s,"
     "\"matrix_ms\":%lu,\"matrix_count\":%lu,\"tx_failures\":%lu,\"last_job_ms\":%lu,\"last_hash_ms\":%lu,\"mining_stack_free\":%lu,\"pool_window_ms\":%lu,\"benchmark_hps\":%.5f,\"reference_hps\":%.5f,\"bench_prepare_us\":%llu,\"bench_first_us\":%llu,\"bench_matrix_us\":%llu,\"bench_final_us\":%llu,\"core0_hashes\":%llu,\"core1_hashes\":%llu,\"dual_requested\":%s,\"dual_wanted\":%s,\"dual_reason\":%lu,\"dual_fallbacks\":%lu,\"core0_found\":%lu,\"core1_found\":%lu,\"core0_accepted\":%lu,\"core1_accepted\":%lu,\"core0_hps\":%.4f,\"core1_hps\":%.4f,\"late_resolved\":%lu,\"tx_lost_candidates\":%lu,\"inflight_limit\":%lu,\"queue_age_count\":%lu,\"queue_age_max_ms\":%lu,\"queue_age_sum_ms\":%llu,\"stale_clean\":%lu,\"stale_session\":%lu,\"stale_evicted\":%lu,\"stale_reused\":%lu,\"stale_invalid\":%lu,\"stale_unknown\":%lu,\"ack_min_ms\":%lu,\"ack_max_ms\":%lu,\"ack_p95_upper_ms\":%lu,\"ack_p99_upper_ms\":%lu,\"reject_stale\":%lu,\"reject_duplicate\":%lu,\"reject_low_diff\":%lu,\"reject_rate_limit\":%lu,\"reject_other\":%lu,\"disconnect_ack_silent\":%lu,\"disconnect_ack_stall\":%lu,\"disconnect_tcp\":%lu,\"disconnect_handshake\":%lu,\"disconnect_wifi\":%lu,\"rx_bytes\":%lu,\"rx_frames\":%lu,\"session_rx_bytes\":%lu,\"session_rx_frames\":%lu,\"rx_byte_age_ms\":%lu,\"rx_frame_age_ms\":%lu,\"rx_budget_hits\":%lu,\"rx_read_errors\":%lu,\"rx_partial_bytes\":%lu,\"rx_timeout_buffered\":%lu,\"rx_timeout_partial\":%lu,\"tx_frames\":%lu,\"tx_bytes\":%lu,\"tx_max_ms\":%lu,\"loop_max_gap_ms\":%lu,\"pool_loop_max_ms\":%lu,\"flush_max_ms\":%lu,\"loop_slow_count\":%lu,\"sample_missed\":%lu,\"internal_heap_free\":%lu,\"core0_matrix_ms_total\":%lu,\"core1_matrix_ms_total\":%lu,\"core0_matrix_count\":%lu,\"core1_matrix_count\":%lu,\"core0_hash_age_ms\":%lu,\"core1_hash_age_ms\":%lu,\"logger_skipped\":%lu,\"event_skipped\":%lu,\"tcp_rx_mode\":%lu,\"tcp_recv_calls\":%lu,\"tcp_recv_data\":%lu,\"tcp_recv_empty\":%lu,\"tcp_recv_interrupts\":%lu,\"tcp_recv_eof\":%lu,\"tcp_recv_errno\":%lu,\"tcp_rx_buffered\":%lu,\"active_pool\":%lu,\"pool_switches\":%lu,\"primary_found\":%lu,\"reserve_found\":%lu,\"primary_submitted\":%lu,\"reserve_submitted\":%lu,\"primary_accepted\":%lu,\"reserve_accepted\":%lu,\"primary_rejected\":%lu,\"reserve_rejected\":%lu,\"primary_stale\":%lu,\"reserve_stale\":%lu,\"primary_timeouts\":%lu,\"reserve_timeouts\":%lu,\"primary_diff\":%.12g,\"reserve_diff\":%.12g,\"pool_estimate_valid\":%s,\"pool_label\":\"%s\",\"pool_host\":\"%s\",\"pool_port\":%u,\"visit_id\":%lu,\"visit_accepted\":%lu,\"visit_rejected\":%lu}",
+    (unsigned long)s.visit_s,s.model_hps,s.net_diff,(unsigned long)s.bits,(unsigned long)s.last_accept_s,
+    (unsigned long)s.last_error,(unsigned long)s.reject_run,(unsigned long)s.retry_s,
+    s.pool_profile==0?"edison_300s":(s.pool_profile<4?"experimental_ack":"none"),
     deviceId.c_str(),bootId.c_str(),fw.c_str(),profile.c_str(),modeName(mode.load()),(unsigned long long)s.sample_unix_s,s.uptime_s,(unsigned long)s.cpu_mhz,s.local_hps,s.pool_mhs,(unsigned long long)s.hashes,
     (unsigned long)s.found,(unsigned long)s.submitted,(unsigned long)s.accepted,(unsigned long)s.rejected,s.accepted_wire_diff_sum,s.rejected_wire_diff_sum,
     (unsigned long)s.stale,(unsigned long)s.queue_dropped,(unsigned long)s.queue_depth,(unsigned long)s.ack_timeouts,(unsigned long)s.unmatched_acks,(unsigned long)s.abandoned,(unsigned long)s.inflight,

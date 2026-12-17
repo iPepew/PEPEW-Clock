@@ -31,6 +31,11 @@ button.action-button.danger{background:#34232e;border-color:#a65a64;color:#ffb5b
 .pool-card span{min-width:0;overflow-wrap:anywhere}.pool-card small{font-weight:400;font-size:12px}.pool-card input{flex:none}
 nav a{white-space:nowrap;overflow-wrap:normal;font-size:12px}
 @media(max-width:420px){nav{grid-template-columns:repeat(4,minmax(0,1fr));margin-inline:0;gap:3px;padding:4px}nav a{font-size:11px;padding:6px 1px}}
+.share-row{grid-column:1/-1;display:flex;justify-content:space-between;align-items:center;gap:6px;border-bottom:1px solid #34465e}
+.share-row dt,.share-row dd{border:0}
+#shares{display:flex;flex-wrap:wrap;justify-content:flex-end;column-gap:12px;font-variant-numeric:tabular-nums;color:#b9fa57}
+#shares>span{white-space:nowrap}
+#shares>span:last-child{color:#ff7373}
 </style>
 )CSS";
 inline String pepewPage(const char *title,const char *version) {

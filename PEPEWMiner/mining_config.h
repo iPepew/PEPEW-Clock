@@ -24,7 +24,8 @@ static constexpr PepewPoolPreset PEPEW_POOLS[]={
  {"Edison Lab","pool.pepepow.net",39333,"x"},
  {"Foztor","stratum-eu.pepepow.foztor.net",13232,"x"},
  {"Bowserlab","bowserlab.ddns.net",9912,"x"},
- {"Zpool","hoohash-pepew.sea.mine.zpool.ca",8335,"c=PEPEW,zap=PEPEW"}
+ {"Zpool","hoohash-pepew.sea.mine.zpool.ca",8335,"c=PEPEW,zap=PEPEW"},
+ {"Zpool EU","hoohash-pepew.eu.mine.zpool.ca",8335,"c=PEPEW,zap=PEPEW"}
 };
 inline int pepewPresetIndex(const char *host,uint16_t port){
  for(int i=0;i<4;i++)if(port==PEPEW_POOLS[i].port&&!strcmp(host,PEPEW_POOLS[i].host))return i;
