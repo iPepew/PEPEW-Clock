@@ -27,14 +27,15 @@
 #include "lan_auth_crypto.h"
 #include "lan_owner_record.h"
 #include "pepew_timezone.h"
+#include "trace178.h"
 
 namespace LanDiagnostics {
-enum Mode : uint8_t { OFF=0, ECO=1, NORMAL=2, DEBUG=3 };
+enum Mode : uint8_t { OFF=0, ECO=1, NORMAL=2, DEBUG=3, TRACE=4 };
 static std::atomic<uint32_t> suggestFor{0};
 struct Snapshot {
   WorkProbe proof;
-  uint32_t visit_jobs,visit_drops,visit_found,visit_sent,visit_stale,visit_timeouts,disconnect_kind,reject_kind,trial_session,suggest_reply;
-  double exposure,expected_seconds,requested_diff,applied_diff;
+  uint32_t visit_jobs,visit_drops,visit_found,visit_sent,visit_stale,visit_timeouts,disconnect_kind,reject_kind,trial_session,suggest_reply,suggest_observed;
+  double exposure,expected_seconds,requested_diff,applied_diff,announced_diff;
   double model_hps,net_diff;
   uint32_t visit_s,bits,last_accept_s,last_error,reject_run,retry_s;
   uint32_t visit_id,visit_accepted,visit_rejected;
@@ -42,7 +43,7 @@ struct Snapshot {
   uint8_t pool_profile;
   char pool_host[81];
   double uptime_s, local_hps, pool_mhs, accepted_wire_diff_sum, rejected_wire_diff_sum, wire_diff;
-  uint64_t hashes, ack_latency_sum_ms, sample_unix_s;
+  uint64_t hashes, ack_latency_sum_ms, sample_unix_s,visit_hashes;
   uint64_t core0_hashes, core1_hashes;
   bool dual_requested,dual_wanted;
   uint32_t dual_reason,dual_fallbacks,core0_found,core1_found,core0_accepted,core1_accepted;
@@ -64,14 +65,14 @@ struct Snapshot {
   uint32_t tcp_rx_mode,tcp_recv_calls,tcp_recv_data,tcp_recv_empty,tcp_recv_interrupts,tcp_recv_eof,tcp_recv_errno,tcp_rx_buffered;
   uint32_t active_pool,pool_switches,primary_found,reserve_found,primary_submitted,reserve_submitted,primary_accepted,reserve_accepted,primary_rejected,reserve_rejected,primary_stale,reserve_stale,primary_timeouts,reserve_timeouts;
   double primary_diff,reserve_diff;
-  bool pool_estimate_valid;
+  bool pool_estimate_valid,endpoint_verified;
   int32_t rssi_dbm;
   bool pool_connected, fast, auto_pace, active, authorized;
 };
 static QueueHandle_t snapshots=nullptr;
 static SemaphoreHandle_t historyLock=nullptr;
 static PepewHistory<Snapshot> history;
-enum EventKind : uint8_t {EV_CONNECT=1,EV_NOTIFY,EV_SUBMIT,EV_ACK,EV_TIMEOUT,EV_LATE_ACK,EV_UNMATCHED_ACK,EV_DISCONNECT,EV_TX_LOST,EV_RX_FRAME,EV_TX_FRAME,EV_RX_STATE,EV_PACE,EV_LOOP_SLOW,EV_TCP_STATE,EV_TCP_ERROR,EV_POOL_SWITCH,EV_POOL_FIRST_ACK,EV_REJECT_GUARD,EV_SESSION_RX,EV_SESSION_AGE,EV_SESSION_FLOW,EV_KEEPALIVE,EV_FLOW_CHECK,EV_RX_IDLE,EV_ACK_GUARD,EV_SUGGEST,EV_DIFFICULTY,EV_EXTRA,EV_TARGET_UNKNOWN};
+enum EventKind : uint8_t {EV_CONNECT=1,EV_NOTIFY,EV_SUBMIT,EV_ACK,EV_TIMEOUT,EV_LATE_ACK,EV_UNMATCHED_ACK,EV_DISCONNECT,EV_TX_LOST,EV_RX_FRAME,EV_TX_FRAME,EV_RX_STATE,EV_PACE,EV_LOOP_SLOW,EV_TCP_STATE,EV_TCP_ERROR,EV_POOL_SWITCH,EV_POOL_FIRST_ACK,EV_REJECT_GUARD,EV_SESSION_RX,EV_SESSION_AGE,EV_SESSION_FLOW,EV_KEEPALIVE,EV_FLOW_CHECK,EV_RX_IDLE,EV_ACK_GUARD,EV_SUGGEST,EV_DIFFICULTY,EV_EXTRA,EV_TARGET_UNKNOWN,EV_PARSE_FAILURE,EV_VISIT_END,EV_STALE};
 enum DisconnectKind : uint8_t {DISC_OTHER=0,DISC_ACK_SILENT,DISC_ACK_STALL,DISC_TCP,DISC_HANDSHAKE,DISC_WIFI,DISC_SETUP,DISC_OTA,DISC_RESET,DISC_PROTOCOL,DISC_LOW_DIFF,DISC_IDLE,DISC_SETTINGS};
 struct StratumEvent {
   uint64_t uptime_ms;
@@ -82,7 +83,19 @@ struct StratumEvent {
   uint16_t port;
   uint8_t profile_id;
 };
-static PepewHistory<StratumEvent> stratumEvents;
+static PepewHistory<StratumEvent> stratumEvents,criticalEvents;
+struct TraceRecord {
+  uint64_t uptime_ms;
+  uint32_t sequence,session,visit,generation,bytes;
+  uint8_t direction,profile;
+  bool truncated;
+  char shape[385];
+};
+static PepewHistory<TraceRecord> wireTrace;
+static std::atomic<uint32_t> traceSkipped{0},traceTruncated{0},traceOverwritten{0},criticalSkipped{0},criticalOverwritten{0};
+static uint32_t traceSequence=0;
+static uint32_t lastTraceAlloc=0;
+static bool traceAllocTried=false;
 static std::atomic<uint32_t> eventSkipped{0};
 static uint32_t eventSession=0,eventSequence=0;
 static uint8_t activeEventPool=0,eventProfile=0;
@@ -169,10 +182,10 @@ inline bool clearOwnerCredentials() {
   const bool ok=p.clear();p.end();return ok;
 }
 inline const char *modeName(uint8_t m) {
-  switch(m) {case ECO:return "ECO";case NORMAL:return "NORMAL";case DEBUG:return "DEBUG";default:return "OFF";}
+  switch(m) {case ECO:return "ECO";case NORMAL:return "NORMAL";case DEBUG:return "DEBUG";case TRACE:return "TRACE";default:return "OFF";}
 }
 inline uint32_t intervalMs(uint8_t m) {
-  switch(m) {case ECO:return 60000;case DEBUG:return 1000;default:return 10000;}
+  switch(m) {case ECO:return 60000;case DEBUG:case TRACE:return 1000;default:return 10000;}
 }
 inline bool configured() {return started.load();}
 inline uint8_t currentMode() {return mode.load();}
@@ -207,7 +220,67 @@ inline void recordEvent(uint8_t kind,uint32_t id,uint32_t generation,uint32_t va
   if(!historyLock||xSemaphoreTake(historyLock,0)!=pdTRUE){eventSkipped.fetch_add(1);return;}
   StratumEvent e={uint64_t(esp_timer_get_time()/1000),diff,id,generation,value,eventSession,seq,aux1,aux2,kind,core,detail,activeEventPool,eventVisit,eventPort,eventProfile};
   if(historyMode!=m||!stratumEvents.append(e))eventSkipped.fetch_add(1);
+  // Separate low-volume control/failure journal protects handshakes from
+  // high-frequency submit/ACK and RX/TX rotation.
+  const bool critical=kind==EV_CONNECT||kind==EV_DISCONNECT||kind==EV_DIFFICULTY||
+    kind==EV_SUGGEST||kind==EV_EXTRA||kind==EV_TARGET_UNKNOWN||kind==EV_PARSE_FAILURE||
+    kind==EV_VISIT_END||kind==EV_POOL_SWITCH||kind==EV_REJECT_GUARD||
+    (kind==EV_RX_FRAME&&(detail==1||detail==2||detail==8))||
+    (kind==EV_TX_FRAME&&(detail==1||detail==2));
+  if(critical){
+    const bool full=criticalEvents.capacity()&&criticalEvents.count()==criticalEvents.capacity();
+    if(!criticalEvents.append(e))criticalSkipped.fetch_add(1);
+    else if(full)criticalOverwritten.fetch_add(1);
+  }
   xSemaphoreGive(historyLock);
+}
+// Only the networking loop invokes this, before parsing or sending. No raw
+// packet is ever retained; the sanitizer returns a bounded shape.
+inline void recordTrace(uint8_t direction,uint32_t generation,const char *bytes,size_t size){
+  if(mode.load()!=TRACE||!started.load()||paused.load())return;
+  const uint32_t seq=++traceSequence;
+  const auto filtered=pepewTraceShape(bytes,size);
+  if(filtered.truncated)traceTruncated.fetch_add(1);
+  if(!historyLock||xSemaphoreTake(historyLock,0)!=pdTRUE){traceSkipped.fetch_add(1);return;}
+  TraceRecord t={};
+  t.uptime_ms=uint64_t(esp_timer_get_time()/1000);t.sequence=seq;
+  t.session=eventSession;t.visit=eventVisit;t.generation=generation;
+  t.bytes=size;t.direction=direction;t.profile=eventProfile;t.truncated=filtered.truncated;
+  memcpy(t.shape,filtered.text,sizeof(t.shape));
+  const bool full=wireTrace.capacity()&&wireTrace.count()==wireTrace.capacity();
+  if(!wireTrace.append(t))traceSkipped.fetch_add(1);
+  else if(full)traceOverwritten.fetch_add(1);
+  xSemaphoreGive(historyLock);
+}
+inline void ensureTrace(){
+  if(!historyLock)return;
+  const uint8_t m=mode.load();
+  if(m==OFF){
+    if(!wireTrace.capacity()&&!criticalEvents.capacity())return;
+    xSemaphoreTake(historyLock,portMAX_DELAY);
+    void *w=wireTrace.memory(),*c=criticalEvents.memory();
+    wireTrace.attach(nullptr,0);criticalEvents.attach(nullptr,0);
+    traceSkipped.store(0);traceTruncated.store(0);traceOverwritten.store(0);
+    criticalSkipped.store(0);criticalOverwritten.store(0);
+    xSemaphoreGive(historyLock);
+    if(w)heap_caps_free(w);if(c)heap_caps_free(c);traceAllocTried=false;return;
+  }
+  if(criticalEvents.capacity()&&(m!=TRACE||wireTrace.capacity()))return;
+  const uint32_t now=millis();
+  if(traceAllocTried&&now-lastTraceAlloc<10000U)return;
+  lastTraceAlloc=now;traceAllocTried=true;
+  const size_t reserve=1024U*1024U+65536U;
+  if(!criticalEvents.capacity()&&ESP.getFreePsram()>reserve+256*sizeof(StratumEvent)){
+    void *p=heap_caps_malloc(256*sizeof(StratumEvent),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+    if(p){xSemaphoreTake(historyLock,portMAX_DELAY);criticalEvents.attach(p,256);xSemaphoreGive(historyLock);}
+  }
+  if(m==TRACE&&!wireTrace.capacity()){
+    for(size_t count=1024;count>=128;count/=2){
+      if(ESP.getFreePsram()<=reserve+count*sizeof(TraceRecord))continue;
+      void *p=heap_caps_malloc(count*sizeof(TraceRecord),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+      if(p){xSemaphoreTake(historyLock,portMAX_DELAY);wireTrace.attach(p,count);xSemaphoreGive(historyLock);break;}
+    }
+  }
 }
 // LAN task owns allocation. Keep at least 1 MiB PSRAM available to other
 // subsystems and cap both rings to 5 MiB. Never allocate history in internal RAM.
@@ -232,7 +305,7 @@ inline void ensureHistory(){
   if(desired==OFF)return;
   const size_t reserve=1024U*1024U,capBytes=5U*1024U*1024U;
   // Bounded events: ECO important events only; NORMAL/DEBUG record full flow.
-  size_t eventCount=desired==ECO?2048U:(desired==DEBUG?32768U:16384U);
+  size_t eventCount=desired==ECO?2048U:(desired>=DEBUG?32768U:16384U);
   void *eventMem=nullptr;
   const size_t eventFree=heap_caps_get_free_size(MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
   while(eventCount>=256 && !eventMem){
@@ -261,22 +334,7 @@ inline void ensureHistory(){
   }
 }
 inline void historySummary(String &html){
-  size_t count=0,capacity=0,eventCount=0,eventCapacity=0;double seconds=0;
-  if(historyLock){
-    Snapshot first={},last={};
-    xSemaphoreTake(historyLock,portMAX_DELAY);
-    count=history.count();capacity=history.capacity();eventCount=stratumEvents.count();eventCapacity=stratumEvents.capacity();const auto r=history.range();
-    if(count&&history.read(r.first,first)&&history.read(r.end-1,last))seconds=last.uptime_s-first.uptime_s;
-    xSemaphoreGive(historyLock);
-  }
-  html+=F("<h3>Built-in Data Logger</h3><dl><dt>History samples</dt><dd>");
-  html+=String((unsigned long)count);html+=" / ";html+=String((unsigned long)capacity);
-  html+=F("</dd><dt>Recorded span (minutes)</dt><dd>");html+=String(seconds/60.0,1);
-  html+=F("</dd><dt>Allocated PSRAM (KiB)</dt><dd>");html+=String((unsigned long)((capacity*sizeof(Snapshot)+eventCapacity*sizeof(StratumEvent))/1024U));
-  html+=F("</dd><dt>Skipped samples</dt><dd>");html+=String((unsigned long)historySkipped.load());
-  html+=F("</dd><dt>Stratum events</dt><dd>");html+=String((unsigned long)eventCount);html+=" / ";html+=String((unsigned long)eventCapacity);
-  html+=F("</dd><dt>Skipped events</dt><dd>");html+=String((unsigned long)eventSkipped.load());
-  html+=F("</dd></dl><small>RAM only. Restart, mode change or OFF clears history. Capacity depends on free PSRAM. Long downloads may temporarily skip samples instead of overwriting pinned data.</small><h3>Download diagnostics</h3><div class='action-stack'><a class='action-button download' href='/logs.ndjson' download='pepew-log.ndjson'>Download Log</a></div><small>One file: current status, history and Stratum events. Keep the download open until finished.</small><div class='action-stack separated'><form method='post' action='/history/clear/review'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'><button class='action-button danger'>Clear History</button></form></div>");
+  html+=F("<div class='action-stack'><a class='action-button download' href='/logs.txt' download='pepew-log.txt'>Download Log (.txt)</a></div><div class='action-stack separated'><form method='post' action='/history/clear/review'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'><button class='action-button danger'>Clear Logs</button></form></div><small>RAM only. OFF or restart clears logs. TRACE rotates; export before switching off.</small>");
 }
 inline bool sameSecret(const String &a,const String &b) {
   if(a.length()!=b.length())return false;
@@ -420,8 +478,8 @@ inline void serveHome() {
   const uint8_t current=mode.load();html+=modeName(current);
   html+=F("</strong></p><form method='post' action='/diagnostics'><input type='hidden' name='csrf' value='");html+=csrf;
   html+=F("'><fieldset><legend>Data Logger mode</legend>");
-  const char *labels[]={"OFF - disabled","ECO - 60 seconds / up to 7 days","NORMAL - 10 seconds / up to 24 hours","DEBUG - 1 second / up to 1 hour"};
-  for(uint8_t i=0;i<4;i++){html+=F("<label class='choice'><input type='radio' name='mode' value='");html+=String(i);html+="'";if(current==i)html+=" checked";html+="> ";html+=labels[i];html+="</label>";}
+  const char *labels[]={"OFF","ECO · 60 s","NORMAL · 10 s","DEBUG · 1 s","TRACE · 1 s + Stratum"};
+  for(uint8_t i=0;i<5;i++){html+=F("<label class='choice'><input type='radio' name='mode' value='");html+=String(i);html+="'";if(current==i)html+=" checked";html+="> ";html+=labels[i];html+="</label>";}
   html+=F("</fieldset><button type='submit'>Save &amp; Apply</button></form><small>Applies without restarting mining. HTTP on trusted LAN only; never forward ports.</small>");
   historySummary(html);
   html+=F("</section><section id='system'><h2>System</h2><dl><dt>Profile</dt><dd>");html+=escapeHtml(profile);
@@ -433,7 +491,7 @@ inline void saveMode() {
   if(!adminAccess())return;
   const String supplied=management->arg("csrf"), val=management->arg("mode");
   if(!sameSecret(supplied,csrf)){management->send(403,"text/plain","Invalid CSRF token");return;}
-  if(val.length()!=1 || val[0]<'0' || val[0]>'3'){management->send(400,"text/plain","Invalid mode");return;}
+  if(val.length()!=1 || val[0]<'0' || val[0]>'4'){management->send(400,"text/plain","Invalid mode");return;}
   const uint8_t next=(uint8_t)(val[0]-'0');
   if(next!=mode.load()){
     Preferences p;
@@ -569,7 +627,7 @@ inline int formatSnapshotJson(const Snapshot &s,char *json,size_t capacity) {
   // All strings here are fixed firmware/profile labels or hex identifiers.
   char proofHex[289];s.proof.hex(proofHex);
   return snprintf(json,capacity,
-    "{\"proof_generation\":%lu,\"proof_hex\":\"%s\",\"visit_jobs\":%lu,\"visit_drops\":%lu,\"visit_found\":%lu,\"visit_sent\":%lu,\"visit_stale\":%lu,\"visit_timeouts\":%lu,\"disconnect_kind\":%lu,\"reject_kind\":%lu,\"trial_session\":%lu,\"suggest_reply\":%lu,\"exposure\":%.10g,\"expected_seconds\":%.10g,\"requested_diff\":%.10g,\"applied_diff\":%.10g,"
+    "{\"proof_generation\":%lu,\"proof_hex\":\"%s\",\"visit_hashes\":%llu,\"visit_jobs\":%lu,\"visit_drops\":%lu,\"visit_found\":%lu,\"visit_sent\":%lu,\"visit_stale\":%lu,\"visit_timeouts\":%lu,\"disconnect_kind\":%lu,\"reject_kind\":%lu,\"trial_session\":%lu,\"suggest_reply\":%lu,\"exposure\":%.10g,\"expected_seconds\":%.10g,\"requested_diff\":%.10g,\"applied_diff\":%.10g,\"announced_diff\":%.10g,\"suggest_observed\":%lu,"
     "\"visit_s\":%lu,\"model_hps\":%.9g,\"net_diff\":%.12g,\"nbits\":\"%08lx\",\"last_accept_s\":%lu,\"last_error\":%lu,\"reject_run\":%lu,\"retry_s\":%lu,\"rate_model\":\"%s\","
     "\"schema\":1,\"device_id\":\"%s\",\"boot_id\":\"%s\",\"firmware\":\"%s\",\"profile\":\"%s\",\"mode\":\"%s\","
     "\"sample_unix_s\":%llu,\"uptime_s\":%.3f,\"cpu_mhz\":%lu,\"local_hps\":%.5f,\"pool_mhs\":%.7f,\"hashes\":%llu,"
@@ -578,9 +636,9 @@ inline int formatSnapshotJson(const Snapshot &s,char *json,size_t capacity) {
     "\"ack_count\":%lu,\"ack_latency_sum_ms\":%llu,\"wire_diff\":%.12g,\"gap_ms\":%lu,\"pace\":\"%s\",\"rssi_dbm\":%ld,"
     "\"heap_free\":%lu,\"heap_min\":%lu,\"psram_free\":%lu,\"max_alloc\":%lu,\"reconnects\":%lu,\"wifi_reconnects\":%lu,"
     "\"notify_clean\":%lu,\"notify_keep\":%lu,\"reset_reason\":%lu,\"pool_connected\":%s,\"active\":%s,\"authorized\":%s,"
-    "\"matrix_ms\":%lu,\"matrix_count\":%lu,\"tx_failures\":%lu,\"last_job_ms\":%lu,\"last_hash_ms\":%lu,\"mining_stack_free\":%lu,\"pool_window_ms\":%lu,\"benchmark_hps\":%.5f,\"reference_hps\":%.5f,\"bench_prepare_us\":%llu,\"bench_first_us\":%llu,\"bench_matrix_us\":%llu,\"bench_final_us\":%llu,\"core0_hashes\":%llu,\"core1_hashes\":%llu,\"dual_requested\":%s,\"dual_wanted\":%s,\"dual_reason\":%lu,\"dual_fallbacks\":%lu,\"core0_found\":%lu,\"core1_found\":%lu,\"core0_accepted\":%lu,\"core1_accepted\":%lu,\"core0_hps\":%.4f,\"core1_hps\":%.4f,\"late_resolved\":%lu,\"tx_lost_candidates\":%lu,\"inflight_limit\":%lu,\"queue_age_count\":%lu,\"queue_age_max_ms\":%lu,\"queue_age_sum_ms\":%llu,\"stale_clean\":%lu,\"stale_session\":%lu,\"stale_evicted\":%lu,\"stale_reused\":%lu,\"stale_invalid\":%lu,\"stale_unknown\":%lu,\"ack_min_ms\":%lu,\"ack_max_ms\":%lu,\"ack_p95_upper_ms\":%lu,\"ack_p99_upper_ms\":%lu,\"reject_stale\":%lu,\"reject_duplicate\":%lu,\"reject_low_diff\":%lu,\"reject_rate_limit\":%lu,\"reject_other\":%lu,\"disconnect_ack_silent\":%lu,\"disconnect_ack_stall\":%lu,\"disconnect_tcp\":%lu,\"disconnect_handshake\":%lu,\"disconnect_wifi\":%lu,\"rx_bytes\":%lu,\"rx_frames\":%lu,\"session_rx_bytes\":%lu,\"session_rx_frames\":%lu,\"rx_byte_age_ms\":%lu,\"rx_frame_age_ms\":%lu,\"rx_budget_hits\":%lu,\"rx_read_errors\":%lu,\"rx_partial_bytes\":%lu,\"rx_timeout_buffered\":%lu,\"rx_timeout_partial\":%lu,\"tx_frames\":%lu,\"tx_bytes\":%lu,\"tx_max_ms\":%lu,\"loop_max_gap_ms\":%lu,\"pool_loop_max_ms\":%lu,\"flush_max_ms\":%lu,\"loop_slow_count\":%lu,\"sample_missed\":%lu,\"internal_heap_free\":%lu,\"core0_matrix_ms_total\":%lu,\"core1_matrix_ms_total\":%lu,\"core0_matrix_count\":%lu,\"core1_matrix_count\":%lu,\"core0_hash_age_ms\":%lu,\"core1_hash_age_ms\":%lu,\"logger_skipped\":%lu,\"event_skipped\":%lu,\"tcp_rx_mode\":%lu,\"tcp_recv_calls\":%lu,\"tcp_recv_data\":%lu,\"tcp_recv_empty\":%lu,\"tcp_recv_interrupts\":%lu,\"tcp_recv_eof\":%lu,\"tcp_recv_errno\":%lu,\"tcp_rx_buffered\":%lu,\"active_pool\":%lu,\"pool_switches\":%lu,\"primary_found\":%lu,\"reserve_found\":%lu,\"primary_submitted\":%lu,\"reserve_submitted\":%lu,\"primary_accepted\":%lu,\"reserve_accepted\":%lu,\"primary_rejected\":%lu,\"reserve_rejected\":%lu,\"primary_stale\":%lu,\"reserve_stale\":%lu,\"primary_timeouts\":%lu,\"reserve_timeouts\":%lu,\"primary_diff\":%.12g,\"reserve_diff\":%.12g,\"pool_estimate_valid\":%s,\"pool_label\":\"%s\",\"pool_host\":\"%s\",\"pool_port\":%u,\"visit_id\":%lu,\"visit_accepted\":%lu,\"visit_rejected\":%lu}",
-    (unsigned long)s.proof.generation,proofHex,
-    (unsigned long)s.visit_jobs,(unsigned long)s.visit_drops,(unsigned long)s.visit_found,(unsigned long)s.visit_sent,(unsigned long)s.visit_stale,(unsigned long)s.visit_timeouts,(unsigned long)s.disconnect_kind,(unsigned long)s.reject_kind,(unsigned long)s.trial_session,(unsigned long)s.suggest_reply,s.exposure,s.expected_seconds,s.requested_diff,s.applied_diff,
+    "\"matrix_ms\":%lu,\"matrix_count\":%lu,\"tx_failures\":%lu,\"last_job_ms\":%lu,\"last_hash_ms\":%lu,\"mining_stack_free\":%lu,\"pool_window_ms\":%lu,\"benchmark_hps\":%.5f,\"reference_hps\":%.5f,\"bench_prepare_us\":%llu,\"bench_first_us\":%llu,\"bench_matrix_us\":%llu,\"bench_final_us\":%llu,\"core0_hashes\":%llu,\"core1_hashes\":%llu,\"dual_requested\":%s,\"dual_wanted\":%s,\"dual_reason\":%lu,\"dual_fallbacks\":%lu,\"core0_found\":%lu,\"core1_found\":%lu,\"core0_accepted\":%lu,\"core1_accepted\":%lu,\"core0_hps\":%.4f,\"core1_hps\":%.4f,\"late_resolved\":%lu,\"tx_lost_candidates\":%lu,\"inflight_limit\":%lu,\"queue_age_count\":%lu,\"queue_age_max_ms\":%lu,\"queue_age_sum_ms\":%llu,\"stale_clean\":%lu,\"stale_session\":%lu,\"stale_evicted\":%lu,\"stale_reused\":%lu,\"stale_invalid\":%lu,\"stale_unknown\":%lu,\"ack_min_ms\":%lu,\"ack_max_ms\":%lu,\"ack_p95_upper_ms\":%lu,\"ack_p99_upper_ms\":%lu,\"reject_stale\":%lu,\"reject_duplicate\":%lu,\"reject_low_diff\":%lu,\"reject_rate_limit\":%lu,\"reject_other\":%lu,\"disconnect_ack_silent\":%lu,\"disconnect_ack_stall\":%lu,\"disconnect_tcp\":%lu,\"disconnect_handshake\":%lu,\"disconnect_wifi\":%lu,\"rx_bytes\":%lu,\"rx_frames\":%lu,\"session_rx_bytes\":%lu,\"session_rx_frames\":%lu,\"rx_byte_age_ms\":%lu,\"rx_frame_age_ms\":%lu,\"rx_budget_hits\":%lu,\"rx_read_errors\":%lu,\"rx_partial_bytes\":%lu,\"rx_timeout_buffered\":%lu,\"rx_timeout_partial\":%lu,\"tx_frames\":%lu,\"tx_bytes\":%lu,\"tx_max_ms\":%lu,\"loop_max_gap_ms\":%lu,\"pool_loop_max_ms\":%lu,\"flush_max_ms\":%lu,\"loop_slow_count\":%lu,\"sample_missed\":%lu,\"internal_heap_free\":%lu,\"core0_matrix_ms_total\":%lu,\"core1_matrix_ms_total\":%lu,\"core0_matrix_count\":%lu,\"core1_matrix_count\":%lu,\"core0_hash_age_ms\":%lu,\"core1_hash_age_ms\":%lu,\"logger_skipped\":%lu,\"event_skipped\":%lu,\"tcp_rx_mode\":%lu,\"tcp_recv_calls\":%lu,\"tcp_recv_data\":%lu,\"tcp_recv_empty\":%lu,\"tcp_recv_interrupts\":%lu,\"tcp_recv_eof\":%lu,\"tcp_recv_errno\":%lu,\"tcp_rx_buffered\":%lu,\"active_pool\":%lu,\"pool_switches\":%lu,\"primary_found\":%lu,\"reserve_found\":%lu,\"primary_submitted\":%lu,\"reserve_submitted\":%lu,\"primary_accepted\":%lu,\"reserve_accepted\":%lu,\"primary_rejected\":%lu,\"reserve_rejected\":%lu,\"primary_stale\":%lu,\"reserve_stale\":%lu,\"primary_timeouts\":%lu,\"reserve_timeouts\":%lu,\"primary_diff\":%.12g,\"reserve_diff\":%.12g,\"pool_estimate_valid\":%s,\"endpoint_verified\":%s,\"pool_label\":\"%s\",\"pool_host\":\"%s\",\"pool_port\":%u,\"visit_id\":%lu,\"visit_accepted\":%lu,\"visit_rejected\":%lu}",
+    (unsigned long)s.proof.generation,proofHex,(unsigned long long)s.visit_hashes,
+    (unsigned long)s.visit_jobs,(unsigned long)s.visit_drops,(unsigned long)s.visit_found,(unsigned long)s.visit_sent,(unsigned long)s.visit_stale,(unsigned long)s.visit_timeouts,(unsigned long)s.disconnect_kind,(unsigned long)s.reject_kind,(unsigned long)s.trial_session,(unsigned long)s.suggest_reply,s.exposure,s.expected_seconds,s.requested_diff,s.applied_diff,s.announced_diff,(unsigned long)s.suggest_observed,
     (unsigned long)s.visit_s,s.model_hps,s.net_diff,(unsigned long)s.bits,(unsigned long)s.last_accept_s,
     (unsigned long)s.last_error,(unsigned long)s.reject_run,(unsigned long)s.retry_s,
     s.pool_profile==0?"edison_300s":(s.pool_profile<4?"experimental_ack":"none"),
@@ -601,7 +659,7 @@ inline int formatSnapshotJson(const Snapshot &s,char *json,size_t capacity) {
     (unsigned long)s.reject_stale,(unsigned long)s.reject_duplicate,(unsigned long)s.reject_low_diff,(unsigned long)s.reject_rate_limit,(unsigned long)s.reject_other,
     (unsigned long)s.disconnect_ack_silent,(unsigned long)s.disconnect_ack_stall,(unsigned long)s.disconnect_tcp,(unsigned long)s.disconnect_handshake,(unsigned long)s.disconnect_wifi,
     (unsigned long)s.rx_bytes,(unsigned long)s.rx_frames,(unsigned long)s.session_rx_bytes,(unsigned long)s.session_rx_frames,(unsigned long)s.rx_byte_age_ms,(unsigned long)s.rx_frame_age_ms,(unsigned long)s.rx_budget_hits,(unsigned long)s.rx_read_errors,(unsigned long)s.rx_partial_bytes,(unsigned long)s.rx_timeout_buffered,(unsigned long)s.rx_timeout_partial,(unsigned long)s.tx_frames,(unsigned long)s.tx_bytes,(unsigned long)s.tx_max_ms,(unsigned long)s.loop_max_gap_ms,(unsigned long)s.pool_loop_max_ms,(unsigned long)s.flush_max_ms,(unsigned long)s.loop_slow_count,(unsigned long)s.sample_missed,(unsigned long)s.internal_heap_free,(unsigned long)s.core0_matrix_ms_total,(unsigned long)s.core1_matrix_ms_total,(unsigned long)s.core0_matrix_count,(unsigned long)s.core1_matrix_count,(unsigned long)s.core0_hash_age_ms,(unsigned long)s.core1_hash_age_ms,(unsigned long)s.logger_skipped,(unsigned long)s.event_skipped,
-    (unsigned long)s.tcp_rx_mode,(unsigned long)s.tcp_recv_calls,(unsigned long)s.tcp_recv_data,(unsigned long)s.tcp_recv_empty,(unsigned long)s.tcp_recv_interrupts,(unsigned long)s.tcp_recv_eof,(unsigned long)s.tcp_recv_errno,(unsigned long)s.tcp_rx_buffered,(unsigned long)s.active_pool,(unsigned long)s.pool_switches,(unsigned long)s.primary_found,(unsigned long)s.reserve_found,(unsigned long)s.primary_submitted,(unsigned long)s.reserve_submitted,(unsigned long)s.primary_accepted,(unsigned long)s.reserve_accepted,(unsigned long)s.primary_rejected,(unsigned long)s.reserve_rejected,(unsigned long)s.primary_stale,(unsigned long)s.reserve_stale,(unsigned long)s.primary_timeouts,(unsigned long)s.reserve_timeouts,s.primary_diff,s.reserve_diff,s.pool_estimate_valid?"true":"false",pepewPoolLabel(s.pool_profile),s.pool_host,(unsigned)s.pool_port,(unsigned long)s.visit_id,(unsigned long)s.visit_accepted,(unsigned long)s.visit_rejected);
+    (unsigned long)s.tcp_rx_mode,(unsigned long)s.tcp_recv_calls,(unsigned long)s.tcp_recv_data,(unsigned long)s.tcp_recv_empty,(unsigned long)s.tcp_recv_interrupts,(unsigned long)s.tcp_recv_eof,(unsigned long)s.tcp_recv_errno,(unsigned long)s.tcp_rx_buffered,(unsigned long)s.active_pool,(unsigned long)s.pool_switches,(unsigned long)s.primary_found,(unsigned long)s.reserve_found,(unsigned long)s.primary_submitted,(unsigned long)s.reserve_submitted,(unsigned long)s.primary_accepted,(unsigned long)s.reserve_accepted,(unsigned long)s.primary_rejected,(unsigned long)s.reserve_rejected,(unsigned long)s.primary_stale,(unsigned long)s.reserve_stale,(unsigned long)s.primary_timeouts,(unsigned long)s.reserve_timeouts,s.primary_diff,s.reserve_diff,s.pool_estimate_valid?"true":"false",s.endpoint_verified?"true":"false",pepewPoolLabel(s.pool_profile),s.pool_host,(unsigned)s.pool_port,(unsigned long)s.visit_id,(unsigned long)s.visit_accepted,(unsigned long)s.visit_rejected);
 }
 
 inline void sendSnapshot(WebServer &server,bool download) {
@@ -616,7 +674,7 @@ inline void sendSnapshot(WebServer &server,bool download) {
 }
 
 inline const char *eventName(uint8_t kind){
-  switch(kind){case EV_SUGGEST:return "SUGGEST";case EV_DIFFICULTY:return "DIFFICULTY";case EV_EXTRA:return "EXTRA";case EV_TARGET_UNKNOWN:return "TARGET_UNKNOWN";case EV_CONNECT:return "CONNECT";case EV_NOTIFY:return "NOTIFY";case EV_SUBMIT:return "SUBMIT";case EV_ACK:return "ACK";case EV_TIMEOUT:return "TIMEOUT";case EV_LATE_ACK:return "LATE_ACK";case EV_UNMATCHED_ACK:return "UNMATCHED_ACK";case EV_DISCONNECT:return "DISCONNECT";case EV_TX_LOST:return "TX_LOST";case EV_RX_FRAME:return "RX_FRAME";case EV_TX_FRAME:return "TX_FRAME";case EV_RX_STATE:return "RX_STATE";case EV_PACE:return "PACE";case EV_LOOP_SLOW:return "LOOP_SLOW";case EV_TCP_STATE:return "TCP_STATE";case EV_TCP_ERROR:return "TCP_ERROR";case EV_POOL_SWITCH:return "POOL_SWITCH";case EV_POOL_FIRST_ACK:return "POOL_FIRST_ACK";case EV_REJECT_GUARD:return "REJECT_GUARD";case EV_SESSION_RX:return "SESSION_RX";case EV_SESSION_AGE:return "SESSION_AGE";case EV_KEEPALIVE:return "KEEPALIVE";case EV_FLOW_CHECK:return "FLOW_CHECK";case EV_RX_IDLE:return "RX_IDLE";case EV_ACK_GUARD:return "ACK_GUARD";case EV_SESSION_FLOW:return "SESSION_FLOW";default:return "UNKNOWN";}
+  switch(kind){case EV_STALE:return "STALE";case EV_PARSE_FAILURE:return "PARSE_FAILURE";case EV_VISIT_END:return "VISIT_END";case EV_SUGGEST:return "SUGGEST";case EV_DIFFICULTY:return "DIFFICULTY";case EV_EXTRA:return "EXTRA";case EV_TARGET_UNKNOWN:return "TARGET_UNKNOWN";case EV_CONNECT:return "CONNECT";case EV_NOTIFY:return "NOTIFY";case EV_SUBMIT:return "SUBMIT";case EV_ACK:return "ACK";case EV_TIMEOUT:return "TIMEOUT";case EV_LATE_ACK:return "LATE_ACK";case EV_UNMATCHED_ACK:return "UNMATCHED_ACK";case EV_DISCONNECT:return "DISCONNECT";case EV_TX_LOST:return "TX_LOST";case EV_RX_FRAME:return "RX_FRAME";case EV_TX_FRAME:return "TX_FRAME";case EV_RX_STATE:return "RX_STATE";case EV_PACE:return "PACE";case EV_LOOP_SLOW:return "LOOP_SLOW";case EV_TCP_STATE:return "TCP_STATE";case EV_TCP_ERROR:return "TCP_ERROR";case EV_POOL_SWITCH:return "POOL_SWITCH";case EV_POOL_FIRST_ACK:return "POOL_FIRST_ACK";case EV_REJECT_GUARD:return "REJECT_GUARD";case EV_SESSION_RX:return "SESSION_RX";case EV_SESSION_AGE:return "SESSION_AGE";case EV_KEEPALIVE:return "KEEPALIVE";case EV_FLOW_CHECK:return "FLOW_CHECK";case EV_RX_IDLE:return "RX_IDLE";case EV_ACK_GUARD:return "ACK_GUARD";case EV_SESSION_FLOW:return "SESSION_FLOW";default:return "UNKNOWN";}
 }
 // Nonblocking socket writes, not NetworkClient::write retry loops. A hard
 // deadline and idle deadline cover every chunk, including response headers.
@@ -647,22 +705,28 @@ class LogWriter {
 inline void serveUnifiedLog(){
   if(!adminAccess())return;
   if(!historyLock){management->send(503,"text/plain","History unavailable");return;}
+  const bool plain=management->uri()=="/logs.txt";
   // Formatting/batching storage lives in PSRAM, never on the LAN task stack.
   constexpr size_t RECORD=6656,BATCH=12288;
   char *mem=(char*)heap_caps_malloc(RECORD+BATCH,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
   if(!mem){management->send(503,"text/plain","Not enough PSRAM for export");return;}
   char *record=mem,*batch=mem+RECORD;
-  PepewHistory<Snapshot>::Range hr={};PepewHistory<StratumEvent>::Range er={};
+  PepewHistory<Snapshot>::Range hr={};PepewHistory<StratumEvent>::Range er={},cr={};PepewHistory<TraceRecord>::Range tr={};
   Snapshot current={};const bool haveCurrent=xQueuePeek(snapshots,&current,0)==pdTRUE;
   xSemaphoreTake(historyLock,portMAX_DELAY);
-  const bool hp=history.pin(hr),ep=stratumEvents.pin(er);
-  const size_t hc=history.capacity(),ec=stratumEvents.capacity();
+  const bool hp=history.pin(hr),ep=stratumEvents.pin(er),cp=criticalEvents.pin(cr),tp=wireTrace.pin(tr);
+  const size_t hc=history.capacity(),ec=stratumEvents.capacity(),tc=wireTrace.capacity(),cc=criticalEvents.capacity();
   xSemaphoreGive(historyLock);
   ++exportsStarted;markExport(1,0,0);
   LogWriter out(management->client().fd());size_t used=0;uint32_t rows=0,hs=0,es=0;
-  bool ok=out.write("HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Disposition: attachment; filename=pepew-log.ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\n\r\n",strlen("HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Disposition: attachment; filename=pepew-log.ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\n\r\n"));
+  const char *headers=plain?
+    "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Disposition: attachment; filename=pepew-log.txt\r\n":
+    "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Disposition: attachment; filename=pepew-log.ndjson\r\n";
+  const char *common="Transfer-Encoding: chunked\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\n\r\n";
+  bool ok=out.write(headers,strlen(headers))&&out.write(common,strlen(common));
   auto flush=[&](){if(!ok)return false;if(!used)return true;ok=out.chunk(batch,used);used=0;markExport(2,rows,out.bytes);return ok;};
-  auto append=[&](const char *p,size_t n){
+  auto append=[&](char *p,size_t n){
+    if(plain)n=pepewFlatLog(p,n);
     if(!ok||n+1>BATCH)return false;
     if(used+n+1>BATCH&&!flush())return false;
     memcpy(batch+used,p,n);used+=n;batch[used++]='\n';++rows;
@@ -674,22 +738,37 @@ inline void serveUnifiedLog(){
     if(prefix<=0||size_t(prefix)>=RECORD-2)return false;
     const int n=formatSnapshotJson(s,record+prefix,RECORD-prefix-2);
     if(n<=0||size_t(n)>=RECORD-prefix-2)return false;
-    record[prefix+n]='}';return append(record,prefix+n+1);
+    record[prefix+n]='}';record[prefix+n+1]=0;return append(record,prefix+n+1);
   };
   int n=snprintf(record,RECORD,"{\"type\":\"meta\",\"schema\":2,\"firmware\":\"%s\",\"boot_id\":\"%s\",\"history_first\":%llu,\"history_end\":%llu,\"events_first\":%llu,\"events_end\":%llu,\"history_capacity\":%u,\"event_capacity\":%u,\"sample_skips\":%u,\"event_skips\":%u,\"reset_reason\":%u,\"prior_export_phase\":%u,\"prior_export_rows\":%u,\"prior_export_bytes\":%u,\"prior_export_uptime_ms\":%u,\"prior_export_stack_free\":%u,\"exports_started\":%u,\"exports_completed\":%u,\"exports_aborted\":%u,\"history_reallocations\":%u,\"history_explicit_clears\":%u,\"history_mode_changes\":%u,\"history_last_reset_ms\":%u}",fw.c_str(),bootId.c_str(),(unsigned long long)hr.first,(unsigned long long)hr.end,(unsigned long long)er.first,(unsigned long long)er.end,(unsigned)hc,(unsigned)ec,(unsigned)historySkipped.load(),(unsigned)eventSkipped.load(),(unsigned)esp_reset_reason(),(unsigned)previousExport.phase,(unsigned)previousExport.rows,(unsigned)previousExport.bytes,(unsigned)previousExport.uptime,(unsigned)previousExport.stack,(unsigned)exportsStarted,(unsigned)exportsCompleted,(unsigned)exportsAborted,(unsigned)historyReallocations,(unsigned)historyExplicitClears,(unsigned)historyModeChanges,(unsigned)historyLastResetMs);
+  ok=ok&&n>0&&size_t(n)<RECORD&&append(record,n);
+  n=snprintf(record,RECORD,"{\"type\":\"trace_meta\",\"trace_capacity\":%u,\"critical_capacity\":%u,\"trace_first\":%llu,\"trace_end\":%llu,\"critical_first\":%llu,\"critical_end\":%llu,\"trace_skipped\":%u,\"trace_truncated\":%u,\"trace_overwritten\":%u,\"critical_skipped\":%u,\"critical_overwritten\":%u}",(unsigned)tc,(unsigned)cc,(unsigned long long)tr.first,(unsigned long long)tr.end,(unsigned long long)cr.first,(unsigned long long)cr.end,(unsigned)traceSkipped.load(),(unsigned)traceTruncated.load(),(unsigned)traceOverwritten.load(),(unsigned)criticalSkipped.load(),(unsigned)criticalOverwritten.load());
   ok=ok&&n>0&&size_t(n)<RECORD&&append(record,n);
   if(ok&&haveCurrent)ok=addSnapshot(current,"snapshot");
   for(uint64_t seq=hr.first;ok&&hp&&seq<hr.end;++seq){
     Snapshot s={};xSemaphoreTake(historyLock,portMAX_DELAY);const bool found=history.read(seq,s);xSemaphoreGive(historyLock);
     ok=!paused.load()&&found&&addSnapshot(s,"sample");if(ok)++hs;
   }
+  auto addEvent=[&](const StratumEvent &e,const char *type){
+    const int n=snprintf(record,RECORD,"{\"type\":\"%s\",\"uptime_ms\":%llu,\"event\":\"%s\",\"request_id\":%lu,\"generation\":%lu,\"value\":%lu,\"wire_diff\":%.12g,\"core\":%u,\"detail\":%u,\"session\":%lu,\"sequence\":%lu,\"aux1\":%lu,\"aux2\":%lu,\"pool\":%u,\"pool_label\":\"%s\",\"pool_port\":%u,\"visit_id\":%lu}",type,(unsigned long long)e.uptime_ms,eventName(e.kind),(unsigned long)e.request_id,(unsigned long)e.generation,(unsigned long)e.value,e.wire_diff,(unsigned)e.core,(unsigned)e.detail,(unsigned long)e.session,(unsigned long)e.sequence,(unsigned long)e.aux1,(unsigned long)e.aux2,(unsigned)e.pool,pepewPoolLabel(e.profile_id),(unsigned)e.port,(unsigned long)e.visit_id);
+    return n>0&&size_t(n)<RECORD&&append(record,n);
+  };
   for(uint64_t seq=er.first;ok&&ep&&seq<er.end;++seq){
     StratumEvent e={};xSemaphoreTake(historyLock,portMAX_DELAY);const bool found=stratumEvents.read(seq,e);xSemaphoreGive(historyLock);
-    n=snprintf(record,RECORD,"{\"type\":\"event\",\"uptime_ms\":%llu,\"event\":\"%s\",\"request_id\":%lu,\"generation\":%lu,\"value\":%lu,\"wire_diff\":%.12g,\"core\":%u,\"detail\":%u,\"session\":%lu,\"sequence\":%lu,\"aux1\":%lu,\"aux2\":%lu,\"pool\":%u,\"pool_label\":\"%s\",\"pool_port\":%u,\"visit_id\":%lu}",(unsigned long long)e.uptime_ms,eventName(e.kind),(unsigned long)e.request_id,(unsigned long)e.generation,(unsigned long)e.value,e.wire_diff,(unsigned)e.core,(unsigned)e.detail,(unsigned long)e.session,(unsigned long)e.sequence,(unsigned long)e.aux1,(unsigned long)e.aux2,(unsigned)e.pool,pepewPoolLabel(e.profile_id),(unsigned)e.port,(unsigned long)e.visit_id);
-    ok=!paused.load()&&found&&n>0&&size_t(n)<RECORD&&append(record,n);if(ok)++es;
+    ok=!paused.load()&&found&&addEvent(e,"event");if(ok)++es;
   }
-  xSemaphoreTake(historyLock,portMAX_DELAY);if(hp)history.unpin();if(ep)stratumEvents.unpin();xSemaphoreGive(historyLock);
-  n=snprintf(record,RECORD,"{\"type\":\"end\",\"complete\":true,\"samples\":%u,\"events\":%u,\"sample_skips\":%u,\"event_skips\":%u,\"lan_stack_free\":%u}",(unsigned)hs,(unsigned)es,(unsigned)historySkipped.load(),(unsigned)eventSkipped.load(),(unsigned)uxTaskGetStackHighWaterMark(nullptr));
+  uint32_t cs=0,ts=0;
+  for(uint64_t seq=cr.first;ok&&cp&&seq<cr.end;++seq){
+    StratumEvent e={};xSemaphoreTake(historyLock,portMAX_DELAY);const bool found=criticalEvents.read(seq,e);xSemaphoreGive(historyLock);
+    ok=!paused.load()&&found&&addEvent(e,"critical");if(ok)++cs;
+  }
+  for(uint64_t seq=tr.first;ok&&tp&&seq<tr.end;++seq){
+    TraceRecord t={};xSemaphoreTake(historyLock,portMAX_DELAY);const bool found=wireTrace.read(seq,t);xSemaphoreGive(historyLock);
+    n=snprintf(record,RECORD,"{\"type\":\"trace\",\"uptime_ms\":%llu,\"sequence\":%lu,\"session\":%lu,\"visit_id\":%lu,\"generation\":%lu,\"pool_label\":\"%s\",\"direction\":\"%s\",\"bytes\":%lu,\"truncated\":%s,\"shape\":\"%s\"}",(unsigned long long)t.uptime_ms,(unsigned long)t.sequence,(unsigned long)t.session,(unsigned long)t.visit,(unsigned long)t.generation,pepewPoolLabel(t.profile),t.direction?"TX":"RX",(unsigned long)t.bytes,t.truncated?"true":"false",t.shape);
+    ok=!paused.load()&&found&&n>0&&size_t(n)<RECORD&&append(record,n);if(ok)++ts;
+  }
+  xSemaphoreTake(historyLock,portMAX_DELAY);if(hp)history.unpin();if(ep)stratumEvents.unpin();if(cp)criticalEvents.unpin();if(tp)wireTrace.unpin();xSemaphoreGive(historyLock);
+  n=snprintf(record,RECORD,"{\"type\":\"end\",\"complete\":true,\"samples\":%u,\"events\":%u,\"critical\":%u,\"trace\":%u,\"sample_skips\":%u,\"event_skips\":%u,\"trace_skips\":%u,\"lan_stack_free\":%u}",(unsigned)hs,(unsigned)es,(unsigned)cs,(unsigned)ts,(unsigned)historySkipped.load(),(unsigned)eventSkipped.load(),(unsigned)traceSkipped.load(),(unsigned)uxTaskGetStackHighWaterMark(nullptr));
   ok=ok&&n>0&&size_t(n)<RECORD&&append(record,n)&&flush()&&out.finish();
   if(ok)++exportsCompleted;else ++exportsAborted;
   markExport(ok?3:4,rows,out.bytes);
@@ -705,7 +784,7 @@ inline void reviewClearHistory(){
 inline void clearHistory(){
   if(!verifiedPost())return;
   if(management->arg("confirm")!="1"){management->send(400,"text/plain","Confirmation required");return;}
-  if(historyLock){xSemaphoreTake(historyLock,portMAX_DELAY);++historyExplicitClears;historyLastResetMs=millis();history.clear();stratumEvents.clear();historySkipped.store(0);eventSkipped.store(0);xSemaphoreGive(historyLock);}
+  if(historyLock){xSemaphoreTake(historyLock,portMAX_DELAY);++historyExplicitClears;historyLastResetMs=millis();history.clear();stratumEvents.clear();wireTrace.clear();criticalEvents.clear();historySkipped.store(0);eventSkipped.store(0);traceSkipped.store(0);traceTruncated.store(0);traceOverwritten.store(0);criticalSkipped.store(0);criticalOverwritten.store(0);xSemaphoreGive(historyLock);}
   management->sendHeader("Location","/#diagnostics");management->send(303,"text/plain","History cleared");
 }
 inline void serveAdminSnapshot(){
@@ -731,13 +810,13 @@ inline void task(void*) {
       closeServer(management);acknowledgedEpoch.store(epoch);
       vTaskDelay(pdMS_TO_TICKS(100));continue;
     }
-    ensureHistory();
+    ensureTrace();ensureHistory();
     if(WiFi.getMode()!=WIFI_STA || WiFi.status()!=WL_CONNECTED || !privateAddress(WiFi.localIP())) {
       closeServer(management);vTaskDelay(pdMS_TO_TICKS(100));continue;
     }
     if(!management){
       management=new(std::nothrow) WebServer(80);
-      if(management){management->collectHeaders(keys,1);management->on("/",HTTP_GET,serveHome);management->on("/login",HTTP_GET,loginPage);management->on("/login",HTTP_POST,loginSubmit);management->on("/login.js",HTTP_GET,loginScript);management->on("/logout",HTTP_POST,logout);management->on("/miner-mode",HTTP_POST,saveMiningMode);management->on("/trial",HTTP_POST,requestTrial);management->on("/mining-settings",HTTP_POST,saveMiningSettings);management->on("/mining-settings/status",HTTP_GET,miningSettingsStatus);management->on("/snapshot.json",HTTP_GET,serveAdminSnapshot);management->on("/logs.ndjson",HTTP_GET,serveUnifiedLog);management->on("/history/clear/review",HTTP_POST,reviewClearHistory);management->on("/history/clear",HTTP_POST,clearHistory);management->on("/panel.js",HTTP_GET,panelScript);management->on("/diagnostics",HTTP_POST,saveMode);management->on("/timezone",HTTP_GET,timezonePage);management->on("/timezone",HTTP_POST,saveTimezone);management->on("/timezone.js",HTTP_GET,timezoneScript);management->on("/setup",HTTP_POST,openSetup);management->on("/setup/confirm",HTTP_POST,confirmSetup);management->on("/reset",HTTP_POST,resetWarning);management->on("/reset/review",HTTP_POST,resetReview);management->on("/reset/confirm",HTTP_POST,resetConfirm);management->begin();}
+      if(management){management->collectHeaders(keys,1);management->on("/",HTTP_GET,serveHome);management->on("/login",HTTP_GET,loginPage);management->on("/login",HTTP_POST,loginSubmit);management->on("/login.js",HTTP_GET,loginScript);management->on("/logout",HTTP_POST,logout);management->on("/miner-mode",HTTP_POST,saveMiningMode);management->on("/trial",HTTP_POST,requestTrial);management->on("/mining-settings",HTTP_POST,saveMiningSettings);management->on("/mining-settings/status",HTTP_GET,miningSettingsStatus);management->on("/snapshot.json",HTTP_GET,serveAdminSnapshot);management->on("/logs.ndjson",HTTP_GET,serveUnifiedLog);management->on("/logs.txt",HTTP_GET,serveUnifiedLog);management->on("/history/clear/review",HTTP_POST,reviewClearHistory);management->on("/history/clear",HTTP_POST,clearHistory);management->on("/panel.js",HTTP_GET,panelScript);management->on("/diagnostics",HTTP_POST,saveMode);management->on("/timezone",HTTP_GET,timezonePage);management->on("/timezone",HTTP_POST,saveTimezone);management->on("/timezone.js",HTTP_GET,timezoneScript);management->on("/setup",HTTP_POST,openSetup);management->on("/setup/confirm",HTTP_POST,confirmSetup);management->on("/reset",HTTP_POST,resetWarning);management->on("/reset/review",HTTP_POST,resetReview);management->on("/reset/confirm",HTTP_POST,resetConfirm);management->begin();}
     }
     if(sessionToken.length() && (millis()-sessionSeen>=1800000U || millis()-sessionBorn>=28800000U)){sessionToken="";csrf="";}
     if(management)management->handleClient();
@@ -756,7 +835,7 @@ inline void begin(const char *version,const char *deviceProfile,const String &ss
   snapshots=xQueueCreate(1,sizeof(Snapshot));if(!snapshots)return;
   miningConfigRequests=xQueueCreate(1,sizeof(PepewMiningConfig));
   historyLock=xSemaphoreCreateMutex(); // failure disables history, not LAN or mining
-  mode.store(saved<=DEBUG?saved:OFF);
+  mode.store(saved<=TRACE?saved:OFF);
   started.store(true);
   if(xTaskCreatePinnedToCore(task,"lan_diag",12288,nullptr,1,nullptr,0)!=pdPASS){
     started.store(false);vQueueDelete(snapshots);snapshots=nullptr;

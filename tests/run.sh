@@ -80,3 +80,8 @@ c++ -std=c++11 "$root/tools/replay177.cpp" ./*.o -lm -o replay177
 ./replay177 --test
 python3 "$root/tests/test_snapshot177.py"
 python3 "$root/tests/test_header177.py"
+c++ -std=c++11 -Wall -Wextra -Werror "$root/tests/test_trace178.cpp" -o trace178
+./trace178
+c++ -std=c++11 -Wall -Wextra -Werror "$root/tests/test_visit178.cpp" -o visit178
+./visit178
+python3 "$root/tests/test_vectors178.py" "$build/replay177"

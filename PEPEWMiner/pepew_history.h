@@ -40,5 +40,5 @@ template<class T> class PepewHistory {
  bool clear(){if(pinned_)return false;count_=head_=0;return true;}
 };
 inline uint32_t pepewHistoryDesired(uint8_t mode){
- switch(mode){case 1:return 10080;case 2:return 8640;case 3:return 3600;default:return 0;}
+ switch(mode){case 1:return 10080;case 2:return 8640;case 3:case 4:return 3600;default:return 0;}
 }

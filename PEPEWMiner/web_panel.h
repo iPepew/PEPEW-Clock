@@ -47,8 +47,8 @@ async function refresh(){
   set('drops',s.visit_drops+' / '+(s.visit_drops?reasons[s.disconnect_kind]||'Other':'--'));
   set('reject-kind',['--','Other','Stale','Duplicate','Low difficulty','Rate limit'][s.reject_kind]);
   set('exposure',Number(s.exposure).toPrecision(4));
-  set('suggest',s.requested_diff?s.requested_diff+' · '+['No reply','ACK','Declined','Other reply'][s.suggest_reply]+
-    (s.applied_diff?' · observed on job '+s.applied_diff:' · no new difficulty on job'):'None');
+  set('suggest',s.requested_diff?s.requested_diff+' · '+['Waiting for reply','ACK','Declined','Other reply','30 s timeout'][s.suggest_reply]+
+    (s.applied_diff?' · job D '+s.applied_diff+' ('+['No new job','Matches request','Different','Unchanged'][s.suggest_observed]+')':' · no new job')+' · announced D '+s.announced_diff:'None');
   const form=document.getElementById('trial');
   if(form){
     const session=document.getElementById('trial-session');
@@ -65,7 +65,7 @@ async function refresh(){
   set('physicalrate',Number(s.local_hps).toFixed(2)+' H/s');
   set('share-a',s.visit_accepted);set('share-r',s.visit_rejected);set('uptime',uptime(s.uptime_s));
   const running=s.pool_connected&&s.authorized&&s.active;
-  set('connected',!s.pool_connected?(s.retry_s?'Retry in '+s.retry_s+' s':'Disconnected'):
+  set('connected',!s.endpoint_verified?'Unverified endpoint — mining paused':!s.pool_connected?(s.retry_s?'Retry in '+s.retry_s+' s':'Disconnected'):
     !s.authorized?'Authorizing':!running?'Waiting for work':s.reject_run>=3?'Rejected '+(s.last_error||''):s.visit_accepted?'Mining':s.inflight?'Waiting for reply':s.visit_rejected?'Share rejected':
     s.visit_found?'Checking submissions':s.exposure>=3?'Check work':mean>=3600?'High difficulty':'Waiting for shares');
   const status=document.getElementById('connected');if(status)status.dataset.state=running&&s.visit_accepted&&s.reject_run<3?'running':'waiting';

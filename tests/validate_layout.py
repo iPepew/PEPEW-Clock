@@ -46,7 +46,7 @@ checks.update({
  'OTA two partitions': 'ota_0' in part and 'ota_1' in part and 'otadata' in part,
  'Stratum TX full-write check': 'written!=packet.length()' in s and 'Stratum submit TX failed' in s,
  'Stratum paced sends': 'SHARE_MIN_GAP_FLOOR_MS=2500U' in s and 'SHARE_MIN_GAP_CEIL_MS=5000U' in s and 'if(pendingCount>=window || pool.available())return;' in s,
- 'Pool displays versioned worker': 'stratumWorker=worker+"-v" FW_VERSION;' in s and 'static String activeWorker(){return poolRoute.route?worker+"-v" FW_VERSION:stratumWorker;}' in s and 'wallet+"."+activeWorker(),poolRoute.route?String("x"):poolPassword' in s and 'wallet+"."+activeWorker(),String(original->id),String(original->extra2),String(original->ntime),hex' in s and 'candidate.route!=poolRoute.route' in s,
+ 'Pool displays versioned worker': 'stratumWorker=worker+"-v" FW_VERSION;' in s and 'static String activeWorker(){return poolRoute.route?worker+"-v" FW_VERSION:stratumWorker;}' in s and 'activeLogin(),activePoolPassword()' in s and 'activeLogin(),String(original->id),String(original->extra2),String(original->ntime),hex' in s and 'candidate.route!=poolRoute.route' in s,
  'Silent Stratum session recovery': 'POOL_STALL\\t' in s and 'millis()-lastRx>=20000UL' in s and 'ACK_TIMEOUT_NO_RX' in s,
  'Adaptive AUTO uses batch outcome feedback': 'autoPace.timeout(' in s and 'autoPace.positive(' in s and 'autoPace.limited(' in s,
  'Pace survives disconnect': 'replySuccessStreak=0;submitMinGapMs=SHARE_MIN_GAP_FLOOR_MS;' not in s and 'submitMinGapMs=std::min(pacingCeilMs,submitMinGapMs+750U)' in s,

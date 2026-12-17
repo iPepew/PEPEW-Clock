@@ -20,10 +20,11 @@ int main(){
   DiffTrial d;
   for(unsigned i=0;i<5;i++)assert(d.allowed(i,3,3,true)==(i>=1&&i<=3));
   assert(!d.allowed(1,2,3,true)&&!d.allowed(1,0,0,true)&&!d.allowed(1,3,3,false));
-  d.announcedByPool();d.sent=true;d.reply=1;
-  d.onJob(32);assert(!d.applied&&!d.allowed(1,3,3,true));
-  d.announcedByPool();assert(!d.applied);
-  d.onJob(4.9);assert(d.applied==4.9);
+  d.begin(100,32,0.168);d.reply=1;
+  d.onJob(32);assert(d.applied==32&&d.observed==3&&!d.allowed(1,3,3,true));
+  d.announcedByPool();d.onJob(4.9);assert(d.applied==4.9&&d.observed==2);
+  d.announcedByPool();d.onJob(.168);assert(d.observed==1);
+  DiffTrial e;e.begin(100,32,.168);e.tick(30099);assert(!e.reply);e.tick(30100);assert(e.reply==4);
   d=DiffTrial{};assert(!d.sent&&!d.applied&&!d.reply);
   puts("Pool trial: log 19, block threshold, stale requests and VarDiff PASS");
 }

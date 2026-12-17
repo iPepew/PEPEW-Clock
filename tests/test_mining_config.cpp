@@ -18,7 +18,14 @@ int main(){
  assert(pepewPresetIndex("hoohash-pepew.sea.mine.zpool.ca",8335)==3);
  assert(pepewPresetIndex("hoohash-pepew.eu.mine.zpool.ca",8335)==4);
  assert(pepewWorkProfile("hoohash-pepew.eu.mine.zpool.ca",8335)==3);
- assert(pepewWorkProfile("hoohash-pepew.eu.mine.zpool.ca",1234)==4);
+ assert(pepewWorkProfile("hoohash-pepew.eu.mine.zpool.ca",1234)==3);
+ assert(!pepewVerifiedTcpEndpoint("hoohash-pepew.eu.mine.zpool.ca",1234));
+ assert(!pepewVerifiedTcpEndpoint("stratum-eu.pepepow.foztor.net",13432));
+ assert(pepewWorkProfile("stratum-eu.pepepow.foztor.net",13432)==1);
+ assert(!pepewVerifiedTcpEndpoint("custom.example.com",3333));
+ assert(pepewVerifiedTcpEndpoint("hoohash-pepew.sea.mine.zpool.ca",8335));
+ assert(pepewZpoolHasWorker("esp32test,c=PEPEW,zap=PEPEW"));
+ assert(!pepewZpoolHasWorker("c=PEPEW,zap=PEPEW"));
  PoolVisit v;
  assert(v.acceptedSince(5733)==5733);
  v.begin(5733,750);

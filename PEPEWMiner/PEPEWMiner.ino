@@ -1,4 +1,4 @@
-// PEPEW Clock 1.7.7 — ESP32-S3 N16R8 + 2.8" ILI9341 320x240
+// PEPEW Clock 1.7.8 — ESP32-S3 N16R8 + 2.8" ILI9341 320x240
 // Based on the PEPEW Miner v1.2 working Stratum/HooHash experimental source.
 // GPL-3.0-or-later. Preserve existing license notices; release via signed OTA only.
 #include <Arduino.h>
@@ -54,7 +54,7 @@ static bool keepaliveEnabled=false;
 #include <ctype.h>
 #include <atomic>
 
-#define FW_VERSION "1.7.7"
+#define FW_VERSION "1.7.8"
 #define PEPEW_BENCHMARK_BUILD FW_VERSION
 // The WORKING wiring verified with v1.4.x. DO NOT use the old v1.2 ZIP pin order.
 #define TFT_CS   10
@@ -180,7 +180,7 @@ bool authorized=false, subscribed=false, active=false, online=false, configure=f
 // Mining is independent of TFT, Stratum I/O, Wi-Fi reconnect and HTTP(S).
 // pow_prepare()/pow_nonce() exclusively run in miningTask on core 1.
 // The control plane publishes an immutable 76-byte work header + target snapshot.
-struct WorkSnapshot { uint8_t header[76]; uint8_t target[32]; uint32_t generation; bool enabled; uint8_t route; };
+struct WorkSnapshot { uint8_t header[76]; uint8_t target[32]; uint32_t generation; bool enabled; uint8_t route; uint32_t visit,session; double probability; };
 static WorkSnapshot sharedWork={};
 static WorkProbe workProbe={};
 static portMUX_TYPE miningMux=portMUX_INITIALIZER_UNLOCKED;
@@ -205,7 +205,10 @@ static bool dualCooling=false;
 static double coreRate[2]={0,0};
 static uint64_t previousCoreHashes[2]={0,0};
 static uint32_t previousCoreSample=0;
-static uint64_t workerHashes=0;
+static uint64_t workerHashes=0,workerVisitHashes=0;
+static double workerVisitExposure=0;
+static uint32_t workerVisitFound=0,visitStale=0;
+static std::atomic<uint32_t> queuePublishers{0};
 static uint32_t workerLastHashAt=0, workerFound=0, workerQueueDropped=0;
 static uint32_t workerMatrixMs=0, workerMatrixCount=0;
 static uint32_t lanPoolConnections=0, lanWifiConnections=0;
@@ -250,11 +253,13 @@ bool otaTransferHook(bool start) {
   return false;
 }
 void publishMiningWork(const uint8_t header[76],const uint8_t nextTarget[32]) {
+  const double probability=hitProbability(nextTarget);
   portENTER_CRITICAL(&miningMux);
   memcpy(sharedWork.header,header,76);
   memcpy(sharedWork.target,nextTarget,32);
   sharedWork.generation++;
   sharedWork.enabled=online && authorized;sharedWork.route=poolRoute.route;
+  sharedWork.visit=visit.number;sharedWork.session=lanPoolConnections;sharedWork.probability=probability;
   portEXIT_CRITICAL(&miningMux);
 }
 void authorizeMiningWork() {
@@ -300,13 +305,18 @@ void miningTask(void *arg) {
     if(sharedWork.enabled&&seenGeneration==sharedWork.generation&&
        workProbe.generation!=seenGeneration)
       workProbe.capture(seenGeneration,headerLocal,nonceToHash,digest,targetLocal);
-    ++workerHashes;++workerCoreHashes[secondary?0:1];workerCoreLastHash[secondary?0:1]=now;workerLastHashAt=now;if(found){++workerFound;++workerCoreFound[secondary?0:1];++routeFound[workRoute];}
+    ++workerHashes;++workerCoreHashes[secondary?0:1];workerCoreLastHash[secondary?0:1]=now;workerLastHashAt=now;
+    const bool same=sharedWork.enabled&&snapshot.visit==sharedWork.visit&&snapshot.session==sharedWork.session;
+    if(same){++workerVisitHashes;workerVisitExposure+=snapshot.probability;}
+    const bool publish=found&&same&&shareQueue;
+    if(publish){++workerFound;++workerVisitFound;++workerCoreFound[secondary?0:1];++routeFound[workRoute];queuePublishers.fetch_add(1);}
     portEXIT_CRITICAL(&miningMux);
-    if(found && shareQueue) {
-      ShareCandidate candidate={seenGeneration,nonceToHash,now,(uint8_t)(secondary?0:1),workRoute};
+    if(publish) {
+      ShareCandidate candidate={seenGeneration,nonceToHash,now,(uint8_t)(secondary?0:1),workRoute,snapshot.visit,snapshot.session};
       if(xQueueSend(shareQueue,&candidate,0)!=pdTRUE) {
         portENTER_CRITICAL(&miningMux);workerQueueDropped++;portEXIT_CRITICAL(&miningMux);
       }
+      queuePublishers.fetch_sub(1);
     }
     // Cooperative scheduling: the display/network loop must never be starved.
     if(secondary || ++batch>=16) {batch=0;vTaskDelay(1);}
@@ -970,7 +980,7 @@ String item(cJSON *a,int i) {
   const char *s=cJSON_GetStringValue(cJSON_GetArrayItem(a,i));return s?s:"";
 }
 void setTarget(double wire) {
-  // Keep the legacy convention for Edison and unknown custom hosts.
+  // Only verified endpoints reach this routine; no silent Custom→Edison.
   const double diff1=usesHooTarget(poolProfile())?ldexp(65535.0,208):ldexp(65535.0,224);
   encodeThreshold(diff1/(wire/65536.0),target);
   includeBlockThreshold(visitWork.bits,target);
@@ -980,25 +990,31 @@ void sha256d(const uint8_t *data,size_t size,uint8_t *digest) {
   pepew_sha256d(data,size,digest);
 }
 
+static bool jobValidationFailed(uint8_t detail){
+  LanDiagnostics::recordEvent(LanDiagnostics::EV_PARSE_FAILURE,0,activeGeneration(),0,nextDiff,255,detail);
+  return false;
+}
 bool newJob(cJSON *p) {
-  if(!subscribed || !(nextDiff>0) || !cJSON_IsArray(p) || cJSON_GetArraySize(p)<9) return false;
+  if(!subscribed) return jobValidationFailed(10);
+  if(!(nextDiff>0)) return jobValidationFailed(11);
+  if(!cJSON_IsArray(p)||cJSON_GetArraySize(p)<9) return jobValidationFailed(12);
   uint8_t h[80]={}, branch[64];
   String id=item(p,0), tm=item(p,7);
   cJSON *branches=cJSON_GetArrayItem(p,4);
   if(!id.length() || id.length()>128 || !pepewPrintable(id.c_str(),id.length()) ||
      !cJSON_IsArray(branches) || cJSON_GetArraySize(branches)>64 ||
      !cJSON_IsBool(cJSON_GetArrayItem(p,8)) || !decode(item(p,5),h,4) ||
-     !decode(item(p,1),h+4,32) || !decode(tm,h+68,4) || !decode(item(p,6),h+72,4)) return false;
+     !decode(item(p,1),h+4,32) || !decode(tm,h+68,4) || !decode(item(p,6),h+72,4)) return jobValidationFailed(13);
   const String cb1=item(p,2), cb2=item(p,3);
   const size_t total=cb1.length()+extra1.length()+extra2.length()+cb2.length();
-  if(total%2!=0 || total>8192) return false;
+  if(total%2!=0 || total>8192) return jobValidationFailed(14);
   String cb=cb1+extra1+extra2+cb2;
-  if(cb.length()!=total) return false;
+  if(cb.length()!=total) return jobValidationFailed(15);
   std::vector<uint8_t> bytes(cb.length()/2);
-  if(bytes.empty()||!decode(cb,bytes.data(),bytes.size())) return false;
+  if(bytes.empty()||!decode(cb,bytes.data(),bytes.size())) return jobValidationFailed(16);
   sha256d(bytes.data(),bytes.size(),branch);
   for(int i=0;i<cJSON_GetArraySize(branches);i++) {
-    if(!decode(item(branches,i),branch+32,32)) return false;
+    if(!decode(item(branches,i),branch+32,32)) return jobValidationFailed(17);
     appendMerkleNode(branch,branch+32);
   }
   visitWork.bits=finishStratumHeader(h,branch);
@@ -1009,7 +1025,7 @@ bool newJob(cJSON *p) {
   lastJobAt=millis();
   publishMiningWork(h,target);
   const uint32_t generation=activeGeneration();
-  if(!submitJobs.put(generation,id.c_str(),extra2.c_str(),tm.c_str(),jobDiff,cJSON_IsTrue(cJSON_GetArrayItem(p,8))))return false;
+  if(!submitJobs.put(generation,id.c_str(),extra2.c_str(),tm.c_str(),jobDiff,cJSON_IsTrue(cJSON_GetArrayItem(p,8))))return jobValidationFailed(18);
   LanDiagnostics::recordEvent(LanDiagnostics::EV_NOTIFY,0,generation,shareQueue?uxQueueMessagesWaiting(shareQueue):0,jobDiff,255,cJSON_IsTrue(cJSON_GetArrayItem(p,8))?1:0,visitWork.bits,usesHooTarget(poolProfile())?208:224);
   SerialTrace::event("JOB\tgen=%lu\tjob=%s\twireDiff=%.9g\tntime=%s",
      (unsigned long)generation,job.c_str(),jobDiff,jobTime.c_str());
@@ -1026,6 +1042,17 @@ bool newJob(cJSON *p) {
   return true;
 }
 static String activeWorker(){return poolRoute.route?worker+"-v" FW_VERSION:stratumWorker;}
+static String activeLogin(){
+  if(poolProfile()==3)return wallet;
+  return wallet+"."+activeWorker();
+}
+static String activePoolPassword(){
+  if(poolRoute.route)return "x";
+  if(poolProfile()!=3||pepewZpoolHasWorker(poolPassword.c_str()))return poolPassword;
+  if(poolPassword=="x"||!poolPassword.length())return worker;
+  if(poolPassword.startsWith("x,"))return worker+poolPassword.substring(1);
+  return worker+","+poolPassword;
+}
 static void selectPool(uint8_t next,uint8_t reason){
   const uint8_t old=poolRoute.route;
   if(!poolRoute.select(next,millis()))return;
@@ -1037,6 +1064,14 @@ static void selectPool(uint8_t next,uint8_t reason){
   LanDiagnostics::setActivePool(next);
   LanDiagnostics::recordEvent(LanDiagnostics::EV_POOL_SWITCH,0,activeGeneration(),poolRoute.switches,0,255,reason,old,next);
 }
+static void countStale(const ShareCandidate &c){
+  ++staleCandidates;++routeStale[c.route];
+  const auto why=pepewSameVisitSession(c,visit.number,lanPoolConnections)?submitJobs.reason(c.generation):STALE_SESSION;
+  ++staleReasons[why];
+  if(c.visit==visit.number)++visitStale;
+  LanDiagnostics::recordEvent(LanDiagnostics::EV_STALE,0,c.generation,millis()-c.foundAt,0,c.core,why,c.visit,c.session);
+}
+void publishLanSnapshot();
 void drop(const char *reason) {
   if(online){
     uint8_t detail=LanDiagnostics::DISC_OTHER;
@@ -1076,10 +1111,19 @@ void drop(const char *reason) {
     (unsigned long)(lastRxByteAt?millis()-lastRxByteAt:0U),
     (unsigned long)(lastRxFrameAt?millis()-lastRxFrameAt:0U));
   const bool incompatible=!strcmp(reason,"Stratum low difficulty quarantine");
-  pool.stop();online=authorized=subscribed=active=false;pauseMining();
+  // Disable new publications first. A producer which already reserved a
+  // queue write may complete it; wait only for that short nonblocking write,
+  // never for a hashing/matrix operation. Tagged late entries are safe even
+  // if the bound is reached.
+  pauseMining();
+  const uint32_t stoppedAt=millis();
+  while(queuePublishers.load()&&millis()-stoppedAt<50U)vTaskDelay(1);
+  pool.stop();online=authorized=subscribed=active=false;
   rejectGuard.reset();
   for(auto &slot:outstanding) slot.id=0;pendingCount=0;consecutiveReplyTimeouts=0;
-  submitJobs.clear();lateAcks.clear();autoPace.sessionReset();firstSessionSubmitAt=0;
+  submitJobs.clear();
+  ShareCandidate oldCandidate;while(shareQueue&&xQueueReceive(shareQueue,&oldCandidate,0)==pdTRUE)countStale(oldCandidate);
+  lateAcks.clear();autoPace.sessionReset();firstSessionSubmitAt=0;
   // Preserve adaptive pacing through reconnects. Previous versions reset it
   // immediately, cancelling every backoff adjustment after an ACK timeout.
   replySuccessStreak=0;
@@ -1118,6 +1162,7 @@ bool request(uint32_t id,const char *method,std::initializer_list<String> args) 
   if(ready){packet=msg;packet+='\n';}
   cJSON_free(msg);
   if(!ready || packet.length()!=bytes+1)return false;
+  LanDiagnostics::recordTrace(1,activeGeneration(),packet.c_str(),packet.length());
   const uint32_t txStarted=millis();
   const size_t written=pool.write((const uint8_t*)packet.c_str(),packet.length());
   const uint32_t txElapsed=millis()-txStarted;
@@ -1224,7 +1269,7 @@ void message(cJSON *root) {
   double id=cJSON_GetNumberValue(cJSON_GetObjectItem(root,"id"));
   bool ok=(!err||cJSON_IsNull(err));
   if(id==DiffTrial::id){
-    if(suggestion.sent&&!suggestion.reply){
+    if(suggestion.sent&&(!suggestion.reply||suggestion.reply==4)){
       suggestion.reply=ok&&cJSON_IsTrue(res)?1:(!ok||cJSON_IsFalse(res)?2:3);
       LanDiagnostics::recordEvent(LanDiagnostics::EV_SUGGEST,DiffTrial::id,activeGeneration(),ackErrorCode(err),0.168,255,suggestion.reply);
     }
@@ -1238,7 +1283,7 @@ void message(cJSON *root) {
        !(n>=1&&n<=16&&n==floor(n))) {drop("Subscribe failed");return;}
     extra2="";for(int i=0;i<(int)n;i++)extra2+="00";
     subscribed=true;
-    if(!request(2,"mining.authorize",{wallet+"."+activeWorker(),poolRoute.route?String("x"):poolPassword}))drop("Stratum authorize TX failed");
+    if(!request(2,"mining.authorize",{activeLogin(),activePoolPassword()}))drop("Stratum authorize TX failed");
   } else if(id==2) {
     if(!subscribed || authorized) {drop("Unexpected authorize response");return;}
     authorized=ok&&cJSON_IsTrue(res);
@@ -1256,8 +1301,8 @@ void message(cJSON *root) {
     }
     else {
       rejected++;++routeRejected[poolRoute.route];++rejectReasons[rejection];visitWork.reject(ackErrorCode(err));rejectedWireDiffSum+=outstanding[index].wireDiff;
-      Serial.printf("[SHARE] rejected id=%lu reason=%s wireDiff=%.9g\n",
-        (unsigned long)id,cJSON_IsArray(err)?item(err,1).c_str():"unknown",outstanding[index].wireDiff);
+      Serial.printf("[SHARE] rejected id=%lu code=%lu category=%u wireDiff=%.9g\n",
+        (unsigned long)id,(unsigned long)ackErrorCode(err),(unsigned)rejection,outstanding[index].wireDiff);
     }
     SerialTrace::event("ACK\tid=%lu\tok=%u\twireDiff=%.12g\tA=%lu\tR=%lu",
       (unsigned long)id,(unsigned)(ok&&cJSON_IsTrue(res)),
@@ -1321,12 +1366,18 @@ static void loadMiningConfig(const PepewMiningConfig &c){
   LanDiagnostics::setActivePool(0);
 }
 static void switchMiningConfig(const PepewMiningConfig &c){
-  const bool changed=poolHost!=c.host||poolPort!=c.port||wallet!=c.wallet||worker!=c.worker;
+  const bool changed=poolHost!=c.host||poolPort!=c.port||wallet!=c.wallet||worker!=c.worker||poolPassword!=c.password;
   const uint8_t previous=poolProfile();
+  if(changed){
+    LanDiagnostics::recordEvent(LanDiagnostics::EV_VISIT_END,0,activeGeneration(),visit.acceptedSince(accepted),jobDiff,255,0,visit.rejectedSince(rejected),visitStale);
+  }
   drop("Local mining settings change"); // invalidates all prior job generations
+  if(changed){refreshVisit=true;publishLanSnapshot();} // final snapshot before identity change
   loadMiningConfig(c);
   if(changed){
     visit.begin(accepted,rejected);
+    portENTER_CRITICAL(&miningMux);workerVisitHashes=0;workerVisitExposure=0;workerVisitFound=0;portEXIT_CRITICAL(&miningMux);
+    visitStale=0;
     trial=PoolTrial{};
     const MinerSnapshot baseline=readMinerSnapshot();
     trial.cursor=baseline.hashes;trial.firstFound=baseline.found;
@@ -1367,14 +1418,17 @@ static void pollMiningSettings(){
 
 }
 static void pollDiffTrial(){
+  const unsigned before=suggestion.reply;suggestion.tick(millis());
+  if(before!=suggestion.reply)LanDiagnostics::recordEvent(LanDiagnostics::EV_SUGGEST,DiffTrial::id,activeGeneration(),0,0.168,255,suggestion.reply);
   const uint32_t wanted=LanDiagnostics::suggestFor.exchange(0);
   if(!suggestion.allowed(poolProfile(),wanted,lanPoolConnections,online&&authorized&&active))return;
   // Numeric JSON parameter, no credentials. Never write nextDiff here.
   const char packet[]="{\"id\":2000000000,\"method\":\"mining.suggest_difficulty\",\"params\":[0.168]}\n";
+  LanDiagnostics::recordTrace(1,activeGeneration(),packet,sizeof(packet)-1);
   const size_t n=pool.write((const uint8_t*)packet,sizeof(packet)-1);
   ++txFrames;txBytes+=n;
   if(n!=sizeof(packet)-1){++shareTxFailures;drop("Stratum difficulty TX failed");return;}
-  suggestion.sent=true;
+  suggestion.begin(millis(),jobDiff,0.168);
   LanDiagnostics::recordEvent(LanDiagnostics::EV_SUGGEST,DiffTrial::id,activeGeneration(),0,0.168,255,0);
 }
 void runPool() {
@@ -1387,6 +1441,9 @@ void runPool() {
   }
   if(!online) {
     if((int32_t)(millis()-retryAt)<0) return;
+    if(!pepewVerifiedTcpEndpoint(poolRoute.route?reserveHost:poolHost.c_str(),poolRoute.route?reservePort:poolPort)){
+      retryAt=millis()+30000U;note("Unverified pool endpoint");return;
+    }
     const bool directProbe=!verifiedPoolEstimate()||!pacingAuto||edisonRxProbe.preferDirect;
     if(!pool.connect(poolRoute.route?reserveHost:poolHost.c_str(),poolRoute.route?reservePort:poolPort,2500,directProbe)) {drop("Pool unreachable");return;}
     online=true;rejectGuard.reset();++lanPoolConnections;routeFirstAckAt=0;lastRx=millis();sessionConnectedAt=lastRx;jobWaitAt=lastRx;note("Subscribing");
@@ -1416,13 +1473,16 @@ void runPool() {
     ++rxByteCount;++rxSessionBytes;lastRxByteAt=millis();
     if(ch=='\n') {
       const uint32_t frameLength=line.length();
+      LanDiagnostics::recordTrace(0,activeGeneration(),line.c_str(),frameLength);
       if(!pepewJsonShape(line.c_str(),line.length(),16)) {
         LanDiagnostics::recordEvent(LanDiagnostics::EV_RX_FRAME,0,activeGeneration(),frameLength,0,255,8,rxSessionFrames,rxSessionBytes);
+        LanDiagnostics::recordEvent(LanDiagnostics::EV_PARSE_FAILURE,0,activeGeneration(),frameLength,0,255,1);
         drop("Invalid JSON shape");return;
       }
       cJSON *doc=cJSON_ParseWithOpts(line.c_str(),nullptr,1);line="";
       if(!cJSON_IsObject(doc)){
         LanDiagnostics::recordEvent(LanDiagnostics::EV_RX_FRAME,0,activeGeneration(),frameLength,0,255,8,rxSessionFrames,rxSessionBytes);
+        LanDiagnostics::recordEvent(LanDiagnostics::EV_PARSE_FAILURE,0,activeGeneration(),frameLength,0,255,2);
         cJSON_Delete(doc);drop("Invalid JSON");return;
       }
       lastRx=millis();lastRxFrameAt=lastRx;++rxFrameCount;++rxSessionFrames;
@@ -1442,8 +1502,8 @@ void runPool() {
       message(doc);cJSON_Delete(doc);
       if(!online)return;
     } else if(ch!='\r') {
-      if(ch==0) {drop("Invalid JSON byte");return;}
-      if(line.length()>=16384||!line.concat((char)ch)) {drop("Job too large");return;}
+      if(ch==0) {LanDiagnostics::recordTrace(0,activeGeneration(),line.c_str(),line.length());LanDiagnostics::recordEvent(LanDiagnostics::EV_PARSE_FAILURE,0,activeGeneration(),line.length(),0,255,3);drop("Invalid JSON byte");return;}
+      if(line.length()>=16384||!line.concat((char)ch)) {LanDiagnostics::recordTrace(0,activeGeneration(),line.c_str(),line.length());LanDiagnostics::recordEvent(LanDiagnostics::EV_PARSE_FAILURE,0,activeGeneration(),line.length(),0,255,4);drop("Job too large");return;}
     }
   }
   if(readCount>4096)++rxBudgetHits;
@@ -1519,7 +1579,6 @@ void runPool() {
     drop("Repeated Stratum share ACK timeouts; reconnect");return;
   }
 }
-static void countStale(const ShareCandidate &c){++staleCandidates;++routeStale[c.route];++staleReasons[submitJobs.reason(c.generation)];}
 static bool guardActive(){
   return verifiedPoolEstimate()&&pacingAuto&&!autoPace.recovering&&sessionGuard.cautious(rxSessionAckFrames+rxSessionNotifyFrames);
 }
@@ -1534,7 +1593,7 @@ void flushFoundShares() {
   // Only the loop consumes the queue; the mining worker only appends.
   ShareCandidate head;
   for(unsigned i=0;i<12 && xQueuePeek(shareQueue,&head,0)==pdTRUE;++i){
-    if(submitJobs.find(head.generation))break;
+    if(pepewSameVisitSession(head,visit.number,lanPoolConnections)&&submitJobs.find(head.generation))break;
     if(xQueueReceive(shareQueue,&head,0)==pdTRUE)countStale(head);
   }
   // Preserve valid queued candidates while pending slots or pacing limit submissions.
@@ -1550,13 +1609,13 @@ void flushFoundShares() {
   ShareCandidate candidate;int examined=0;
   while(examined++<12 && xQueueReceive(shareQueue,&candidate,0)==pdTRUE) {
     const PepewSubmitJob *original=submitJobs.find(candidate.generation);
-    if(!original || candidate.route!=poolRoute.route) {countStale(candidate);continue;}
+    if(!original || candidate.route!=poolRoute.route||!pepewSameVisitSession(candidate,visit.number,lanPoolConnections)) {countStale(candidate);continue;}
     char hex[9];snprintf(hex,sizeof(hex),"%08lx",(unsigned long)candidate.nonce);
     uint32_t id;
     do {if(sequence>=2000000000)sequence=3;id=sequence++;}
     while(findOutstanding(id)>=0 || lateAcks.contains(id,now));
     // Full write is counted exactly once; a partial write has unknown outcome.
-    if(!request(id,"mining.submit",{wallet+"."+activeWorker(),String(original->id),String(original->extra2),String(original->ntime),hex})){
+    if(!request(id,"mining.submit",{activeLogin(),String(original->id),String(original->extra2),String(original->ntime),hex})){
       ++txLostCandidates;LanDiagnostics::recordEvent(LanDiagnostics::EV_TX_LOST,id,candidate.generation,millis()-candidate.foundAt,original->wireDiff,candidate.core,0);drop("Stratum submit TX failed");return;
     }
     ++submittedShares;++routeSubmitted[poolRoute.route];++txSessionSubmitFrames;
@@ -1741,29 +1800,32 @@ void publishLanSnapshot() {
   if(!LanDiagnostics::configured())return;
   static PepewSampleClock sampleClock;
   const uint32_t now=millis();const uint8_t current=LanDiagnostics::currentMode();
-  const uint32_t liveInterval=current==LanDiagnostics::DEBUG?1000U:10000U;
+  const uint32_t liveInterval=current>=LanDiagnostics::DEBUG?1000U:10000U;
   uint32_t missed=0;bool ecoDue=false;
   if(!sampleClock.tick(now,current,liveInterval,missed,ecoDue)&&!refreshVisit)return;
-  refreshVisit=false;
+  const bool forceSample=refreshVisit;refreshVisit=false;
   sampleMissed+=missed;
   LanDiagnostics::Snapshot s={};const MinerSnapshot m=readMinerSnapshot();
   s.uptime_s=(double)esp_timer_get_time()/1000000.0;
   const time_t wall=time(nullptr);s.sample_unix_s=wall>=1700000000?uint64_t(wall):0;
-  s.pool_profile=poolProfile();s.pool_port=poolPort;s.visit_id=visit.number;
+  s.pool_profile=poolProfile();s.pool_port=poolPort;s.visit_id=visit.number;s.endpoint_verified=pepewVerifiedTcpEndpoint(poolHost.c_str(),poolPort);
   const uint64_t seconds=rateSeconds();
-  if(current==LanDiagnostics::DEBUG&&active&&authorized){
+  if(current>=LanDiagnostics::DEBUG&&active&&authorized){
     portENTER_CRITICAL(&miningMux);
     if(sharedWork.enabled&&workProbe.generation==sharedWork.generation)s.proof=workProbe;
     portEXIT_CRITICAL(&miningMux);
   }
   trial.sample(m.hashes);
-  s.visit_jobs=trial.jobs;s.visit_drops=trial.drops;s.visit_found=m.found-trial.firstFound;
-  s.visit_sent=submittedShares-trial.firstSent;s.visit_stale=staleCandidates-trial.firstStale;
-  s.visit_timeouts=shareReplyTimeouts-trial.firstTimeout;s.exposure=trial.exposure;
+  s.visit_jobs=trial.jobs;s.visit_drops=trial.drops;
+  portENTER_CRITICAL(&miningMux);
+  s.visit_found=workerVisitFound;s.visit_hashes=workerVisitHashes;s.exposure=workerVisitExposure;
+  portEXIT_CRITICAL(&miningMux);
+  s.visit_sent=submittedShares-trial.firstSent;s.visit_stale=visitStale;
+  s.visit_timeouts=shareReplyTimeouts-trial.firstTimeout;
   s.disconnect_kind=trial.disconnect;s.reject_kind=trial.reject;
   s.expected_seconds=(active&&authorized&&online&&realRate>0&&trial.probability>0)?1/(realRate*trial.probability):0;
   s.trial_session=lanPoolConnections;s.requested_diff=suggestion.sent?0.168:0;
-  s.suggest_reply=suggestion.reply;s.applied_diff=suggestion.applied;
+  s.suggest_reply=suggestion.reply;s.applied_diff=suggestion.applied;s.suggest_observed=suggestion.observed;s.announced_diff=nextDiff;
   s.bits=visitWork.bits;s.net_diff=blockDifficulty(s.bits);
   s.visit_s=seconds-visitWork.start;s.model_hps=usesHooTarget(s.pool_profile)?visitWork.modelHps(seconds):0;
   s.last_accept_s=visitWork.sum?seconds-visitWork.last:0;
@@ -1820,6 +1882,7 @@ void publishLanSnapshot() {
   s.primary_stale=routeStale[0];s.reserve_stale=routeStale[1];
   s.primary_timeouts=routeTimeout[0];s.reserve_timeouts=routeTimeout[1];
   s.primary_diff=routeAcceptedDiff[0];s.reserve_diff=routeAcceptedDiff[1];
+  if(forceSample)ecoDue=true;
   LanDiagnostics::publish(s,ecoDue);
 }
 
