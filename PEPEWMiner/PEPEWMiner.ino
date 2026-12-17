@@ -105,8 +105,8 @@ static PoolVisit visit;
 static VisitWork visitWork;
 static uint64_t rateSeconds(){return uint64_t(esp_timer_get_time())/1000000ULL;}
 static bool refreshVisit=false;
-static uint8_t poolProfile(){if(poolPort==8335 && poolHost==PEPEW_POOLS[4].host)return 3;
-  return poolRoute.route?1:pepewPresetIndex(poolHost.c_str(),poolPort);}
+static uint8_t poolProfile(){
+  return poolRoute.route?1:pepewWorkProfile(poolHost.c_str(),poolPort);}
 static bool verifiedPoolEstimate(){return primaryEdison&&!poolRoute.route;}
 static uint32_t rejectQuarantines=0;
 static uint32_t rejectCooldownMs=0;

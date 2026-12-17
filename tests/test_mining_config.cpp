@@ -13,6 +13,12 @@ int main(){
  assert(pepewPresetIndex("stratum-eu.pepepow.foztor.net",13232)==1);
  assert(pepewPresetIndex("custom.example.com",3333)==4);
  assert(strcmp(PEPEW_POOLS[1].name,"Foztor")==0);
+ static_assert(sizeof(PEPEW_POOLS)/sizeof(PEPEW_POOLS[0])==4,"Four preset cards");
+ assert(!strcmp(PEPEW_POOLS[3].name,"Zpool"));
+ assert(pepewPresetIndex("hoohash-pepew.sea.mine.zpool.ca",8335)==3);
+ assert(pepewPresetIndex("hoohash-pepew.eu.mine.zpool.ca",8335)==4);
+ assert(pepewWorkProfile("hoohash-pepew.eu.mine.zpool.ca",8335)==3);
+ assert(pepewWorkProfile("hoohash-pepew.eu.mine.zpool.ca",1234)==4);
  PoolVisit v;
  assert(v.acceptedSince(5733)==5733);
  v.begin(5733,750);

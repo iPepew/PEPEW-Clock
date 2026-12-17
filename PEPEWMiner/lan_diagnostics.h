@@ -367,14 +367,12 @@ inline void loginSubmit(){
 inline void miningSettings(String &html){
   syncMiningConfig();
   html+=F("<h3>Select Mining Pool</h3><form id='mining-settings' method='post' action='/mining-settings'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'>");
-  const int selected=(poolName==PEPEW_POOLS[4].host&&stratumPort==8335)?5:pepewPresetIndex(poolName.c_str(),stratumPort);
-  for(int pos=0;pos<6;pos++){
-    const int i=pos==4?5:(pos==5?4:pos);
-    const int idx=i==5?4:i;
+  const int selected=pepewPresetIndex(poolName.c_str(),stratumPort);
+  for(int i=0;i<=4;i++){
     html+=F("<label class='pool-card'><input type='radio' name='preset' value='");html+=String(i);html+="'";
-    if(i!=4){html+=F(" data-host='");html+=PEPEW_POOLS[idx].host;html+=F("' data-port='");html+=String(PEPEW_POOLS[idx].port);html+="'";}
-    if(i==selected)html+=" checked";html+=F("><span><strong>");html+=i!=4?PEPEW_POOLS[idx].name:"Custom Pool";html+=F("</strong><small>");
-    if(i!=4){html+=PEPEW_POOLS[idx].host;html+=":";html+=String(PEPEW_POOLS[idx].port);}else html+="Manual Stratum settings";
+    if(i!=4){html+=F(" data-host='");html+=PEPEW_POOLS[i].host;html+=F("' data-port='");html+=String(PEPEW_POOLS[i].port);html+="'";}
+    if(i==selected)html+=" checked";html+=F("><span><strong>");html+=i!=4?PEPEW_POOLS[i].name:"Custom Pool";html+=F("</strong><small>");
+    if(i!=4){html+=PEPEW_POOLS[i].host;html+=":";html+=String(PEPEW_POOLS[i].port);}else html+="Manual Stratum settings";
     html+=F("</small></span></label>");
   }
   html+=F("<label>Wallet address</label><input name='wallet' maxlength='80' required value='");html+=escapeHtml(walletAddress);
@@ -450,18 +448,18 @@ inline void saveMiningSettings(){
   const uint8_t state=miningConfigState.load();
   if(state==1||state==2||!miningConfigRequests||resetRequested.load()||setupRequested.load()){management->send(409,"text/plain","Another device operation is active");return;}
   const String preset=management->arg("preset");
-  if(preset.length()!=1||preset[0]<'0'||preset[0]>'5'){management->send(400,"text/plain","Invalid pool");return;}
-  const int i=preset[0]-'0',idx=i==5?4:i;
+  if(preset.length()!=1||preset[0]<'0'||preset[0]>'4'){management->send(400,"text/plain","Invalid pool");return;}
+  const int i=preset[0]-'0';
   String w=management->arg("wallet"),wr=management->arg("worker"),h=management->arg("host"),pp=management->arg("poolpass");
   w.trim();wr.trim();h.trim();pp.trim();if(!wr.length())wr="esp32";
   uint16_t port=0;
-  if(i!=4){h=PEPEW_POOLS[idx].host;port=PEPEW_POOLS[idx].port;}
+  if(i!=4){h=PEPEW_POOLS[i].host;port=PEPEW_POOLS[i].port;}
   else {const String p=management->arg("port");if(!pepewParsePort(p.c_str(),p.length(),port)){management->send(400,"text/plain","Invalid port");return;}}
   if(w.length()>80||wr.length()>24||h.length()>80||pp.length()>128){management->send(400,"text/plain","Invalid settings length");return;}
   if(strlen(w.c_str())!=w.length()||strlen(wr.c_str())!=wr.length()||strlen(h.c_str())!=h.length()||strlen(pp.c_str())!=pp.length()){management->send(400,"text/plain","Invalid characters");return;}
   PepewMiningConfig next={};next.magic=PEPEW_CONFIG_MAGIC;next.port=port;
   strcpy(next.wallet,w.c_str());strcpy(next.worker,wr.c_str());strcpy(next.host,h.c_str());
-  strcpy(next.password,pp.length()?pp.c_str():(i!=4?PEPEW_POOLS[idx].password:"x"));
+  strcpy(next.password,pp.length()?pp.c_str():(i!=4?PEPEW_POOLS[i].password:"x"));
   if(!pepewMiningConfigValid(next)){management->send(400,"text/plain","Check wallet, worker and pool settings");return;}
   if(!pp.length()&&h==poolName&&port==stratumPort)next.password[0]=0;
   lanPending=next;
