@@ -29,7 +29,10 @@
 
 namespace LanDiagnostics {
 enum Mode : uint8_t { OFF=0, ECO=1, NORMAL=2, DEBUG=3 };
+static std::atomic<uint32_t> suggestFor{0};
 struct Snapshot {
+  uint32_t visit_jobs,visit_drops,visit_found,visit_sent,visit_stale,visit_timeouts,disconnect_kind,reject_kind,trial_session,suggest_reply;
+  double exposure,expected_seconds,requested_diff,applied_diff;
   double model_hps,net_diff;
   uint32_t visit_s,bits,last_accept_s,last_error,reject_run,retry_s;
   uint32_t visit_id,visit_accepted,visit_rejected;
@@ -66,7 +69,7 @@ struct Snapshot {
 static QueueHandle_t snapshots=nullptr;
 static SemaphoreHandle_t historyLock=nullptr;
 static PepewHistory<Snapshot> history;
-enum EventKind : uint8_t {EV_CONNECT=1,EV_NOTIFY,EV_SUBMIT,EV_ACK,EV_TIMEOUT,EV_LATE_ACK,EV_UNMATCHED_ACK,EV_DISCONNECT,EV_TX_LOST,EV_RX_FRAME,EV_TX_FRAME,EV_RX_STATE,EV_PACE,EV_LOOP_SLOW,EV_TCP_STATE,EV_TCP_ERROR,EV_POOL_SWITCH,EV_POOL_FIRST_ACK,EV_REJECT_GUARD,EV_SESSION_RX,EV_SESSION_AGE,EV_SESSION_FLOW,EV_KEEPALIVE,EV_FLOW_CHECK,EV_RX_IDLE,EV_ACK_GUARD};
+enum EventKind : uint8_t {EV_CONNECT=1,EV_NOTIFY,EV_SUBMIT,EV_ACK,EV_TIMEOUT,EV_LATE_ACK,EV_UNMATCHED_ACK,EV_DISCONNECT,EV_TX_LOST,EV_RX_FRAME,EV_TX_FRAME,EV_RX_STATE,EV_PACE,EV_LOOP_SLOW,EV_TCP_STATE,EV_TCP_ERROR,EV_POOL_SWITCH,EV_POOL_FIRST_ACK,EV_REJECT_GUARD,EV_SESSION_RX,EV_SESSION_AGE,EV_SESSION_FLOW,EV_KEEPALIVE,EV_FLOW_CHECK,EV_RX_IDLE,EV_ACK_GUARD,EV_SUGGEST,EV_DIFFICULTY,EV_EXTRA,EV_TARGET_UNKNOWN};
 enum DisconnectKind : uint8_t {DISC_OTHER=0,DISC_ACK_SILENT,DISC_ACK_STALL,DISC_TCP,DISC_HANDSHAKE,DISC_WIFI,DISC_SETUP,DISC_OTA,DISC_RESET,DISC_PROTOCOL,DISC_LOW_DIFF,DISC_IDLE,DISC_SETTINGS};
 struct StratumEvent {
   uint64_t uptime_ms;
@@ -407,7 +410,9 @@ inline void serveHome() {
   html+=F("</dd><dt>Uptime</dt><dd id='uptime'>");
   if(ready){const uint64_t seconds=uint64_t(s.uptime_s);html+=String((unsigned long)(seconds/86400));html+="d ";html+=String((unsigned long)((seconds/3600)%24));html+="h ";html+=String((unsigned long)((seconds/60)%60));html+="m";}else html+="--";
   html+=F("</dd></dl><small id='live-status' role='status'>Snapshot</small><div class='action-stack'><a class='action-button' href='#diagnostics'>Download Logs</a></div><script src='/panel.js' defer></script>");
-  html+=F("<details><summary>Mining diagnostics</summary><dl><dt>Server</dt><dd id='pool-server'>--</dd><dt>Rate source</dt><dd id='rate-source'>Waiting for snapshot</dd><dt>Share difficulty</dt><dd id='wire-diff'>--</dd><dt>Mean time per candidate (model)</dt><dd id='mean-time'>--</dd><dt>Network difficulty</dt><dd id='net-diff'>--</dd><dt>Accepted responses</dt><dd id='accept-ratio'>--</dd><dt>Last accepted</dt><dd id='last-accept'>--</dd><dt>Last reject code</dt><dd id='last-error'>--</dd><dt>Time on this pool</dt><dd id='pool-age'>--</dd></dl><small>Shares count Stratum responses. Pool credit requires confirmation on the worker dashboard.</small></details>");
+  html+=F("<details><summary>Mining diagnostics</summary><dl><dt>Server</dt><dd id='pool-server'>--</dd><dt>Rate source</dt><dd id='rate-source'>Waiting for snapshot</dd><dt>Connection</dt><dd id='conn'>--</dd><dt>Jobs / last job</dt><dd id='jobs'>--</dd><dt>Candidates / submitted / pending</dt><dd id='flow'>--</dd><dt>Stale / timeouts</dt><dd id='loss'>--</dd><dt>Disconnects / last cause</dt><dd id='drops'>--</dd><dt>Expected candidates (visit)</dt><dd id='exposure'>--</dd><dt>Difficulty request</dt><dd id='suggest'>--</dd><dt>Last reject category</dt><dd id='reject-kind'>--</dd><dt>Share difficulty</dt><dd id='wire-diff'>--</dd><dt>Mean time per candidate (model)</dt><dd id='mean-time'>--</dd><dt>Network difficulty</dt><dd id='net-diff'>--</dd><dt>Accepted responses</dt><dd id='accept-ratio'>--</dd><dt>Last accepted</dt><dd id='last-accept'>--</dd><dt>Last reject code</dt><dd id='last-error'>--</dd><dt>Time on this pool</dt><dd id='pool-age'>--</dd></dl><small>Shares count Stratum responses. Pool credit requires confirmation on the worker dashboard.</small>");
+  html+=F("<form id='trial' hidden method='post' action='/trial'><input type='hidden' name='csrf' value='");html+=csrf;
+  html+=F("'><input id='trial-session' type='hidden' name='session'><label><input required name='confirm' value='yes' type='checkbox'> Operator confirms mining.suggest_difficulty support</label><small>One request this connection. The server may ignore it or disconnect.</small><button class='action-button'>Request difficulty 0.168 once</button></form></details>");
   html+=F("</section><section id='settings'><h2>Settings</h2>");miningSettings(html);
   html+=F("<h3>Device Settings</h3><dl><dt>Wi-Fi</dt><dd>");html+=escapeHtml(networkName);html+=F("</dd><dt>Clock time zone</dt><dd>");html+=escapeHtml(timezoneName.length()?timezoneName:String("Europe/Moscow (legacy default)"));html+=F("</dd></dl><form method='post' action='/miner-mode'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'><fieldset class='compact-mode'><legend>Mining mode</legend><div class='mode-grid'><button type='submit' class='action-button' name='mode' value='dual' id='mode-dual'>Dual (auto)</button><button type='submit' class='action-button' name='mode' value='single' id='mode-single'>Single</button></div><small>Single is saved across restarts.</small></fieldset></form><div class='action-stack'><a class='action-button' href='/timezone'>Change Time Zone</a><small>Change Wi-Fi or local access credentials only using the separate recovery wizard.</small><form method='post' action='/setup'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'><button class='action-button'>Wi-Fi &amp; Access Setup</button></form></div></section><section id='diagnostics'><h2>Logs</h2><p>Current mode: <strong>");
   const uint8_t current=mode.load();html+=modeName(current);
@@ -441,6 +446,17 @@ inline bool verifiedPost() {
   if(!adminAccess())return false;
   if(!sameSecret(management->arg("csrf"),csrf)){management->send(403,"text/plain","Invalid CSRF token");return false;}
   return true;
+}
+inline void requestTrial(){
+  if(!verifiedPost())return;
+  Snapshot s={};
+  if(xQueuePeek(snapshots,&s,0)!=pdTRUE||s.pool_profile<1||s.pool_profile>3||
+     !s.pool_connected||!s.authorized||!s.active||s.requested_diff>0||
+     management->arg("session")!=String(s.trial_session)||management->arg("confirm")!="yes"){
+    management->send(409,"text/plain","Refresh diagnostics and confirm pool support");return;
+  }
+  suggestFor.store(s.trial_session);
+  management->sendHeader("Location","/#overview");management->send(303,"text/plain","Queued");
 }
 inline void saveMiningSettings(){
   if(!verifiedPost())return;
@@ -550,7 +566,8 @@ inline void resetConfirm(){
 inline int formatSnapshotJson(const Snapshot &s,char *json,size_t capacity) {
   // All strings here are fixed firmware/profile labels or hex identifiers.
   return snprintf(json,capacity,
-    "{\"visit_s\":%lu,\"model_hps\":%.9g,\"net_diff\":%.12g,\"nbits\":\"%08lx\",\"last_accept_s\":%lu,\"last_error\":%lu,\"reject_run\":%lu,\"retry_s\":%lu,\"rate_model\":\"%s\","
+    "{\"visit_jobs\":%lu,\"visit_drops\":%lu,\"visit_found\":%lu,\"visit_sent\":%lu,\"visit_stale\":%lu,\"visit_timeouts\":%lu,\"disconnect_kind\":%lu,\"reject_kind\":%lu,\"trial_session\":%lu,\"suggest_reply\":%lu,\"exposure\":%.10g,\"expected_seconds\":%.10g,\"requested_diff\":%.10g,\"applied_diff\":%.10g,"
+    "\"visit_s\":%lu,\"model_hps\":%.9g,\"net_diff\":%.12g,\"nbits\":\"%08lx\",\"last_accept_s\":%lu,\"last_error\":%lu,\"reject_run\":%lu,\"retry_s\":%lu,\"rate_model\":\"%s\","
     "\"schema\":1,\"device_id\":\"%s\",\"boot_id\":\"%s\",\"firmware\":\"%s\",\"profile\":\"%s\",\"mode\":\"%s\","
     "\"sample_unix_s\":%llu,\"uptime_s\":%.3f,\"cpu_mhz\":%lu,\"local_hps\":%.5f,\"pool_mhs\":%.7f,\"hashes\":%llu,"
     "\"found\":%lu,\"submitted\":%lu,\"accepted\":%lu,\"rejected\":%lu,\"accepted_wire_diff_sum\":%.12g,\"rejected_wire_diff_sum\":%.12g,"
@@ -559,6 +576,7 @@ inline int formatSnapshotJson(const Snapshot &s,char *json,size_t capacity) {
     "\"heap_free\":%lu,\"heap_min\":%lu,\"psram_free\":%lu,\"max_alloc\":%lu,\"reconnects\":%lu,\"wifi_reconnects\":%lu,"
     "\"notify_clean\":%lu,\"notify_keep\":%lu,\"reset_reason\":%lu,\"pool_connected\":%s,\"active\":%s,\"authorized\":%s,"
     "\"matrix_ms\":%lu,\"matrix_count\":%lu,\"tx_failures\":%lu,\"last_job_ms\":%lu,\"last_hash_ms\":%lu,\"mining_stack_free\":%lu,\"pool_window_ms\":%lu,\"benchmark_hps\":%.5f,\"reference_hps\":%.5f,\"bench_prepare_us\":%llu,\"bench_first_us\":%llu,\"bench_matrix_us\":%llu,\"bench_final_us\":%llu,\"core0_hashes\":%llu,\"core1_hashes\":%llu,\"dual_requested\":%s,\"dual_wanted\":%s,\"dual_reason\":%lu,\"dual_fallbacks\":%lu,\"core0_found\":%lu,\"core1_found\":%lu,\"core0_accepted\":%lu,\"core1_accepted\":%lu,\"core0_hps\":%.4f,\"core1_hps\":%.4f,\"late_resolved\":%lu,\"tx_lost_candidates\":%lu,\"inflight_limit\":%lu,\"queue_age_count\":%lu,\"queue_age_max_ms\":%lu,\"queue_age_sum_ms\":%llu,\"stale_clean\":%lu,\"stale_session\":%lu,\"stale_evicted\":%lu,\"stale_reused\":%lu,\"stale_invalid\":%lu,\"stale_unknown\":%lu,\"ack_min_ms\":%lu,\"ack_max_ms\":%lu,\"ack_p95_upper_ms\":%lu,\"ack_p99_upper_ms\":%lu,\"reject_stale\":%lu,\"reject_duplicate\":%lu,\"reject_low_diff\":%lu,\"reject_rate_limit\":%lu,\"reject_other\":%lu,\"disconnect_ack_silent\":%lu,\"disconnect_ack_stall\":%lu,\"disconnect_tcp\":%lu,\"disconnect_handshake\":%lu,\"disconnect_wifi\":%lu,\"rx_bytes\":%lu,\"rx_frames\":%lu,\"session_rx_bytes\":%lu,\"session_rx_frames\":%lu,\"rx_byte_age_ms\":%lu,\"rx_frame_age_ms\":%lu,\"rx_budget_hits\":%lu,\"rx_read_errors\":%lu,\"rx_partial_bytes\":%lu,\"rx_timeout_buffered\":%lu,\"rx_timeout_partial\":%lu,\"tx_frames\":%lu,\"tx_bytes\":%lu,\"tx_max_ms\":%lu,\"loop_max_gap_ms\":%lu,\"pool_loop_max_ms\":%lu,\"flush_max_ms\":%lu,\"loop_slow_count\":%lu,\"sample_missed\":%lu,\"internal_heap_free\":%lu,\"core0_matrix_ms_total\":%lu,\"core1_matrix_ms_total\":%lu,\"core0_matrix_count\":%lu,\"core1_matrix_count\":%lu,\"core0_hash_age_ms\":%lu,\"core1_hash_age_ms\":%lu,\"logger_skipped\":%lu,\"event_skipped\":%lu,\"tcp_rx_mode\":%lu,\"tcp_recv_calls\":%lu,\"tcp_recv_data\":%lu,\"tcp_recv_empty\":%lu,\"tcp_recv_interrupts\":%lu,\"tcp_recv_eof\":%lu,\"tcp_recv_errno\":%lu,\"tcp_rx_buffered\":%lu,\"active_pool\":%lu,\"pool_switches\":%lu,\"primary_found\":%lu,\"reserve_found\":%lu,\"primary_submitted\":%lu,\"reserve_submitted\":%lu,\"primary_accepted\":%lu,\"reserve_accepted\":%lu,\"primary_rejected\":%lu,\"reserve_rejected\":%lu,\"primary_stale\":%lu,\"reserve_stale\":%lu,\"primary_timeouts\":%lu,\"reserve_timeouts\":%lu,\"primary_diff\":%.12g,\"reserve_diff\":%.12g,\"pool_estimate_valid\":%s,\"pool_label\":\"%s\",\"pool_host\":\"%s\",\"pool_port\":%u,\"visit_id\":%lu,\"visit_accepted\":%lu,\"visit_rejected\":%lu}",
+    (unsigned long)s.visit_jobs,(unsigned long)s.visit_drops,(unsigned long)s.visit_found,(unsigned long)s.visit_sent,(unsigned long)s.visit_stale,(unsigned long)s.visit_timeouts,(unsigned long)s.disconnect_kind,(unsigned long)s.reject_kind,(unsigned long)s.trial_session,(unsigned long)s.suggest_reply,s.exposure,s.expected_seconds,s.requested_diff,s.applied_diff,
     (unsigned long)s.visit_s,s.model_hps,s.net_diff,(unsigned long)s.bits,(unsigned long)s.last_accept_s,
     (unsigned long)s.last_error,(unsigned long)s.reject_run,(unsigned long)s.retry_s,
     s.pool_profile==0?"edison_300s":(s.pool_profile<4?"experimental_ack":"none"),
@@ -594,7 +612,7 @@ inline void sendSnapshot(WebServer &server,bool download) {
 }
 
 inline const char *eventName(uint8_t kind){
-  switch(kind){case EV_CONNECT:return "CONNECT";case EV_NOTIFY:return "NOTIFY";case EV_SUBMIT:return "SUBMIT";case EV_ACK:return "ACK";case EV_TIMEOUT:return "TIMEOUT";case EV_LATE_ACK:return "LATE_ACK";case EV_UNMATCHED_ACK:return "UNMATCHED_ACK";case EV_DISCONNECT:return "DISCONNECT";case EV_TX_LOST:return "TX_LOST";case EV_RX_FRAME:return "RX_FRAME";case EV_TX_FRAME:return "TX_FRAME";case EV_RX_STATE:return "RX_STATE";case EV_PACE:return "PACE";case EV_LOOP_SLOW:return "LOOP_SLOW";case EV_TCP_STATE:return "TCP_STATE";case EV_TCP_ERROR:return "TCP_ERROR";case EV_POOL_SWITCH:return "POOL_SWITCH";case EV_POOL_FIRST_ACK:return "POOL_FIRST_ACK";case EV_REJECT_GUARD:return "REJECT_GUARD";case EV_SESSION_RX:return "SESSION_RX";case EV_SESSION_AGE:return "SESSION_AGE";case EV_KEEPALIVE:return "KEEPALIVE";case EV_FLOW_CHECK:return "FLOW_CHECK";case EV_RX_IDLE:return "RX_IDLE";case EV_ACK_GUARD:return "ACK_GUARD";case EV_SESSION_FLOW:return "SESSION_FLOW";default:return "UNKNOWN";}
+  switch(kind){case EV_SUGGEST:return "SUGGEST";case EV_DIFFICULTY:return "DIFFICULTY";case EV_EXTRA:return "EXTRA";case EV_TARGET_UNKNOWN:return "TARGET_UNKNOWN";case EV_CONNECT:return "CONNECT";case EV_NOTIFY:return "NOTIFY";case EV_SUBMIT:return "SUBMIT";case EV_ACK:return "ACK";case EV_TIMEOUT:return "TIMEOUT";case EV_LATE_ACK:return "LATE_ACK";case EV_UNMATCHED_ACK:return "UNMATCHED_ACK";case EV_DISCONNECT:return "DISCONNECT";case EV_TX_LOST:return "TX_LOST";case EV_RX_FRAME:return "RX_FRAME";case EV_TX_FRAME:return "TX_FRAME";case EV_RX_STATE:return "RX_STATE";case EV_PACE:return "PACE";case EV_LOOP_SLOW:return "LOOP_SLOW";case EV_TCP_STATE:return "TCP_STATE";case EV_TCP_ERROR:return "TCP_ERROR";case EV_POOL_SWITCH:return "POOL_SWITCH";case EV_POOL_FIRST_ACK:return "POOL_FIRST_ACK";case EV_REJECT_GUARD:return "REJECT_GUARD";case EV_SESSION_RX:return "SESSION_RX";case EV_SESSION_AGE:return "SESSION_AGE";case EV_KEEPALIVE:return "KEEPALIVE";case EV_FLOW_CHECK:return "FLOW_CHECK";case EV_RX_IDLE:return "RX_IDLE";case EV_ACK_GUARD:return "ACK_GUARD";case EV_SESSION_FLOW:return "SESSION_FLOW";default:return "UNKNOWN";}
 }
 // Nonblocking socket writes, not NetworkClient::write retry loops. A hard
 // deadline and idle deadline cover every chunk, including response headers.
@@ -715,7 +733,7 @@ inline void task(void*) {
     }
     if(!management){
       management=new(std::nothrow) WebServer(80);
-      if(management){management->collectHeaders(keys,1);management->on("/",HTTP_GET,serveHome);management->on("/login",HTTP_GET,loginPage);management->on("/login",HTTP_POST,loginSubmit);management->on("/login.js",HTTP_GET,loginScript);management->on("/logout",HTTP_POST,logout);management->on("/miner-mode",HTTP_POST,saveMiningMode);management->on("/mining-settings",HTTP_POST,saveMiningSettings);management->on("/mining-settings/status",HTTP_GET,miningSettingsStatus);management->on("/snapshot.json",HTTP_GET,serveAdminSnapshot);management->on("/logs.ndjson",HTTP_GET,serveUnifiedLog);management->on("/history/clear/review",HTTP_POST,reviewClearHistory);management->on("/history/clear",HTTP_POST,clearHistory);management->on("/panel.js",HTTP_GET,panelScript);management->on("/diagnostics",HTTP_POST,saveMode);management->on("/timezone",HTTP_GET,timezonePage);management->on("/timezone",HTTP_POST,saveTimezone);management->on("/timezone.js",HTTP_GET,timezoneScript);management->on("/setup",HTTP_POST,openSetup);management->on("/setup/confirm",HTTP_POST,confirmSetup);management->on("/reset",HTTP_POST,resetWarning);management->on("/reset/review",HTTP_POST,resetReview);management->on("/reset/confirm",HTTP_POST,resetConfirm);management->begin();}
+      if(management){management->collectHeaders(keys,1);management->on("/",HTTP_GET,serveHome);management->on("/login",HTTP_GET,loginPage);management->on("/login",HTTP_POST,loginSubmit);management->on("/login.js",HTTP_GET,loginScript);management->on("/logout",HTTP_POST,logout);management->on("/miner-mode",HTTP_POST,saveMiningMode);management->on("/trial",HTTP_POST,requestTrial);management->on("/mining-settings",HTTP_POST,saveMiningSettings);management->on("/mining-settings/status",HTTP_GET,miningSettingsStatus);management->on("/snapshot.json",HTTP_GET,serveAdminSnapshot);management->on("/logs.ndjson",HTTP_GET,serveUnifiedLog);management->on("/history/clear/review",HTTP_POST,reviewClearHistory);management->on("/history/clear",HTTP_POST,clearHistory);management->on("/panel.js",HTTP_GET,panelScript);management->on("/diagnostics",HTTP_POST,saveMode);management->on("/timezone",HTTP_GET,timezonePage);management->on("/timezone",HTTP_POST,saveTimezone);management->on("/timezone.js",HTTP_GET,timezoneScript);management->on("/setup",HTTP_POST,openSetup);management->on("/setup/confirm",HTTP_POST,confirmSetup);management->on("/reset",HTTP_POST,resetWarning);management->on("/reset/review",HTTP_POST,resetReview);management->on("/reset/confirm",HTTP_POST,resetConfirm);management->begin();}
     }
     if(sessionToken.length() && (millis()-sessionSeen>=1800000U || millis()-sessionBorn>=28800000U)){sessionToken="";csrf="";}
     if(management)management->handleClient();

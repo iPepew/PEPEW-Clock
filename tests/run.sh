@@ -74,3 +74,5 @@ python3 "$root/tests/test_signed_manifest.py"
 
 c++ -std=c++11 -Wall -Wextra -Werror "$root/tests/test_session_guard.cpp" -o "$build/session_guard"
 "$build/session_guard"
+c++ -std=c++11 -Wall -Wextra -Werror "$root/tests/test_trial177.cpp" -o trial177
+./trial177

@@ -38,9 +38,23 @@ async function refresh(){
     model&&live&&s.model_hps>0?'~'+Number(s.model_hps).toPrecision(4)+' H/s':'--');
   set('pool-server',s.pool_host+':'+s.pool_port);set('rate-source',model?'Experimental · current visit · unverified':s.rate_model==='edison_300s'?'Edison · 5 min estimate':'Unknown profile');
   set('wire-diff',s.wire_diff||'--');set('net-diff',s.net_diff||'--');
-  const scale=model?65536:s.rate_model==='edison_300s'?1:0;
-  const attempts=scale*s.wire_diff*65536/65535;
-  const mean=Math.min(attempts,s.net_diff>0?s.net_diff*4294967296*65536/65535:Infinity)/s.local_hps;
+  const mean=s.expected_seconds;
+  const reasons=['Other','ACK silence','ACK stall','TCP closed','Handshake','Wi-Fi','Setup','OTA','Reset','Protocol','Low difficulty','Idle','Settings'];
+  set('conn',!s.pool_connected?'Disconnected':!s.authorized?'Authorizing':s.active?'Authorized · working':'Authorized · waiting for job');
+  set('jobs',s.visit_jobs+' / '+(live?Math.floor(s.last_job_ms/1000)+' s ago':'--'));
+  set('flow',[s.visit_found,s.visit_sent,s.inflight].join(' / '));
+  set('loss',s.visit_stale+' / '+s.visit_timeouts);
+  set('drops',s.visit_drops+' / '+(s.visit_drops?reasons[s.disconnect_kind]||'Other':'--'));
+  set('reject-kind',['--','Other','Stale','Duplicate','Low difficulty','Rate limit'][s.reject_kind]);
+  set('exposure',Number(s.exposure).toPrecision(4));
+  set('suggest',s.requested_diff?s.requested_diff+' · '+['No reply','ACK','Declined','Other reply'][s.suggest_reply]+
+    (s.applied_diff?' · observed on job '+s.applied_diff:' · no new difficulty on job'):'None');
+  const form=document.getElementById('trial');
+  if(form){
+    const session=document.getElementById('trial-session');
+    if(session.value!==String(s.trial_session)){form.reset();session.value=String(s.trial_session);}
+    form.hidden=!(model&&live&&!s.requested_diff);
+  }
   set('mean-time',live&&mean>0&&Number.isFinite(mean)?
     '~'+(mean>=86400?(mean/86400).toFixed(1)+' d':mean>=3600?(mean/3600).toFixed(2)+' h':
       mean>=60?(mean/60).toFixed(1)+' min':mean.toFixed(2)+' s'):'--');
@@ -52,7 +66,8 @@ async function refresh(){
   set('share-a',s.visit_accepted);set('share-r',s.visit_rejected);set('uptime',uptime(s.uptime_s));
   const running=s.pool_connected&&s.authorized&&s.active;
   set('connected',!s.pool_connected?(s.retry_s?'Retry in '+s.retry_s+' s':'Disconnected'):
-    !running?'Waiting for work':s.reject_run>=3?'Rejected '+(s.last_error||''):s.visit_accepted?'Mining':'Waiting for shares');
+    !s.authorized?'Authorizing':!running?'Waiting for work':s.reject_run>=3?'Rejected '+(s.last_error||''):s.visit_accepted?'Mining':s.inflight?'Waiting for reply':s.visit_rejected?'Share rejected':
+    s.visit_found?'Checking submissions':s.exposure>=3?'Check work':mean>=3600?'High difficulty':'Waiting for shares');
   const status=document.getElementById('connected');if(status)status.dataset.state=running&&s.visit_accepted&&s.reject_run<3?'running':'waiting';
   set('live-status','Updated '+new Date().toLocaleTimeString());
   set('core-mode',s.dual_requested?'Dual core':'Single core');

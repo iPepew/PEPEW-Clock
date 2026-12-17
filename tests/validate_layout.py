@@ -52,7 +52,7 @@ checks.update({
  'Pace survives disconnect': 'replySuccessStreak=0;submitMinGapMs=SHARE_MIN_GAP_FLOOR_MS;' not in s and 'submitMinGapMs=std::min(pacingCeilMs,submitMinGapMs+750U)' in s,
  'Socket ACK parsed before timeout': s.index('while(pool.available()&&readCount++<4096)') < s.index('if(pepewAutoAckStalled('),
  'USB share comparisons with no SD subsystem': 'SerialTrace::event("COMPARE' in s and 'UNMATCHED_ACK' in s,
- 'Handshake timeout avoids 3-minute stall': 'millis()-sessionConnectedAt>20000U' in s,
+ 'Handshake timeout avoids 3-minute stall': 'millis()-jobWaitAt>20000U' in s and 'jobWaitAt=lastRx' in s and 'jobWaitAt=millis()' in s,
  'Stratum ACK telemetry': 'SerialTrace::event("ACK_LATENCY' in s and 'SerialTrace::event("SUBMIT' in s,
  'OTA cautious software recovery': 'esp_ota_set_boot_partition(old)' in ota and 'clockOtaHealthTick' in ota,
  'OTA quiescence handshake': 'clockOtaSetTransferHook(otaTransferHook)' in s and 'if(otaTransferRequested)' in s and 'gTransferHook(true)' in ota and 'gTransferHook(false)' in ota,

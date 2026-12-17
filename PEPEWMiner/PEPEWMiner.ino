@@ -1,4 +1,4 @@
-// PEPEW Clock 1.7.6 — ESP32-S3 N16R8 + 2.8" ILI9341 320x240
+// PEPEW Clock 1.7.7 — ESP32-S3 N16R8 + 2.8" ILI9341 320x240
 // Based on the PEPEW Miner v1.2 working Stratum/HooHash experimental source.
 // GPL-3.0-or-later. Preserve existing license notices; release via signed OTA only.
 #include <Arduino.h>
@@ -30,7 +30,7 @@
 #include "network_guard.h"
 #include "lan_diagnostics.h"
 #include "pool_rate_window.h"
-#include "pool_model.h"
+#include "pool_trial.h"
 #include "session_guard.h"
 static SessionGuard sessionGuard;
 static bool keepaliveEnabled=false;
@@ -53,7 +53,7 @@ static bool keepaliveEnabled=false;
 #include <ctype.h>
 #include <atomic>
 
-#define FW_VERSION "1.7.6"
+#define FW_VERSION "1.7.7"
 #define PEPEW_BENCHMARK_BUILD FW_VERSION
 // The WORKING wiring verified with v1.4.x. DO NOT use the old v1.2 ZIP pin order.
 #define TFT_CS   10
@@ -103,6 +103,9 @@ static constexpr bool RESERVE_PROFILE_VERIFIED=false;
 static bool primaryEdison=false;
 static PoolVisit visit;
 static VisitWork visitWork;
+static PoolTrial trial;
+static DiffTrial suggestion;
+static uint32_t jobWaitAt=0;
 static uint64_t rateSeconds(){return uint64_t(esp_timer_get_time())/1000000ULL;}
 static bool refreshVisit=false;
 static uint8_t poolProfile(){
@@ -998,6 +1001,8 @@ bool newJob(cJSON *p) {
   visitWork.bits=(uint32_t(h[72])<<24)|(uint32_t(h[73])<<16)|(uint32_t(h[74])<<8)|h[75];
   std::reverse(h+68,h+72);std::reverse(h+72,h+76);
   setTarget(nextDiff);jobDiff=nextDiff;
+  trial.job(readMinerSnapshot().hashes,target);
+  suggestion.onJob(jobDiff);
   job=id;jobTime=tm;
   lastJobAt=millis();
   publishMiningWork(h,target);
@@ -1045,6 +1050,9 @@ void drop(const char *reason) {
     else if(!strcmp(reason,"Factory Reset"))detail=LanDiagnostics::DISC_RESET;
     else if(!strcmp(reason,"Stratum low difficulty quarantine"))detail=LanDiagnostics::DISC_LOW_DIFF;
     else if(strstr(reason,"JSON")||strstr(reason,"difficulty")||strstr(reason,"subscribe")||strstr(reason,"authorize")||strstr(reason,"subscription"))detail=LanDiagnostics::DISC_PROTOCOL;
+    if(detail!=LanDiagnostics::DISC_SETTINGS){
+      ++trial.drops;trial.disconnect=detail;
+    }
     // Observe the existing client buffer only at a failure boundary.
     const uint32_t kernel=pool.kernelPending(),cached=pool.cached();
     LanDiagnostics::recordEvent(LanDiagnostics::EV_TCP_STATE,0,activeGeneration(),kernel,0,255,2,cached,pool.eof()?0xffffffffU:pool.fatal());
@@ -1076,6 +1084,8 @@ void drop(const char *reason) {
   lastSubmitAt=0;sessionConnectedAt=0;lastMatchedAckAt=0;
   // Do NOT zero the hashrate meter on a network event. Its real-hash
   // 30s window naturally decays while the mining worker is paused.
+  trial.stop(readMinerSnapshot().hashes);
+  suggestion=DiffTrial{};lastJobAt=0;
   visitWork.bits=0;nextDiff=jobDiff=0;line="";extra1="";extra2="";
   retryAt=millis()+5000;note(reason);
   if(incompatible){
@@ -1156,6 +1166,12 @@ static uint32_t ackErrorCode(const cJSON *err){
   const cJSON *code=cJSON_IsArray(err)?cJSON_GetArrayItem(err,0):(cJSON_IsObject(err)?cJSON_GetObjectItem(err,"code"):nullptr);
   return cJSON_IsNumber(code)?uint32_t(int32_t(code->valueint)):0U;
 }
+static PepewReject classifyPoolError(const cJSON *err){
+  const cJSON *msg=cJSON_IsArray(err)?cJSON_GetArrayItem(err,1):(cJSON_IsObject(err)?cJSON_GetObjectItem(err,"message"):err);
+  const PepewReject kind=pepewClassifyReject(int(ackErrorCode(err)),cJSON_GetStringValue(msg));
+  trial.reject=1+uint8_t(kind); // fixed categories only, no server strings
+  return kind;
+}
 static uint32_t ackWireShape(const cJSON *res,const cJSON *err){
   const uint32_t resultKind=!res?0U:(cJSON_IsTrue(res)?1U:(cJSON_IsFalse(res)?2U:(cJSON_IsNull(res)?3U:4U)));
   const uint32_t errorKind=!err?0U:(cJSON_IsNull(err)?1U:(cJSON_IsArray(err)?2U:(cJSON_IsObject(err)?3U:(cJSON_IsString(err)?4U:5U))));
@@ -1171,6 +1187,8 @@ void message(cJSON *root) {
       nextDiff=cJSON_GetNumberValue(difficulty);
       if(!cJSON_IsArray(params)||!cJSON_IsNumber(difficulty)||!pepewValidDifficulty(nextDiff)) drop("Bad difficulty");
       else {
+        suggestion.announcedByPool();
+        LanDiagnostics::recordEvent(LanDiagnostics::EV_DIFFICULTY,0,activeGeneration(),0,nextDiff,255,0);
         SerialTrace::event("DIFFICULTY\twire=%.12g",nextDiff);
       }
     } else if(!strcmp(method,"mining.notify")) {
@@ -1183,11 +1201,33 @@ void message(cJSON *root) {
         (unsigned long)notifyKeep,
         (unsigned)(shareQueue?uxQueueMessagesWaiting(shareQueue):0U));
       note(active?"Job received":"Unsupported job");
-    } else if(!strcmp(method,"mining.set_extranonce")) drop("New subscription");
+    } else if(!strcmp(method,"mining.set_extranonce")){
+      const String fresh=item(params,0);
+      const double n=cJSON_GetNumberValue(cJSON_GetArrayItem(params,1));
+      uint8_t tmp[32];
+      if(!subscribed||!cJSON_IsString(cJSON_GetArrayItem(params,0))||fresh.length()>64||
+         !decode(fresh,tmp,fresh.length()/2)||!(n>=1&&n<=16&&n==floor(n))){
+        drop("Bad subscription update");return;
+      }
+      active=false;pauseMining();submitJobs.clear(STALE_INVALID);jobWaitAt=millis();lastJobAt=0;jobDiff=0;visitWork.bits=0;
+      trial.stop(readMinerSnapshot().hashes);
+      extra1=fresh;extra2="";for(int i=0;i<int(n);++i)extra2+="00";
+      LanDiagnostics::recordEvent(LanDiagnostics::EV_EXTRA,0,activeGeneration(),uint32_t(n),0,255,0);
+    } else if(!strcmp(method,"mining.set_target")){
+      LanDiagnostics::recordEvent(LanDiagnostics::EV_TARGET_UNKNOWN,0,activeGeneration(),0,0,255,0);
+      drop("Unsupported difficulty target");
+    }
     return;
   }
   double id=cJSON_GetNumberValue(cJSON_GetObjectItem(root,"id"));
   bool ok=(!err||cJSON_IsNull(err));
+  if(id==DiffTrial::id){
+    if(suggestion.sent&&!suggestion.reply){
+      suggestion.reply=ok&&cJSON_IsTrue(res)?1:(!ok||cJSON_IsFalse(res)?2:3);
+      LanDiagnostics::recordEvent(LanDiagnostics::EV_SUGGEST,DiffTrial::id,activeGeneration(),ackErrorCode(err),0.168,255,suggestion.reply);
+    }
+    return;
+  }
   if(id==1) {
     if(subscribed || !cJSON_IsArray(res)) {drop("Unexpected subscribe response");return;}
     extra1=item(res,1);double n=cJSON_GetNumberValue(cJSON_GetArrayItem(res,2));
@@ -1206,7 +1246,7 @@ void message(cJSON *root) {
             findOutstanding((uint32_t)id)>=0) {
     const int index=findOutstanding((uint32_t)id);
     const bool positive=ok&&cJSON_IsTrue(res);
-    const PepewReject rejection=positive?POOL_REJECT_OTHER:pepewClassifyReject(cJSON_IsNumber(cJSON_GetArrayItem(err,0))?cJSON_GetArrayItem(err,0)->valueint:0,cJSON_IsArray(err)?item(err,1).c_str():nullptr);
+    const PepewReject rejection=positive?POOL_REJECT_OTHER:classifyPoolError(err);
     if(positive) {
       accepted++;++coreAccepted[outstanding[index].core];acceptedWireDiffSum+=outstanding[index].wireDiff;++routeAccepted[poolRoute.route];routeAcceptedDiff[poolRoute.route]+=outstanding[index].wireDiff;
       visitWork.credit(rateSeconds(),outstanding[index].wireDiff);
@@ -1254,7 +1294,7 @@ void message(cJSON *root) {
         if(verifiedPoolEstimate())poolRateWindow.credit(rateSeconds(),late.wireDiff);
       }else{
         ++rejected;++routeRejected[poolRoute.route];rejectedWireDiffSum+=late.wireDiff;
-        const PepewReject rejection=pepewClassifyReject(cJSON_IsNumber(cJSON_GetArrayItem(err,0))?cJSON_GetArrayItem(err,0)->valueint:0,cJSON_IsArray(err)?item(err,1).c_str():nullptr);
+        const PepewReject rejection=classifyPoolError(err);
         if(pacingAuto)autoPace.interruptRecovery();
         if(verifiedPoolEstimate())edisonRxProbe.interrupt();
         lateRejection=rejection;++rejectReasons[rejection];visitWork.reject(ackErrorCode(err));eventDetail=uint8_t(rejection)+1;if(pacingAuto&&rejection==POOL_REJECT_RATE_LIMIT)autoPace.limited(submitMinGapMs,pacingCeilMs);
@@ -1285,6 +1325,11 @@ static void switchMiningConfig(const PepewMiningConfig &c){
   loadMiningConfig(c);
   if(changed){
     visit.begin(accepted,rejected);
+    trial=PoolTrial{};
+    const MinerSnapshot baseline=readMinerSnapshot();
+    trial.cursor=baseline.hashes;trial.firstFound=baseline.found;
+    trial.firstSent=submittedShares;trial.firstStale=staleCandidates;
+    trial.firstTimeout=shareReplyTimeouts;
     visitWork.begin(rateSeconds());poolRateWindow.clear();poolRateMhs=0;poolRateWindowMs=0;
     bucketPos=bucketCount=0;bucketHashTotal=bucketMsTotal=0;
     bucketSince=millis();lastMeterHashCount=readMinerSnapshot().hashes;
@@ -1319,6 +1364,17 @@ static void pollMiningSettings(){
   LanDiagnostics::miningConfigState.store(3);
 
 }
+static void pollDiffTrial(){
+  const uint32_t wanted=LanDiagnostics::suggestFor.exchange(0);
+  if(!suggestion.allowed(poolProfile(),wanted,lanPoolConnections,online&&authorized&&active))return;
+  // Numeric JSON parameter, no credentials. Never write nextDiff here.
+  const char packet[]="{\"id\":2000000000,\"method\":\"mining.suggest_difficulty\",\"params\":[0.168]}\n";
+  const size_t n=pool.write((const uint8_t*)packet,sizeof(packet)-1);
+  ++txFrames;txBytes+=n;
+  if(n!=sizeof(packet)-1){++shareTxFailures;drop("Stratum difficulty TX failed");return;}
+  suggestion.sent=true;
+  LanDiagnostics::recordEvent(LanDiagnostics::EV_SUGGEST,DiffTrial::id,activeGeneration(),0,0.168,255,0);
+}
 void runPool() {
   if(WiFi.status()!=WL_CONNECTED) {
     if(online)drop("WiFi lost");
@@ -1331,7 +1387,7 @@ void runPool() {
     if((int32_t)(millis()-retryAt)<0) return;
     const bool directProbe=!verifiedPoolEstimate()||!pacingAuto||edisonRxProbe.preferDirect;
     if(!pool.connect(poolRoute.route?reserveHost:poolHost.c_str(),poolRoute.route?reservePort:poolPort,2500,directProbe)) {drop("Pool unreachable");return;}
-    online=true;rejectGuard.reset();++lanPoolConnections;routeFirstAckAt=0;lastRx=millis();sessionConnectedAt=lastRx;note("Subscribing");
+    online=true;rejectGuard.reset();++lanPoolConnections;routeFirstAckAt=0;lastRx=millis();sessionConnectedAt=lastRx;jobWaitAt=lastRx;note("Subscribing");
     rxSessionBytes=rxSessionFrames=0;lastRxByteAt=lastRxFrameAt=0;
     rxSessionAckFrames=rxSessionNotifyFrames=rxSessionDiffFrames=txSessionSubmitFrames=0;rxSessionLastKind=0;
     if(verifiedPoolEstimate())edisonRxProbe.sessionReset();
@@ -1344,9 +1400,9 @@ void runPool() {
   }
   // A connected TCP socket may remain half-open with no Stratum handshake/job.
   // Avoid the 180-second "Subscribing" stall observed in v1.5.1 logs.
-  if((!authorized || !active) && millis()-sessionConnectedAt>20000U) {
+  if((!authorized || !active) && millis()-jobWaitAt>20000U) {
     Serial.printf("[POOL] handshake/job stalled for %lums (sub=%u auth=%u active=%u); reconnect\n",
-                  (unsigned long)(millis()-sessionConnectedAt),
+                  (unsigned long)(millis()-jobWaitAt),
                   (unsigned)subscribed,(unsigned)authorized,(unsigned)active);
     drop("Stratum handshake/job timeout");return;
   }
@@ -1693,6 +1749,14 @@ void publishLanSnapshot() {
   const time_t wall=time(nullptr);s.sample_unix_s=wall>=1700000000?uint64_t(wall):0;
   s.pool_profile=poolProfile();s.pool_port=poolPort;s.visit_id=visit.number;
   const uint64_t seconds=rateSeconds();
+  trial.sample(m.hashes);
+  s.visit_jobs=trial.jobs;s.visit_drops=trial.drops;s.visit_found=m.found-trial.firstFound;
+  s.visit_sent=submittedShares-trial.firstSent;s.visit_stale=staleCandidates-trial.firstStale;
+  s.visit_timeouts=shareReplyTimeouts-trial.firstTimeout;s.exposure=trial.exposure;
+  s.disconnect_kind=trial.disconnect;s.reject_kind=trial.reject;
+  s.expected_seconds=(active&&authorized&&online&&realRate>0&&trial.probability>0)?1/(realRate*trial.probability):0;
+  s.trial_session=lanPoolConnections;s.requested_diff=suggestion.sent?0.168:0;
+  s.suggest_reply=suggestion.reply;s.applied_diff=suggestion.applied;
   s.bits=visitWork.bits;s.net_diff=blockDifficulty(s.bits);
   s.visit_s=seconds-visitWork.start;s.model_hps=usesHooTarget(s.pool_profile)?visitWork.modelHps(seconds):0;
   s.last_accept_s=visitWork.sum?seconds-visitWork.last:0;
@@ -2027,7 +2091,7 @@ void loop() {
   if(lastMiningLoopAt){const uint32_t gap=loopAt-lastMiningLoopAt;if(gap>loopMaxGap)loopMaxGap=gap;if(gap>=100U){++loopSlowCount;LanDiagnostics::recordEvent(LanDiagnostics::EV_LOOP_SLOW,0,activeGeneration(),gap,0,255,0,runPoolMaxMs,flushMaxMs);}}
   lastMiningLoopAt=loopAt;
   const uint8_t beforeWindow=autoPace.window;const uint32_t beforeGap=submitMinGapMs;
-  runPool();const uint32_t afterPool=millis();if(afterPool-loopAt>runPoolMaxMs)runPoolMaxMs=afterPool-loopAt;
+  runPool();pollDiffTrial();const uint32_t afterPool=millis();if(afterPool-loopAt>runPoolMaxMs)runPoolMaxMs=afterPool-loopAt;
   flushFoundShares();const uint32_t afterFlush=millis();if(afterFlush-afterPool>flushMaxMs)flushMaxMs=afterFlush-afterPool;
   if(beforeWindow!=autoPace.window||beforeGap!=submitMinGapMs)LanDiagnostics::recordEvent(LanDiagnostics::EV_PACE,0,activeGeneration(),submitMinGapMs,jobDiff,255,autoPace.window,beforeGap,beforeWindow);
   uint32_t now=millis();
