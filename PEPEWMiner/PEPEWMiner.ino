@@ -1,4 +1,4 @@
-// PEPEW Clock 1.7.5 — ESP32-S3 N16R8 + 2.8" ILI9341 320x240
+// PEPEW Clock 1.7.6 — ESP32-S3 N16R8 + 2.8" ILI9341 320x240
 // Based on the PEPEW Miner v1.2 working Stratum/HooHash experimental source.
 // GPL-3.0-or-later. Preserve existing license notices; release via signed OTA only.
 #include <Arduino.h>
@@ -31,6 +31,9 @@
 #include "lan_diagnostics.h"
 #include "pool_rate_window.h"
 #include "pool_model.h"
+#include "session_guard.h"
+static SessionGuard sessionGuard;
+static bool keepaliveEnabled=false;
 #include "stratum_recovery.h"
 #include "stratum_jobs.h"
 #include "stratum_pacing.h"
@@ -50,7 +53,7 @@
 #include <ctype.h>
 #include <atomic>
 
-#define FW_VERSION "1.7.5"
+#define FW_VERSION "1.7.6"
 #define PEPEW_BENCHMARK_BUILD FW_VERSION
 // The WORKING wiring verified with v1.4.x. DO NOT use the old v1.2 ZIP pin order.
 #define TFT_CS   10
@@ -1032,6 +1035,8 @@ void drop(const char *reason) {
     uint8_t detail=LanDiagnostics::DISC_OTHER;
     if(!strcmp(reason,"Stratum silent after share ACK timeout")){++disconnectAckSilent;detail=LanDiagnostics::DISC_ACK_SILENT;}
     else if(!strcmp(reason,"Stratum sustained ACK stall")||!strcmp(reason,"Repeated Stratum share ACK timeouts; reconnect")){++disconnectAckStall;detail=LanDiagnostics::DISC_ACK_STALL;}
+    else if(!strcmp(reason,"Stratum idle deadline"))detail=LanDiagnostics::DISC_IDLE;
+    else if(!strcmp(reason,"Local mining settings change"))detail=LanDiagnostics::DISC_SETTINGS;
     else if(!strcmp(reason,"Pool reconnect")){++disconnectTcp;detail=LanDiagnostics::DISC_TCP;}
     else if(!strcmp(reason,"Stratum handshake/job timeout")){++disconnectHandshake;detail=LanDiagnostics::DISC_HANDSHAKE;}
     else if(!strcmp(reason,"WiFi lost")){++disconnectWifi;detail=LanDiagnostics::DISC_WIFI;}
@@ -1289,7 +1294,7 @@ static void switchMiningConfig(const PepewMiningConfig &c){
     LanDiagnostics::recordEvent(LanDiagnostics::EV_POOL_SWITCH,0,activeGeneration(),visit.number,0,255,4,previous,poolProfile());
   }
   refreshVisit=true;retryAt=millis()+100U;
-  autoPace.reset();edisonRxProbe=PepewRxProbe{};
+  autoPace.reset();edisonRxProbe=PepewRxProbe{};sessionGuard=SessionGuard{};
   routePace[0].reset();routePace[1].reset();routeGap[0]=routeGap[1]=1200U;
   submitMinGapMs=pacingAuto?1200U:pacingFloorMs;rejectCooldownMs=0;
 }
@@ -1332,6 +1337,9 @@ void runPool() {
     if(verifiedPoolEstimate())edisonRxProbe.sessionReset();
     LanDiagnostics::recordEvent(LanDiagnostics::EV_CONNECT,0,0,lanPoolConnections,0,255,pool.direct()?1:0,submitMinGapMs,verifiedPoolEstimate()?(pacingAuto?autoPace.window:2U):1U);
     SerialTrace::event("CONNECT\tworker=%s\thost=%s\tport=%u",activeWorker().c_str(),poolRoute.route?reserveHost:poolHost.c_str(),(unsigned)(poolRoute.route?reservePort:poolPort));
+    sessionGuard.connected();
+    keepaliveEnabled=pool.enableKeepalive();
+    LanDiagnostics::recordEvent(LanDiagnostics::EV_KEEPALIVE,0,0,45,0,255,keepaliveEnabled?1:0,15,4);
     if(!request(1,"mining.subscribe",{"PEPEW-Clock/" FW_VERSION}))drop("Stratum subscribe TX failed");return;
   }
   // A connected TCP socket may remain half-open with no Stratum handshake/job.
@@ -1342,7 +1350,7 @@ void runPool() {
                   (unsigned)subscribed,(unsigned)authorized,(unsigned)active);
     drop("Stratum handshake/job timeout");return;
   }
-  if(!pool.connected()||millis()-lastRx>180000) {drop("Pool reconnect");return;}
+  if(!pool.connected()){drop("Pool reconnect");return;}
   // Avoid starving draw loop due to a burst of network packets.
   int readCount=0;
   while(pool.available()&&readCount++<4096) {
@@ -1367,6 +1375,12 @@ void runPool() {
       rxSessionLastKind=frameKind;
       if(frameKind==3)++rxSessionAckFrames;else if(frameKind==4)++rxSessionNotifyFrames;else if(frameKind==5)++rxSessionDiffFrames;
       LanDiagnostics::recordEvent(LanDiagnostics::EV_RX_FRAME,frameId,activeGeneration(),frameLength,0,255,frameKind,rxSessionFrames,rxSessionBytes);
+      if(verifiedPoolEstimate()&&(frameKind==3||frameKind==4)){
+        const uint32_t count=rxSessionAckFrames+rxSessionNotifyFrames;
+        sessionGuard.frame(count);
+        if(count>=9&&count<=11)
+          LanDiagnostics::recordEvent(LanDiagnostics::EV_FLOW_CHECK,rxSessionAckFrames,rxSessionNotifyFrames,count,jobDiff,255,sessionGuard.repeats,pendingCount,pool.kernelPending());
+      }
       message(doc);cJSON_Delete(doc);
       if(!online)return;
     } else if(ch!='\r') {
@@ -1376,6 +1390,12 @@ void runPool() {
   }
   if(readCount>4096)++rxBudgetHits;
   if(!pool.connected()){if(pool.fatal())++rxReadErrors;drop("Pool reconnect");return;}
+  // Check silence after draining, including at the deadline boundary.
+  const uint32_t quietMs=millis()-lastRx;
+  if(sessionGuard.warn(quietMs))
+    LanDiagnostics::recordEvent(LanDiagnostics::EV_RX_IDLE,0,activeGeneration(),quietMs,jobDiff,255,keepaliveEnabled?1:0,pool.kernelPending(),line.length());
+  if(quietMs>=180000U && SessionGuard::idle(quietMs,poolProfile()==3,keepaliveEnabled)
+     && !pool.available()){drop("Stratum idle deadline");return;}
   // Drain any buffered Stratum replies before evaluating 9s deadlines.
   // This avoids expiring an ACK that is already waiting in the socket buffer.
   for(int i=0;i<MAX_OUTSTANDING_SHARES;i++) {
@@ -1410,7 +1430,14 @@ void runPool() {
     ackSilent=true;
   }
 #endif
+  if(verifiedPoolEstimate()&&pacingAuto&&!autoPace.recovering&&
+     sessionGuard.recover(rxSessionAckFrames+rxSessionNotifyFrames,consecutiveReplyTimeouts,pendingCount,millis()-lastRx)
+     && !line.length()&&!pool.available())ackSilent=true;
   if(ackSilent) {
+    if(verifiedPoolEstimate()&&pacingAuto&&!autoPace.recovering){
+      sessionGuard.silent(rxSessionAckFrames+rxSessionNotifyFrames);
+      LanDiagnostics::recordEvent(LanDiagnostics::EV_ACK_GUARD,rxSessionAckFrames,rxSessionNotifyFrames,millis()-lastRx,jobDiff,255,sessionGuard.repeats,consecutiveReplyTimeouts,pendingCount);
+    }
     SerialTrace::event("POOL_STALL\treason=ACK_TIMEOUT_NO_RX rxAgeMs=%lu pending=%u",
       (unsigned long)(millis()-lastRx),(unsigned)pendingCount);
     if(pacingAuto){
@@ -1435,6 +1462,13 @@ void runPool() {
   }
 }
 static void countStale(const ShareCandidate &c){++staleCandidates;++routeStale[c.route];++staleReasons[submitJobs.reason(c.generation)];}
+static bool guardActive(){
+  return verifiedPoolEstimate()&&pacingAuto&&!autoPace.recovering&&sessionGuard.cautious(rxSessionAckFrames+rxSessionNotifyFrames);
+}
+static uint8_t effectiveWindow(){
+  if(!verifiedPoolEstimate()||guardActive())return 1;
+  return pacingAuto?autoPace.window:2U;
+}
 void flushFoundShares() {
   if(!shareQueue || !active || !authorized || !online)return;
   const uint32_t now=millis();
@@ -1446,7 +1480,10 @@ void flushFoundShares() {
     if(xQueueReceive(shareQueue,&head,0)==pdTRUE)countStale(head);
   }
   // Preserve valid queued candidates while pending slots or pacing limit submissions.
-  const uint8_t window=verifiedPoolEstimate()?(pacingAuto?autoPace.window:2U):1U;
+  const uint8_t window=effectiveWindow();
+  // Do not refill an expired slot during the short final grace period.
+  if(guardActive() && rxSessionAckFrames+rxSessionNotifyFrames==10 &&
+     consecutiveReplyTimeouts && now-lastRx>=6000U && now-lastRx<10000U)return;
   if(pendingCount>=window || pool.available())return;
   if(!pool.connected()){drop("Pool reconnect");return;}
   if(lastSubmitAt && now-lastSubmitAt<submitMinGapMs)return;
@@ -1686,7 +1723,7 @@ void publishLanSnapshot() {
   if(previousCoreSample&&coreDt){coreRate[0]=(double)(s.core0_hashes-previousCoreHashes[0])*1000.0/coreDt;coreRate[1]=(double)(s.core1_hashes-previousCoreHashes[1])*1000.0/coreDt;}
   previousCoreSample=now;previousCoreHashes[0]=s.core0_hashes;previousCoreHashes[1]=s.core1_hashes;
   s.core0_hps=coreRate[0];s.core1_hps=coreRate[1];s.core0_accepted=coreAccepted[0];s.core1_accepted=coreAccepted[1];
-  s.late_resolved=lateResolved;s.tx_lost_candidates=txLostCandidates;s.inflight_limit=verifiedPoolEstimate()?(pacingAuto?autoPace.window:2U):1U;
+  s.late_resolved=lateResolved;s.tx_lost_candidates=txLostCandidates;s.inflight_limit=effectiveWindow();
   s.queue_age_count=queueAgeCount;s.queue_age_max_ms=queueAgeMaxMs;s.queue_age_sum_ms=queueAgeSumMs;
   s.stale_clean=staleReasons[STALE_CLEAN];s.stale_session=staleReasons[STALE_SESSION];s.stale_evicted=staleReasons[STALE_EVICTED];s.stale_reused=staleReasons[STALE_REUSED];s.stale_invalid=staleReasons[STALE_INVALID];s.stale_unknown=staleReasons[STALE_UNKNOWN];
   s.ack_min_ms=ackHistogram.minMs();s.ack_max_ms=ackHistogram.maxMs();s.ack_p95_upper_ms=ackHistogram.percentileUpper(95);s.ack_p99_upper_ms=ackHistogram.percentileUpper(99);

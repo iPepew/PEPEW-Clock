@@ -27,6 +27,18 @@ class PepewStratumTransport {
     rx.reset();emptyPolled=false;
     return owner.connect(host,port,timeout);
   }
+  // Seconds in lwIP TCP_KEEPIDLE/INTVL. No synthetic Stratum messages.
+  bool enableKeepalive(){
+#if defined(TCP_KEEPIDLE) && defined(TCP_KEEPINTVL) && defined(TCP_KEEPCNT)
+    int fd=owner.fd(),on=1,idle=45,interval=15,count=4;
+    return fd>=0 && setsockopt(fd,IPPROTO_TCP,TCP_KEEPIDLE,&idle,sizeof idle)==0 &&
+      setsockopt(fd,IPPROTO_TCP,TCP_KEEPINTVL,&interval,sizeof interval)==0 &&
+      setsockopt(fd,IPPROTO_TCP,TCP_KEEPCNT,&count,sizeof count)==0 &&
+      setsockopt(fd,SOL_SOCKET,SO_KEEPALIVE,&on,sizeof on)==0;
+#else
+    return false;
+#endif
+  }
   void stop(){owner.stop();rx.reset();emptyPolled=false;}
   bool connected(){
     if(!direct())return owner.connected();

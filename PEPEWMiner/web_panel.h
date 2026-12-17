@@ -38,6 +38,12 @@ async function refresh(){
     model&&live&&s.model_hps>0?'~'+Number(s.model_hps).toPrecision(4)+' H/s':'--');
   set('pool-server',s.pool_host+':'+s.pool_port);set('rate-source',model?'Experimental · current visit · unverified':s.rate_model==='edison_300s'?'Edison · 5 min estimate':'Unknown profile');
   set('wire-diff',s.wire_diff||'--');set('net-diff',s.net_diff||'--');
+  const scale=model?65536:s.rate_model==='edison_300s'?1:0;
+  const attempts=scale*s.wire_diff*65536/65535;
+  const mean=Math.min(attempts,s.net_diff>0?s.net_diff*4294967296*65536/65535:Infinity)/s.local_hps;
+  set('mean-time',live&&mean>0&&Number.isFinite(mean)?
+    '~'+(mean>=86400?(mean/86400).toFixed(1)+' d':mean>=3600?(mean/3600).toFixed(2)+' h':
+      mean>=60?(mean/60).toFixed(1)+' min':mean.toFixed(2)+' s'):'--');
   set('accept-ratio',total?(100*s.visit_accepted/total).toFixed(2)+'%':'--');
   set('last-accept',s.visit_accepted?s.last_accept_s+' s ago':'None');
   set('last-error',s.last_error||'--');set('pool-age',uptime(s.visit_s));
