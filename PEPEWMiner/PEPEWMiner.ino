@@ -31,6 +31,7 @@
 #include "lan_diagnostics.h"
 #include "pool_rate_window.h"
 #include "pool_trial.h"
+#include "stratum_header.h"
 #include "session_guard.h"
 static SessionGuard sessionGuard;
 static bool keepaliveEnabled=false;
@@ -181,6 +182,7 @@ bool authorized=false, subscribed=false, active=false, online=false, configure=f
 // The control plane publishes an immutable 76-byte work header + target snapshot.
 struct WorkSnapshot { uint8_t header[76]; uint8_t target[32]; uint32_t generation; bool enabled; uint8_t route; };
 static WorkSnapshot sharedWork={};
+static WorkProbe workProbe={};
 static portMUX_TYPE miningMux=portMUX_INITIALIZER_UNLOCKED;
 static QueueHandle_t shareQueue=nullptr;
 static TaskHandle_t miningTaskHandle=nullptr;
@@ -295,6 +297,9 @@ void miningTask(void *arg) {
     const bool found=(memcmp(digest,targetLocal,32)<=0);
     const uint32_t now=millis();
     portENTER_CRITICAL(&miningMux);
+    if(sharedWork.enabled&&seenGeneration==sharedWork.generation&&
+       workProbe.generation!=seenGeneration)
+      workProbe.capture(seenGeneration,headerLocal,nonceToHash,digest,targetLocal);
     ++workerHashes;++workerCoreHashes[secondary?0:1];workerCoreLastHash[secondary?0:1]=now;workerLastHashAt=now;if(found){++workerFound;++workerCoreFound[secondary?0:1];++routeFound[workRoute];}
     portEXIT_CRITICAL(&miningMux);
     if(found && shareQueue) {
@@ -994,12 +999,9 @@ bool newJob(cJSON *p) {
   sha256d(bytes.data(),bytes.size(),branch);
   for(int i=0;i<cJSON_GetArraySize(branches);i++) {
     if(!decode(item(branches,i),branch+32,32)) return false;
-    sha256d(branch,64,branch);
+    appendMerkleNode(branch,branch+32);
   }
-  memcpy(h+36,branch,32);
-  for(int i=0;i<36;i+=4) std::reverse(h+i,h+i+4);
-  visitWork.bits=(uint32_t(h[72])<<24)|(uint32_t(h[73])<<16)|(uint32_t(h[74])<<8)|h[75];
-  std::reverse(h+68,h+72);std::reverse(h+72,h+76);
+  visitWork.bits=finishStratumHeader(h,branch);
   setTarget(nextDiff);jobDiff=nextDiff;
   trial.job(readMinerSnapshot().hashes,target);
   suggestion.onJob(jobDiff);
@@ -1427,7 +1429,7 @@ void runPool() {
       const char *method=cJSON_GetStringValue(cJSON_GetObjectItem(doc,"method"));
       const double rawId=cJSON_GetNumberValue(cJSON_GetObjectItem(doc,"id"));
       const uint32_t frameId=rawId>=1&&rawId<=2000000000.0&&rawId==floor(rawId)?uint32_t(rawId):0;
-      const uint8_t frameKind=method?(!strcmp(method,"mining.notify")?4:(!strcmp(method,"mining.set_difficulty")?5:(!strcmp(method,"mining.set_extranonce")?6:7))):(frameId==1?1:(frameId==2?2:(frameId>=3?3:0)));
+      const uint8_t frameKind=method?(!strcmp(method,"mining.notify")?4:(!strcmp(method,"mining.set_difficulty")?5:(!strcmp(method,"mining.set_extranonce")?6:7))):(frameId==1?1:(frameId==2?2:(frameId==DiffTrial::id?9:frameId>=3?3:0)));
       rxSessionLastKind=frameKind;
       if(frameKind==3)++rxSessionAckFrames;else if(frameKind==4)++rxSessionNotifyFrames;else if(frameKind==5)++rxSessionDiffFrames;
       LanDiagnostics::recordEvent(LanDiagnostics::EV_RX_FRAME,frameId,activeGeneration(),frameLength,0,255,frameKind,rxSessionFrames,rxSessionBytes);
@@ -1749,6 +1751,11 @@ void publishLanSnapshot() {
   const time_t wall=time(nullptr);s.sample_unix_s=wall>=1700000000?uint64_t(wall):0;
   s.pool_profile=poolProfile();s.pool_port=poolPort;s.visit_id=visit.number;
   const uint64_t seconds=rateSeconds();
+  if(current==LanDiagnostics::DEBUG&&active&&authorized){
+    portENTER_CRITICAL(&miningMux);
+    if(sharedWork.enabled&&workProbe.generation==sharedWork.generation)s.proof=workProbe;
+    portEXIT_CRITICAL(&miningMux);
+  }
   trial.sample(m.hashes);
   s.visit_jobs=trial.jobs;s.visit_drops=trial.drops;s.visit_found=m.found-trial.firstFound;
   s.visit_sent=submittedShares-trial.firstSent;s.visit_stale=staleCandidates-trial.firstStale;

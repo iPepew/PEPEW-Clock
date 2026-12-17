@@ -2,6 +2,7 @@
 // Local-only, opt-in diagnostics. No network request is handled on the mining core.
 // The Arduino loop publishes a POD snapshot; HTTP task owns its servers and NVS.
 #include <Arduino.h>
+#include "work_probe.h"
 #include <WiFi.h>
 #include <WebServer.h>
 #include <Preferences.h>
@@ -31,6 +32,7 @@ namespace LanDiagnostics {
 enum Mode : uint8_t { OFF=0, ECO=1, NORMAL=2, DEBUG=3 };
 static std::atomic<uint32_t> suggestFor{0};
 struct Snapshot {
+  WorkProbe proof;
   uint32_t visit_jobs,visit_drops,visit_found,visit_sent,visit_stale,visit_timeouts,disconnect_kind,reject_kind,trial_session,suggest_reply;
   double exposure,expected_seconds,requested_diff,applied_diff;
   double model_hps,net_diff;
@@ -565,8 +567,9 @@ inline void resetConfirm(){
 }
 inline int formatSnapshotJson(const Snapshot &s,char *json,size_t capacity) {
   // All strings here are fixed firmware/profile labels or hex identifiers.
+  char proofHex[289];s.proof.hex(proofHex);
   return snprintf(json,capacity,
-    "{\"visit_jobs\":%lu,\"visit_drops\":%lu,\"visit_found\":%lu,\"visit_sent\":%lu,\"visit_stale\":%lu,\"visit_timeouts\":%lu,\"disconnect_kind\":%lu,\"reject_kind\":%lu,\"trial_session\":%lu,\"suggest_reply\":%lu,\"exposure\":%.10g,\"expected_seconds\":%.10g,\"requested_diff\":%.10g,\"applied_diff\":%.10g,"
+    "{\"proof_generation\":%lu,\"proof_hex\":\"%s\",\"visit_jobs\":%lu,\"visit_drops\":%lu,\"visit_found\":%lu,\"visit_sent\":%lu,\"visit_stale\":%lu,\"visit_timeouts\":%lu,\"disconnect_kind\":%lu,\"reject_kind\":%lu,\"trial_session\":%lu,\"suggest_reply\":%lu,\"exposure\":%.10g,\"expected_seconds\":%.10g,\"requested_diff\":%.10g,\"applied_diff\":%.10g,"
     "\"visit_s\":%lu,\"model_hps\":%.9g,\"net_diff\":%.12g,\"nbits\":\"%08lx\",\"last_accept_s\":%lu,\"last_error\":%lu,\"reject_run\":%lu,\"retry_s\":%lu,\"rate_model\":\"%s\","
     "\"schema\":1,\"device_id\":\"%s\",\"boot_id\":\"%s\",\"firmware\":\"%s\",\"profile\":\"%s\",\"mode\":\"%s\","
     "\"sample_unix_s\":%llu,\"uptime_s\":%.3f,\"cpu_mhz\":%lu,\"local_hps\":%.5f,\"pool_mhs\":%.7f,\"hashes\":%llu,"
@@ -576,6 +579,7 @@ inline int formatSnapshotJson(const Snapshot &s,char *json,size_t capacity) {
     "\"heap_free\":%lu,\"heap_min\":%lu,\"psram_free\":%lu,\"max_alloc\":%lu,\"reconnects\":%lu,\"wifi_reconnects\":%lu,"
     "\"notify_clean\":%lu,\"notify_keep\":%lu,\"reset_reason\":%lu,\"pool_connected\":%s,\"active\":%s,\"authorized\":%s,"
     "\"matrix_ms\":%lu,\"matrix_count\":%lu,\"tx_failures\":%lu,\"last_job_ms\":%lu,\"last_hash_ms\":%lu,\"mining_stack_free\":%lu,\"pool_window_ms\":%lu,\"benchmark_hps\":%.5f,\"reference_hps\":%.5f,\"bench_prepare_us\":%llu,\"bench_first_us\":%llu,\"bench_matrix_us\":%llu,\"bench_final_us\":%llu,\"core0_hashes\":%llu,\"core1_hashes\":%llu,\"dual_requested\":%s,\"dual_wanted\":%s,\"dual_reason\":%lu,\"dual_fallbacks\":%lu,\"core0_found\":%lu,\"core1_found\":%lu,\"core0_accepted\":%lu,\"core1_accepted\":%lu,\"core0_hps\":%.4f,\"core1_hps\":%.4f,\"late_resolved\":%lu,\"tx_lost_candidates\":%lu,\"inflight_limit\":%lu,\"queue_age_count\":%lu,\"queue_age_max_ms\":%lu,\"queue_age_sum_ms\":%llu,\"stale_clean\":%lu,\"stale_session\":%lu,\"stale_evicted\":%lu,\"stale_reused\":%lu,\"stale_invalid\":%lu,\"stale_unknown\":%lu,\"ack_min_ms\":%lu,\"ack_max_ms\":%lu,\"ack_p95_upper_ms\":%lu,\"ack_p99_upper_ms\":%lu,\"reject_stale\":%lu,\"reject_duplicate\":%lu,\"reject_low_diff\":%lu,\"reject_rate_limit\":%lu,\"reject_other\":%lu,\"disconnect_ack_silent\":%lu,\"disconnect_ack_stall\":%lu,\"disconnect_tcp\":%lu,\"disconnect_handshake\":%lu,\"disconnect_wifi\":%lu,\"rx_bytes\":%lu,\"rx_frames\":%lu,\"session_rx_bytes\":%lu,\"session_rx_frames\":%lu,\"rx_byte_age_ms\":%lu,\"rx_frame_age_ms\":%lu,\"rx_budget_hits\":%lu,\"rx_read_errors\":%lu,\"rx_partial_bytes\":%lu,\"rx_timeout_buffered\":%lu,\"rx_timeout_partial\":%lu,\"tx_frames\":%lu,\"tx_bytes\":%lu,\"tx_max_ms\":%lu,\"loop_max_gap_ms\":%lu,\"pool_loop_max_ms\":%lu,\"flush_max_ms\":%lu,\"loop_slow_count\":%lu,\"sample_missed\":%lu,\"internal_heap_free\":%lu,\"core0_matrix_ms_total\":%lu,\"core1_matrix_ms_total\":%lu,\"core0_matrix_count\":%lu,\"core1_matrix_count\":%lu,\"core0_hash_age_ms\":%lu,\"core1_hash_age_ms\":%lu,\"logger_skipped\":%lu,\"event_skipped\":%lu,\"tcp_rx_mode\":%lu,\"tcp_recv_calls\":%lu,\"tcp_recv_data\":%lu,\"tcp_recv_empty\":%lu,\"tcp_recv_interrupts\":%lu,\"tcp_recv_eof\":%lu,\"tcp_recv_errno\":%lu,\"tcp_rx_buffered\":%lu,\"active_pool\":%lu,\"pool_switches\":%lu,\"primary_found\":%lu,\"reserve_found\":%lu,\"primary_submitted\":%lu,\"reserve_submitted\":%lu,\"primary_accepted\":%lu,\"reserve_accepted\":%lu,\"primary_rejected\":%lu,\"reserve_rejected\":%lu,\"primary_stale\":%lu,\"reserve_stale\":%lu,\"primary_timeouts\":%lu,\"reserve_timeouts\":%lu,\"primary_diff\":%.12g,\"reserve_diff\":%.12g,\"pool_estimate_valid\":%s,\"pool_label\":\"%s\",\"pool_host\":\"%s\",\"pool_port\":%u,\"visit_id\":%lu,\"visit_accepted\":%lu,\"visit_rejected\":%lu}",
+    (unsigned long)s.proof.generation,proofHex,
     (unsigned long)s.visit_jobs,(unsigned long)s.visit_drops,(unsigned long)s.visit_found,(unsigned long)s.visit_sent,(unsigned long)s.visit_stale,(unsigned long)s.visit_timeouts,(unsigned long)s.disconnect_kind,(unsigned long)s.reject_kind,(unsigned long)s.trial_session,(unsigned long)s.suggest_reply,s.exposure,s.expected_seconds,s.requested_diff,s.applied_diff,
     (unsigned long)s.visit_s,s.model_hps,s.net_diff,(unsigned long)s.bits,(unsigned long)s.last_accept_s,
     (unsigned long)s.last_error,(unsigned long)s.reject_run,(unsigned long)s.retry_s,
@@ -602,7 +606,7 @@ inline int formatSnapshotJson(const Snapshot &s,char *json,size_t capacity) {
 
 inline void sendSnapshot(WebServer &server,bool download) {
   Snapshot s={};if(xQueuePeek(snapshots,&s,0)!=pdTRUE){server.send(503,"text/plain","Snapshot not ready");return;}
-  constexpr size_t cap=5632;
+  constexpr size_t cap=6656;
   char *json=(char*)heap_caps_malloc(cap,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
   if(!json){server.send(503,"text/plain","Snapshot memory unavailable");return;}
   const int len=formatSnapshotJson(s,json,cap);
@@ -644,7 +648,7 @@ inline void serveUnifiedLog(){
   if(!adminAccess())return;
   if(!historyLock){management->send(503,"text/plain","History unavailable");return;}
   // Formatting/batching storage lives in PSRAM, never on the LAN task stack.
-  constexpr size_t RECORD=5632,BATCH=12288;
+  constexpr size_t RECORD=6656,BATCH=12288;
   char *mem=(char*)heap_caps_malloc(RECORD+BATCH,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
   if(!mem){management->send(503,"text/plain","Not enough PSRAM for export");return;}
   char *record=mem,*batch=mem+RECORD;

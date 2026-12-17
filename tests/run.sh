@@ -76,3 +76,7 @@ c++ -std=c++11 -Wall -Wextra -Werror "$root/tests/test_session_guard.cpp" -o "$b
 "$build/session_guard"
 c++ -std=c++11 -Wall -Wextra -Werror "$root/tests/test_trial177.cpp" -o trial177
 ./trial177
+c++ -std=c++11 "$root/tools/replay177.cpp" ./*.o -lm -o replay177
+./replay177 --test
+python3 "$root/tests/test_snapshot177.py"
+python3 "$root/tests/test_header177.py"
