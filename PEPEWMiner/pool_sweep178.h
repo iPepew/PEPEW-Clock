@@ -6,7 +6,7 @@ struct PepewPoolSweep {
   enum State : uint8_t {IDLE=0,RUNNING=1,COMPLETE=2,CANCELLED=3};
   uint8_t state=IDLE,index=0;
   uint32_t began=0;
-  static uint32_t windowMs(uint8_t i){return i==1?3600000U:900000U;}
+  static uint32_t windowMs(uint8_t){return 3600000U;}
   void start(uint32_t now){state=RUNNING;index=0;began=now;}
   bool running()const{return state==RUNNING;}
   bool due(uint32_t now)const{return running()&&uint32_t(now-began)>=windowMs(index);}
