@@ -32,9 +32,24 @@ inline int pepewPresetIndex(const char *host,uint16_t port){
 }
 
 // Keep the 1.7.5 EU target for stored/manual endpoints without listing a second preset.
-inline int pepewWorkProfile(const char *host,uint16_t port){
- if(port==8335&&!strcmp(host,"hoohash-pepew.eu.mine.zpool.ca"))return 3;
- return pepewPresetIndex(host,port);
+// Separate endpoint identity from target scale. Unknown endpoints never inherit Edison.
+inline int pepewWorkProfile(const char *host,uint16_t /*port*/){
+ if(!host)return 4;
+ if(!strcmp(host,"hoohash-pepew.eu.mine.zpool.ca"))return 3;
+ for(int i=0;i<4;i++)if(!strcmp(host,PEPEW_POOLS[i].host))return i;
+ return 4;
+}
+inline bool pepewVerifiedTcpEndpoint(const char *host,uint16_t port){
+ if(!host)return false;
+ return pepewPresetIndex(host,port)<4 || (port==8335&&!strcmp(host,"hoohash-pepew.eu.mine.zpool.ca"));
+}
+// Zpool's first password token is the worker name; optional c=/zap=
+// are untouched. Do not write the derived authentication fields back to NVS.
+inline bool pepewZpoolHasWorker(const char *password){
+ if(!password||!*password||!strcmp(password,"x"))return false;
+ const char *comma=strchr(password,',');
+ const size_t n=comma?size_t(comma-password):strlen(password);
+ return n&&!(n==1&&password[0]=='x')&&!memchr(password,'=',n);
 }
 inline const char *pepewPoolLabel(unsigned id){
   return id==0?"Edison":id<4?PEPEW_POOLS[id].name:"Custom Pool";

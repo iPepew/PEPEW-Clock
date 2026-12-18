@@ -1,0 +1,19 @@
+# v1.7.8 Advanced Diagnostics 2.0 — development checkpoint
+Issue #25, based on signed stable 1.7.7. This branch is a candidate, not an OTA release.
+
+## Logs
+The Logs page offers OFF/ECO/NORMAL/DEBUG/TRACE, Save & Apply, Download Log (.txt), and a confirmed Clear Logs operation. Existing /logs.ndjson remains authenticated for old diagnostic tools. Text output includes all normal snapshot/event fields, a separate critical journal and opt-in bounded TRACE shape journal. TRACE records packet direction, original byte count, generation/session/visit and whitelisted JSON keys or methods. All other quoted and unquoted wire tokens are redacted before storage; malformed packets are also redacted. This is intentionally not an exact replay of raw Stratum payloads. Counters report dropped, truncated, and overwritten journal records; pinning does not block the network loop. DEBUG/TRACE sample at 1 s; mode transitions among active modes preserve retained records. TRACE allocation is opportunistic (up to 1024 records), with a PSRAM reserve. Continuous or 15/60 min duration is selectable; timed TRACE returns to DEBUG and persists DEBUG across reboot. OFF/reboot clears RAM. TRACE also records header76+effective target (108 bytes, hex), and header80+digest+target (144 bytes, hex) for candidates at submit. Candidate/ACK/timeout/late-ACK records share a trace ID. Subscription and authorization outcomes expose numeric status and extranonce lengths only.
+
+Parse failure codes: 1 JSON shape, 2 JSON parse/type, 3 NUL byte, 4 frame too large/allocation failure; 10 subscribe missing, 11 difficulty missing, 12 notify shape, 13 job fields/hex/branches/clean flag, 14 coinbase length, 15 coinbase allocation, 16 coinbase decode, 17 Merkle branch decode, 18 job ledger.
+
+## Pool isolation
+Candidate identifiers include visit and session, queue drained at disconnect, late publications checked by scope; new visit counters reset even on password changes. A final prior-visit snapshot is saved. Search exposure uses actual per-work target and completed in-scope hashes. Difficulty request is opt-in and one/session, with 30-second timeout and separate observed-vs-requested outcome. No local threshold weakening. Zpool uses wallet-only login and worker in password; user's password options remain unchanged in NVS; pool-side acceptance is not yet demonstrated. Nonverified host/port combinations are paused rather than silently using Edison difficulty; explicit custom profile UI is outstanding. TLS-only Foztor port is not attempted as plaintext. Edison coefficients, HooHash implementation and OTA signature gate are unchanged.
+
+## Compatibility test
+Start the four-pool sweep in Overview using explicit confirmation. It uses a separate test worker, default pool credentials and the current wallet; tests Edison/Bowserlab/Zpool for 15 minutes each and Foztor for 60 minutes. The test only changes RAM, restores the configured profile on completion/cancellation, and has no auto-failover. Reports retain per-pool exposure, hashes, candidates, sends, A/R, stale, timeouts and drops, distinguishing insufficient evidence from an observed ACK with unverified worker credit. These windows are not long enough to establish success on high-D pools.
+
+## Before stable OTA
+- Build on pinned ESP32-S3 CI and run host suite.
+- Run physical tests, including logger overhead, redaction/rotation and pinning, TFT/ LAN state and settings persistence, fresh share ACK plus independent pool worker credit.
+- Confirm all physical flows and finish explicit custom profile controls and independent full-wire handshake reconstruction. Unknown server text is deliberately redacted; known reply categories/codes are retained. No physical or live pool verification is implied here.
+- Use only signed release workflow after validation. Do not edit stable manifest manually.

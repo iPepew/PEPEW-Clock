@@ -15,7 +15,7 @@ assert 'document.hidden' in js and 'AbortController' in js
 print('1.6.6 panel source contracts PASS')
 
 # v1.6.8: native same-origin downloads, unified action controls and safe clear.
-for route in ('/logs.ndjson',):
+for route in ('/logs.txt',):
     assert "class='action-button download' href='"+route+"'" in lan
 assert "class='action-button' href='/timezone'" in lan
 assert "action-stack" in theme and "min-height:48px" in theme
@@ -47,7 +47,7 @@ for text in ('ratechart','Physical hashrate history','Mining cores','Share flow'
 assert 'function plot(' not in js and 'getContext(' not in js
 assert 'Download Logs' in overview and "href='#diagnostics'" in overview
 assert 'snapshot.json?download=1' not in overview
-assert lan.count("download='pepew-log.ndjson'")==1
+assert lan.count("download='pepew-log.txt'")==1
 assert "action='/miner-mode'" not in overview and "action='/miner-mode'" in lan
 assert 's.dual_wanted' in js and 's.authorized&&s.active' in js
 formatter=lan[lan.index('inline int formatSnapshotJson'):lan.index('inline void sendSnapshot')]

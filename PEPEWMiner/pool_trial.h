@@ -23,14 +23,25 @@ struct PoolTrial {
   void stop(uint64_t hashes){sample(hashes);probability=0;}
 };
 struct DiffTrial {
-  // Share IDs wrap before this ID. One explicit experiment per connection.
   static constexpr uint32_t id=2000000000U;
+  // reply: pending/no request=0, ACK=1, decline=2, other=3, timeout=4.
+  // observed: no new job=0, matches=1, different=2, unchanged=3.
   bool sent=false,announced=false;
-  unsigned reply=0;
-  double applied=0;
+  unsigned reply=0,observed=0;
+  uint32_t sentAt=0;
+  double requested=0,baseline=0,applied=0;
+  void begin(uint32_t now,double current,double wanted){
+    sent=true;sentAt=now;baseline=current;requested=wanted;
+  }
+  void tick(uint32_t now){if(sent&&!reply&&uint32_t(now-sentAt)>=30000U)reply=4;}
   void announcedByPool(){if(sent)announced=true;}
   void onJob(double wire){
-    if(announced){applied=wire;announced=false;}
+    if(!sent)return;
+    applied=wire;
+    if(fabs(wire-requested)<=fmax(1e-12,requested*1e-6))observed=1;
+    else if(fabs(wire-baseline)<=fmax(1e-12,baseline*1e-6))observed=3;
+    else observed=2;
+    announced=false;
   }
   bool allowed(unsigned profile,uint32_t wanted,uint32_t current,bool live)const{
     return !sent&&live&&wanted&&wanted==current&&usesHooTarget(profile);

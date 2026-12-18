@@ -2,7 +2,8 @@
 #include <stdint.h>
 #include <string.h>
 // Declared before Arduino auto-generated sketch prototypes.
-struct ShareCandidate { uint32_t generation; uint32_t nonce; uint32_t foundAt; uint8_t core,route; };
+struct ShareCandidate { uint32_t generation; uint32_t nonce; uint32_t foundAt; uint8_t core,route; uint32_t visit,session,trace; uint8_t digest[32]; };
+inline bool pepewSameVisitSession(const ShareCandidate &c,uint32_t visit,uint32_t session){return c.visit==visit&&c.session==session;}
 // Experiment only: one active Stratum session, no cross-pool replay.
 struct PepewPoolFailover {
   static constexpr uint32_t RETURN_MS=20UL*60UL*1000UL;
