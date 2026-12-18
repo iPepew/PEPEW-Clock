@@ -21,7 +21,8 @@ class PepewJobLedger {
   static constexpr size_t T=128;
   Tombstone dead[T]={};size_t deadNext=0;
   void invalidate(PepewSubmitJob &j,PepewStaleReason why){
-    if(!j.valid)return;dead[deadNext]={j.generation,why};deadNext=(deadNext+1)%T;j.valid=false;
+    if(!j.valid)return;
+    dead[deadNext]={j.generation,why};deadNext=(deadNext+1)%T;j.valid=false;
   }
  public:
   void clear(PepewStaleReason why=STALE_SESSION){for(auto &j:slots)invalidate(j,why);next=0;}
