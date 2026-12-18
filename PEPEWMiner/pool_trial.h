@@ -13,7 +13,12 @@ struct PoolTrial {
   double exposure=0,probability=0;
   uint32_t jobs=0,drops=0,firstFound=0,firstSent=0,firstStale=0,firstTimeout=0;
   uint8_t disconnect=0,reject=0;
+  uint32_t counterResets=0;
+  // A reset is a discontinuity, not 2^64 hashes of evidence.
+  double zeroShareProbability() const {return exp(-exposure);}
+  double anyShareProbability() const {return -expm1(-exposure);}
   void sample(uint64_t hashes){
+    if(hashes<cursor){++counterResets;cursor=hashes;return;}
     exposure+=double(hashes-cursor)*probability;
     cursor=hashes;
   }
