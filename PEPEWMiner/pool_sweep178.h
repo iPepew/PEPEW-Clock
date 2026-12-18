@@ -26,6 +26,7 @@ struct PepewPoolSweepRow{
   uint32_t duration_s,accepted,rejected,jobs,found,sent,stale,timeouts,drops;
   uint64_t hashes;
   WorkProbe best;
+  uint32_t shadowChecks[2],shadowMismatches[2];
   double exposure,difficulty;
   uint8_t profile,finished;
 };
