@@ -189,6 +189,7 @@ static WorkProbe workProbe={};
 static WorkProbe bestJobProbe={};
 static WorkProbe bestVisitProbe={};
 static uint32_t shadowChecks[2]={},shadowMismatches[2]={};
+static uint64_t virtualHits[3]={};
 static portMUX_TYPE miningMux=portMUX_INITIALIZER_UNLOCKED;
 static QueueHandle_t shareQueue=nullptr;
 static TaskHandle_t miningTaskHandle=nullptr;
@@ -325,7 +326,10 @@ void miningTask(void *arg) {
       bestJobProbe.capture(seenGeneration,headerLocal,nonceToHash,digest,targetLocal);
     ++workerHashes;++workerCoreHashes[secondary?0:1];workerCoreLastHash[secondary?0:1]=now;workerLastHashAt=now;
     const bool same=sharedWork.enabled&&snapshot.visit==sharedWork.visit&&snapshot.session==sharedWork.session;
-    if(same){if(checked){++shadowChecks[secondary?0:1];if(mismatch)++shadowMismatches[secondary?0:1];}++workerVisitHashes;workerVisitExposure+=snapshot.probability;
+    if(same){if(LanDiagnostics::sweepState.load()==PepewPoolSweep::RUNNING){
+      // Fixed diagnostic thresholds: 8, 12 and 16 leading zero bits.
+      if(digest[0]==0){++virtualHits[0];if((digest[1]&0xf0)==0){++virtualHits[1];if(digest[1]==0)++virtualHits[2];}}
+    }if(checked){++shadowChecks[secondary?0:1];if(mismatch)++shadowMismatches[secondary?0:1];}++workerVisitHashes;workerVisitExposure+=snapshot.probability;
       if(!bestVisitProbe.generation||memcmp(digest,bestVisitProbe.bytes+80,32)<0)
         bestVisitProbe.capture(seenGeneration,headerLocal,nonceToHash,digest,targetLocal);
     }
@@ -838,7 +842,7 @@ static void captureSweepRow(){
   r.accepted=visit.acceptedSince(accepted);r.rejected=visit.rejectedSince(rejected);
   r.jobs=trial.jobs;r.sent=submittedShares-trial.firstSent;r.stale=visitStale;
   r.timeouts=shareReplyTimeouts-trial.firstTimeout;r.drops=trial.drops;r.difficulty=jobDiff;
-  portENTER_CRITICAL(&miningMux);r.hashes=workerVisitHashes;r.found=workerVisitFound;r.exposure=workerVisitExposure;r.best=bestVisitProbe;memcpy(r.shadowChecks,shadowChecks,sizeof shadowChecks);memcpy(r.shadowMismatches,shadowMismatches,sizeof shadowMismatches);portEXIT_CRITICAL(&miningMux);
+  portENTER_CRITICAL(&miningMux);r.hashes=workerVisitHashes;r.found=workerVisitFound;r.exposure=workerVisitExposure;r.best=bestVisitProbe;memcpy(r.virtualHits,virtualHits,sizeof virtualHits);memcpy(r.shadowChecks,shadowChecks,sizeof shadowChecks);memcpy(r.shadowMismatches,shadowMismatches,sizeof shadowMismatches);portEXIT_CRITICAL(&miningMux);
 }
 static void applySweepPool(){
   PepewMiningConfig test=sweepOriginal;
@@ -1475,7 +1479,7 @@ static void switchMiningConfig(const PepewMiningConfig &c){
   loadMiningConfig(c);
   if(changed){
     visit.begin(accepted,rejected);
-    portENTER_CRITICAL(&miningMux);workerVisitHashes=0;workerVisitExposure=0;workerVisitFound=0;bestVisitProbe=WorkProbe{};memset(shadowChecks,0,sizeof shadowChecks);memset(shadowMismatches,0,sizeof shadowMismatches);portEXIT_CRITICAL(&miningMux);
+    portENTER_CRITICAL(&miningMux);workerVisitHashes=0;workerVisitExposure=0;workerVisitFound=0;bestVisitProbe=WorkProbe{};memset(virtualHits,0,sizeof virtualHits);memset(shadowChecks,0,sizeof shadowChecks);memset(shadowMismatches,0,sizeof shadowMismatches);portEXIT_CRITICAL(&miningMux);
     visitStale=0;
     trial=PoolTrial{};
     const MinerSnapshot baseline=readMinerSnapshot();
