@@ -17,6 +17,12 @@ int main(){
   assert(a.exposure>prev);
   includeBlockThreshold(0x207fffff,t);
   assert(hitProbability(t)>0.49&&hitProbability(t)<0.5);
+  PoolTrial reset;
+  memset(t,255,32);reset.job(100,t);reset.sample(105);
+  assert(reset.exposure==5 && reset.counterResets==0);
+  reset.sample(2);assert(reset.exposure==5 && reset.counterResets==1);
+  reset.sample(4);assert(reset.exposure==7);
+  assert(fabs(reset.zeroShareProbability()+reset.anyShareProbability()-1)<1e-12);
   DiffTrial d;
   for(unsigned i=0;i<5;i++)assert(d.allowed(i,3,3,true)==(i>=1&&i<=3));
   assert(!d.allowed(1,2,3,true)&&!d.allowed(1,0,0,true)&&!d.allowed(1,3,3,false));
