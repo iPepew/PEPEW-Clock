@@ -1509,6 +1509,9 @@ static void pollDiffTrial(){
     repeatFoztorDiff=false;
     if(!wanted && poolProfile()==1 && !sweep.running() && jobDiff>0.168)wanted=lanPoolConnections;
   }
+  // Explicit Test POOL: probe the existing Foztor difficulty extension once per session.
+  // Other pool profiles require protocol evidence before automatic negotiation.
+  if(!wanted && sweep.running() && poolProfile()==1 && jobDiff>0.168 && online && authorized && active)wanted=lanPoolConnections;
   if(!suggestion.allowed(poolProfile(),wanted,lanPoolConnections,online&&authorized&&active))return;
   // Numeric JSON parameter, no credentials. Never write nextDiff here.
   const char packet[]="{\"id\":2000000000,\"method\":\"mining.suggest_difficulty\",\"params\":[0.168]}\n";
