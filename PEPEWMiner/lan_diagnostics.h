@@ -808,6 +808,8 @@ inline void serveUnifiedLog(){
       ok=n>0&&size_t(n)<RECORD&&append(record,n);if(!ok)break;
       n=snprintf(record,RECORD,"{\"type\":\"shadow_validation\",\"pool\":\"%s\",\"core0_checks\":%lu,\"core1_checks\":%lu,\"core0_mismatches\":%lu,\"core1_mismatches\":%lu}",pepewPoolLabel(row.profile),(unsigned long)row.shadowChecks[0],(unsigned long)row.shadowChecks[1],(unsigned long)row.shadowMismatches[0],(unsigned long)row.shadowMismatches[1]);
       ok=n>0&&size_t(n)<RECORD&&append(record,n);if(!ok)break;
+      n=snprintf(record,RECORD,"{\"type\":\"virtual_difficulty\",\"pool\":\"%s\",\"hashes\":%llu,\"hits_8bit\":%llu,\"hits_12bit\":%llu,\"hits_16bit\":%llu,\"expected_8bit_uniform\":%.9g,\"expected_12bit_uniform\":%.9g,\"expected_16bit_uniform\":%.9g}",pepewPoolLabel(row.profile),(unsigned long long)row.hashes,(unsigned long long)row.virtualHits[0],(unsigned long long)row.virtualHits[1],(unsigned long long)row.virtualHits[2],double(row.hashes)/256.0,double(row.hashes)/4096.0,double(row.hashes)/65536.0);
+      ok=n>0&&size_t(n)<RECORD&&append(record,n);if(!ok)break;
       if(row.best.generation){
         char proof[289];row.best.hex(proof);
         n=snprintf(record,RECORD,"{\"type\":\"pool_best_hash_proof\",\"pool\":\"%s\",\"generation\":%lu,\"header_digest_target\":\"%s\"}",pepewPoolLabel(row.profile),(unsigned long)row.best.generation,proof);
