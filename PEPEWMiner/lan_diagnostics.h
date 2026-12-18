@@ -806,6 +806,11 @@ inline void serveUnifiedLog(){
       const char *result=row.accepted?"ACK_OBSERVED_CREDIT_UNVERIFIED":(row.sent?"NO_ACK_INVESTIGATE":(row.found?"FOUND_NOT_SENT":(row.jobs==0?"NO_JOBS":(row.hashes==0?"NO_HASHES":(row.exposure<3?"INSUFFICIENT_EXPOSURE":"NO_CANDIDATE_INVESTIGATE")))));
       n=snprintf(record,RECORD,"{\"type\":\"compatibility_test\",\"state\":%u,\"pool\":\"%s\",\"duration_s\":%lu,\"difficulty\":%.12g,\"hashes\":%llu,\"exposure\":%.12g,\"zero_share_probability\":%.12g,\"any_share_probability\":%.12g,\"jobs\":%lu,\"found\":%lu,\"sent\":%lu,\"accepted\":%lu,\"rejected\":%lu,\"stale\":%lu,\"timeouts\":%lu,\"drops\":%lu,\"result\":\"%s\"}",(unsigned)report.state,pepewPoolLabel(row.profile),(unsigned long)row.duration_s,row.difficulty,(unsigned long long)row.hashes,row.exposure,exp(-row.exposure),-expm1(-row.exposure),(unsigned long)row.jobs,(unsigned long)row.found,(unsigned long)row.sent,(unsigned long)row.accepted,(unsigned long)row.rejected,(unsigned long)row.stale,(unsigned long)row.timeouts,(unsigned long)row.drops,result);
       ok=n>0&&size_t(n)<RECORD&&append(record,n);if(!ok)break;
+      if(row.best.generation){
+        char proof[289];row.best.hex(proof);
+        n=snprintf(record,RECORD,"{\"type\":\"pool_best_hash_proof\",\"pool\":\"%s\",\"generation\":%lu,\"header_digest_target\":\"%s\"}",pepewPoolLabel(row.profile),(unsigned long)row.best.generation,proof);
+        ok=n>0&&size_t(n)<RECORD&&append(record,n);if(!ok)break;
+      }
     }
   }
   for(uint64_t seq=hr.first;ok&&hp&&seq<hr.end;++seq){
