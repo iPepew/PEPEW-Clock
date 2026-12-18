@@ -1,3 +1,11 @@
+# v1.8.0 — Four-pool diagnostics and compatibility
+
+- Sequential Test POOL sessions (60 minutes per pool) for Edison, Foztor, Bowserlab and Zpool, temporary worker, automatic TRACE diagnostics and restoration of the previous mining configuration.
+- Foztor difficulty request, per-job and per-visit best-hash evidence, periodic dual-core reference-hash checks and local virtual-difficulty counters; virtual hits are not submitted as shares.
+- Plain-text diagnostics and existing signed OTA/partition protections retained.
+- Candidate firmware compiled and host tests passed (commit `8b2b8fc`); the versioned release must pass the same checks before publication.
+- Stable OTA publication explicitly requested by the project owner. Physical ESP32-S3 validation of 1.8.0 and successful share acceptance on all four live pools have not yet been confirmed; full-session trace retention remains a limitation.
+
 # v1.7.0 — Mining Recovery & Stability Update (emergency recovery)
 
 - Restored physical H/s fallback and route label on TFT; no unverified Foztor estimate.
