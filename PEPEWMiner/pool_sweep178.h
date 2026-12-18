@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include "work_probe.h"
 // Test windows are wall-time caps, NOT proof of shares or server credit.
 // Explicit user start; no persist/restore side effects in this pure state.
 struct PepewPoolSweep {
@@ -24,6 +25,7 @@ struct PepewPoolSweep {
 struct PepewPoolSweepRow{
   uint32_t duration_s,accepted,rejected,jobs,found,sent,stale,timeouts,drops;
   uint64_t hashes;
+  WorkProbe best;
   double exposure,difficulty;
   uint8_t profile,finished;
 };
