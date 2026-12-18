@@ -12,7 +12,9 @@ int main(){
     assert(!g.recover(n,0,0,30000));
     assert(!g.recover(n,1,1,11000));
     assert(!g.recover(n,1,0,9999));
-    assert(g.recover(n,1,0,10000)==(i>=2));
+    assert(g.probe()==(i==2));
+    assert(g.recover(n,1,0,10000)==(i>=2 && i!=2));
+    if(i==2){assert(!g.recover(n,1,0,17999));assert(g.recover(n,1,0,18000));}
     g.silent(n);
   }
   g.connected();g.frame(11);
