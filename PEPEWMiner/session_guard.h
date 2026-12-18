@@ -6,7 +6,11 @@
 struct SessionGuard {
   uint8_t repeats=0;
   bool warned=false, crossed=false;
-  void connected(){warned=crossed=false;}
+  unsigned cycles=0;
+  // One slower single-flight trial per four connections after repeated stalls.
+  bool probe()const{return repeats>=2 && !crossed && cycles%4==3;}
+  uint32_t grace()const{return probe()?18000U:10000U;}
+  void connected(){++cycles;warned=crossed=false;}
   void frame(uint32_t count){
     if(count>10){crossed=true;repeats=0;}
   }
@@ -18,7 +22,7 @@ struct SessionGuard {
     return !crossed && repeats>=2 && count>=9 && count<=10;
   }
   bool recover(uint32_t count,uint32_t expired,uint32_t pending,uint32_t quietMs)const{
-    return cautious(count)&&count==10&&expired&&pending==0&&quietMs>=10000;
+    return cautious(count)&&count==10&&expired&&pending==0&&quietMs>=grace();
   }
   bool warn(uint32_t quietMs){
     if(quietMs<90000){warned=false;return false;}

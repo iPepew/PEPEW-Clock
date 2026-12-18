@@ -1,4 +1,4 @@
-// PEPEW Clock 1.7.8 — ESP32-S3 N16R8 + 2.8" ILI9341 320x240
+// PEPEW Clock 1.7.9 — ESP32-S3 N16R8 + 2.8" ILI9341 320x240
 // Based on the PEPEW Miner v1.2 working Stratum/HooHash experimental source.
 // GPL-3.0-or-later. Preserve existing license notices; release via signed OTA only.
 #include <Arduino.h>
@@ -54,7 +54,7 @@ static bool keepaliveEnabled=false;
 #include <ctype.h>
 #include <atomic>
 
-#define FW_VERSION "1.7.8"
+#define FW_VERSION "1.7.9"
 #define PEPEW_BENCHMARK_BUILD FW_VERSION
 // The WORKING wiring verified with v1.4.x. DO NOT use the old v1.2 ZIP pin order.
 #define TFT_CS   10
@@ -106,6 +106,9 @@ static PoolVisit visit;
 static VisitWork visitWork;
 static PoolTrial trial;
 static DiffTrial suggestion;
+// Retain an operator-approved Foztor request only within this visit, after
+// both a positive response and an actual matching job. No independent retarget.
+static bool repeatFoztorDiff=false;
 static uint32_t jobWaitAt=0;
 static uint64_t rateSeconds(){return uint64_t(esp_timer_get_time())/1000000ULL;}
 static bool refreshVisit=false;
@@ -277,6 +280,8 @@ void miningTask(void *arg) {
     if(secondary && dualRetire.load()){
       heap_caps_free(context);dualRetired.store(true);vTaskDelete(nullptr);return;
     }
+    // Give IDLE0 a scheduled window during long LAN transfers. Primary stays live.
+    if(secondary && LanDiagnostics::exporting.load())vTaskDelay(pdMS_TO_TICKS(12));
     WorkSnapshot snapshot;
     portENTER_CRITICAL(&miningMux);
     snapshot=sharedWork;
@@ -1085,12 +1090,16 @@ bool newJob(cJSON *p) {
   visitWork.bits=finishStratumHeader(h,branch);
   setTarget(nextDiff);jobDiff=nextDiff;
   trial.job(readMinerSnapshot().hashes,target);
+  const unsigned previousObserved=suggestion.observed;
+  const double previousApplied=suggestion.applied;
   suggestion.onJob(jobDiff);
   job=id;jobTime=tm;
   lastJobAt=millis();
   publishMiningWork(h,target);
   const uint32_t generation=activeGeneration();
   if(!submitJobs.put(generation,id.c_str(),extra2.c_str(),tm.c_str(),jobDiff,cJSON_IsTrue(cJSON_GetArrayItem(p,8)),h,target))return jobValidationFailed(18);
+  if(suggestion.sent && (previousObserved!=suggestion.observed || previousApplied!=jobDiff))
+    LanDiagnostics::recordEvent(LanDiagnostics::EV_DIFF_JOB,DiffTrial::id,generation,suggestion.reply,jobDiff,255,suggestion.observed);
   LanDiagnostics::recordJobProof(generation,h,target);
   LanDiagnostics::recordEvent(LanDiagnostics::EV_NOTIFY,0,generation,shareQueue?uxQueueMessagesWaiting(shareQueue):0,jobDiff,255,cJSON_IsTrue(cJSON_GetArrayItem(p,8))?1:0,visitWork.bits,usesHooTarget(poolProfile())?208:224);
   SerialTrace::event("JOB\tgen=%lu\tjob=%s\twireDiff=%.9g\tntime=%s",
@@ -1139,6 +1148,7 @@ static void countStale(const ShareCandidate &c){
 }
 void publishLanSnapshot();
 void drop(const char *reason) {
+  const bool onlineBeforeDrop=online;
   if(online){
     uint8_t detail=LanDiagnostics::DISC_OTHER;
     if(!strcmp(reason,"Stratum silent after share ACK timeout")){++disconnectAckSilent;detail=LanDiagnostics::DISC_ACK_SILENT;}
@@ -1198,6 +1208,8 @@ void drop(const char *reason) {
   // Do NOT zero the hashrate meter on a network event. Its real-hash
   // 30s window naturally decays while the mining worker is paused.
   trial.stop(readMinerSnapshot().hashes);
+  repeatFoztorDiff=onlineBeforeDrop && poolProfile()==1 && suggestion.reply==1 &&
+      suggestion.observed==1 && !strcmp(reason,"Pool reconnect");
   suggestion=DiffTrial{};lastJobAt=0;
   visitWork.bits=0;nextDiff=jobDiff=0;line="";extra1="";extra2="";
   retryAt=millis()+5000;note(reason);
@@ -1492,7 +1504,11 @@ static void pollMiningSettings(){
 static void pollDiffTrial(){
   const unsigned before=suggestion.reply;suggestion.tick(millis());
   if(before!=suggestion.reply)LanDiagnostics::recordEvent(LanDiagnostics::EV_SUGGEST,DiffTrial::id,activeGeneration(),0,0.168,255,suggestion.reply);
-  const uint32_t wanted=LanDiagnostics::suggestFor.exchange(0);
+  uint32_t wanted=LanDiagnostics::suggestFor.exchange(0);
+  if(repeatFoztorDiff && online && authorized && active){
+    repeatFoztorDiff=false;
+    if(!wanted && poolProfile()==1 && !sweep.running() && jobDiff>0.168)wanted=lanPoolConnections;
+  }
   if(!suggestion.allowed(poolProfile(),wanted,lanPoolConnections,online&&authorized&&active))return;
   // Numeric JSON parameter, no credentials. Never write nextDiff here.
   const char packet[]="{\"id\":2000000000,\"method\":\"mining.suggest_difficulty\",\"params\":[0.168]}\n";
@@ -1505,7 +1521,7 @@ static void pollDiffTrial(){
 }
 void runPool() {
   if(WiFi.status()!=WL_CONNECTED) {
-    if(online)drop("WiFi lost");
+    if(online)drop("WiFi lost");else pool.stop();
     note("Connecting WiFi");return;
   }
   if(online&&poolRoute.due(millis())&&(pendingCount==0||millis()-poolRoute.selectedAt>=poolRoute.RETURN_MS+10000U)){
@@ -1517,7 +1533,13 @@ void runPool() {
       retryAt=millis()+30000U;note("Unverified pool endpoint");return;
     }
     const bool directProbe=!verifiedPoolEstimate()||!pacingAuto||edisonRxProbe.preferDirect;
-    if(!pool.connect(poolRoute.route?reserveHost:poolHost.c_str(),poolRoute.route?reservePort:poolPort,2500,directProbe)) {drop("Pool unreachable");return;}
+    uint32_t elapsed=0;int error=0;
+    const int result=pool.pollConnect(poolRoute.route?reserveHost:poolHost.c_str(),poolRoute.route?reservePort:poolPort,directProbe,elapsed,error);
+    if(!result)return;
+    if(result<0){
+      LanDiagnostics::recordEvent(result==-1?LanDiagnostics::EV_DNS_FAIL:LanDiagnostics::EV_CONNECT_FAIL,0,0,elapsed,0,255,uint8_t(-result),uint32_t(error),poolPort);
+      drop("Pool unreachable");return;
+    }
     online=true;rejectGuard.reset();++lanPoolConnections;routeFirstAckAt=0;lastRx=millis();sessionConnectedAt=lastRx;jobWaitAt=lastRx;note("Subscribing");
     rxSessionBytes=rxSessionFrames=0;lastRxByteAt=lastRxFrameAt=0;
     rxSessionAckFrames=rxSessionNotifyFrames=rxSessionDiffFrames=txSessionSubmitFrames=0;rxSessionLastKind=0;
@@ -1525,8 +1547,9 @@ void runPool() {
     LanDiagnostics::recordEvent(LanDiagnostics::EV_CONNECT,0,0,lanPoolConnections,0,255,pool.direct()?1:0,submitMinGapMs,verifiedPoolEstimate()?(pacingAuto?autoPace.window:2U):1U);
     SerialTrace::event("CONNECT\tworker=%s\thost=%s\tport=%u",activeWorker().c_str(),poolRoute.route?reserveHost:poolHost.c_str(),(unsigned)(poolRoute.route?reservePort:poolPort));
     sessionGuard.connected();
-    keepaliveEnabled=pool.enableKeepalive();
-    LanDiagnostics::recordEvent(LanDiagnostics::EV_KEEPALIVE,0,0,45,0,255,keepaliveEnabled?1:0,15,4);
+    const int probes=poolProfile()==3?6:4;
+    keepaliveEnabled=pool.enableKeepalive(probes);
+    LanDiagnostics::recordEvent(LanDiagnostics::EV_KEEPALIVE,0,0,45,0,255,keepaliveEnabled?1:0,15,probes);
     if(!request(1,"mining.subscribe",{"PEPEW-Clock/" FW_VERSION}))drop("Stratum subscribe TX failed");return;
   }
   // A connected TCP socket may remain half-open with no Stratum handshake/job.
@@ -1655,7 +1678,7 @@ static bool guardActive(){
   return verifiedPoolEstimate()&&pacingAuto&&!autoPace.recovering&&sessionGuard.cautious(rxSessionAckFrames+rxSessionNotifyFrames);
 }
 static uint8_t effectiveWindow(){
-  if(!verifiedPoolEstimate()||guardActive())return 1;
+  if(!verifiedPoolEstimate()||guardActive()||(pacingAuto&&sessionGuard.probe()))return 1;
   return pacingAuto?autoPace.window:2U;
 }
 void flushFoundShares() {
@@ -1672,10 +1695,11 @@ void flushFoundShares() {
   const uint8_t window=effectiveWindow();
   // Do not refill an expired slot during the short final grace period.
   if(guardActive() && rxSessionAckFrames+rxSessionNotifyFrames==10 &&
-     consecutiveReplyTimeouts && now-lastRx>=6000U && now-lastRx<10000U)return;
+     consecutiveReplyTimeouts && now-lastRx>=6000U && now-lastRx<sessionGuard.grace())return;
   if(pendingCount>=window || pool.available())return;
   if(!pool.connected()){drop("Pool reconnect");return;}
-  if(lastSubmitAt && now-lastSubmitAt<submitMinGapMs)return;
+  const uint32_t actualGap=verifiedPoolEstimate()&&pacingAuto&&sessionGuard.probe()?std::max<uint32_t>(submitMinGapMs,1600U):submitMinGapMs;
+  if(lastSubmitAt && now-lastSubmitAt<actualGap)return;
   // AUTO does not let a single deferred expiry block all other slots.
   if(!pacingAuto)for(const auto &slot:outstanding)if(slot.id && now-slot.sentAt>9000U)return;
   ShareCandidate candidate;int examined=0;
@@ -1915,7 +1939,7 @@ void publishLanSnapshot() {
   s.accepted_wire_diff_sum=acceptedWireDiffSum;s.rejected_wire_diff_sum=rejectedWireDiffSum;
   s.stale=staleCandidates;s.queue_dropped=m.queueDropped;s.queue_depth=shareQueue?uxQueueMessagesWaiting(shareQueue):0;
   s.ack_timeouts=shareReplyTimeouts;s.unmatched_acks=unmatchedAcks;s.abandoned=discardedInflight;s.inflight=pendingCount;
-  s.ack_count=shareAckCount;s.ack_latency_sum_ms=totalAckLagMs;s.wire_diff=jobDiff;s.gap_ms=submitMinGapMs;s.fast=pacingFast;s.auto_pace=pacingAuto;
+  s.ack_count=shareAckCount;s.ack_latency_sum_ms=totalAckLagMs;s.wire_diff=jobDiff;s.gap_ms=verifiedPoolEstimate()&&pacingAuto&&sessionGuard.probe()?std::max<uint32_t>(submitMinGapMs,1600U):submitMinGapMs;s.fast=pacingFast;s.auto_pace=pacingAuto;
   s.cpu_mhz=ESP.getCpuFreqMHz();s.rssi_dbm=WiFi.status()==WL_CONNECTED?WiFi.RSSI():0;
   s.heap_free=ESP.getFreeHeap();s.heap_min=ESP.getMinFreeHeap();s.psram_free=ESP.getFreePsram();s.max_alloc=ESP.getMaxAllocHeap();
   s.reconnects=lanPoolConnections?lanPoolConnections-1:0;s.wifi_reconnects=lanWifiConnections?lanWifiConnections-1:0;
@@ -2145,6 +2169,7 @@ void setup() {
   if(!configure) paintDisplay(true);
 }
 void loop() {
+  pool.reapCancelled();
   pollSerialConsole();
   logWifiTransition();
   static uint32_t pressed=0;static bool setupTriggered=false;

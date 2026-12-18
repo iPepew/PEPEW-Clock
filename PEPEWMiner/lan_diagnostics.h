@@ -32,6 +32,7 @@
 
 namespace LanDiagnostics {
 enum Mode : uint8_t { OFF=0, ECO=1, NORMAL=2, DEBUG=3, TRACE=4 };
+static std::atomic<bool> exporting{false};
 static std::atomic<uint32_t> suggestFor{0};
 static std::atomic<uint8_t> sweepCommand{0},sweepState{0};
 static QueueHandle_t sweepReports=nullptr;
@@ -79,7 +80,7 @@ struct Snapshot {
 static QueueHandle_t snapshots=nullptr;
 static SemaphoreHandle_t historyLock=nullptr;
 static PepewHistory<Snapshot> history;
-enum EventKind : uint8_t {EV_CONNECT=1,EV_NOTIFY,EV_SUBMIT,EV_ACK,EV_TIMEOUT,EV_LATE_ACK,EV_UNMATCHED_ACK,EV_DISCONNECT,EV_TX_LOST,EV_RX_FRAME,EV_TX_FRAME,EV_RX_STATE,EV_PACE,EV_LOOP_SLOW,EV_TCP_STATE,EV_TCP_ERROR,EV_POOL_SWITCH,EV_POOL_FIRST_ACK,EV_REJECT_GUARD,EV_SESSION_RX,EV_SESSION_AGE,EV_SESSION_FLOW,EV_KEEPALIVE,EV_FLOW_CHECK,EV_RX_IDLE,EV_ACK_GUARD,EV_SUGGEST,EV_DIFFICULTY,EV_EXTRA,EV_TARGET_UNKNOWN,EV_PARSE_FAILURE,EV_VISIT_END,EV_STALE,EV_SUBSCRIPTION,EV_AUTHORIZATION};
+enum EventKind : uint8_t {EV_CONNECT=1,EV_NOTIFY,EV_SUBMIT,EV_ACK,EV_TIMEOUT,EV_LATE_ACK,EV_UNMATCHED_ACK,EV_DISCONNECT,EV_TX_LOST,EV_RX_FRAME,EV_TX_FRAME,EV_RX_STATE,EV_PACE,EV_LOOP_SLOW,EV_TCP_STATE,EV_TCP_ERROR,EV_POOL_SWITCH,EV_POOL_FIRST_ACK,EV_REJECT_GUARD,EV_SESSION_RX,EV_SESSION_AGE,EV_SESSION_FLOW,EV_KEEPALIVE,EV_FLOW_CHECK,EV_RX_IDLE,EV_ACK_GUARD,EV_SUGGEST,EV_DIFFICULTY,EV_EXTRA,EV_TARGET_UNKNOWN,EV_PARSE_FAILURE,EV_VISIT_END,EV_STALE,EV_SUBSCRIPTION,EV_AUTHORIZATION,EV_DNS_FAIL,EV_CONNECT_FAIL,EV_DIFF_JOB};
 enum DisconnectKind : uint8_t {DISC_OTHER=0,DISC_ACK_SILENT,DISC_ACK_STALL,DISC_TCP,DISC_HANDSHAKE,DISC_WIFI,DISC_SETUP,DISC_OTA,DISC_RESET,DISC_PROTOCOL,DISC_LOW_DIFF,DISC_IDLE,DISC_SETTINGS,DISC_OTHER_REJECT};
 struct StratumEvent {
   uint64_t uptime_ms;
@@ -501,7 +502,7 @@ inline void serveHome() {
   html+=F("</dd></dl><small id='live-status' role='status'>Snapshot</small><div class='action-stack'><a class='action-button' href='#diagnostics'>Download Logs</a></div><script src='/panel.js' defer></script>");
   html+=F("<details><summary>Mining diagnostics</summary><dl><dt>Server</dt><dd id='pool-server'>--</dd><dt>Rate source</dt><dd id='rate-source'>Waiting for snapshot</dd><dt>Connection</dt><dd id='conn'>--</dd><dt>Jobs / last job</dt><dd id='jobs'>--</dd><dt>Candidates / submitted / pending</dt><dd id='flow'>--</dd><dt>Stale / timeouts</dt><dd id='loss'>--</dd><dt>Disconnects / last cause</dt><dd id='drops'>--</dd><dt>Expected candidates (visit)</dt><dd id='exposure'>--</dd><dt>Difficulty request</dt><dd id='suggest'>--</dd><dt>Last reject category</dt><dd id='reject-kind'>--</dd><dt>Share difficulty</dt><dd id='wire-diff'>--</dd><dt>Mean time per candidate (model)</dt><dd id='mean-time'>--</dd><dt>Network difficulty</dt><dd id='net-diff'>--</dd><dt>Accepted responses</dt><dd id='accept-ratio'>--</dd><dt>Last accepted</dt><dd id='last-accept'>--</dd><dt>Last reject code</dt><dd id='last-error'>--</dd><dt>Time on this pool</dt><dd id='pool-age'>--</dd></dl><small>Shares count Stratum responses. Pool credit requires confirmation on the worker dashboard.</small>");
   html+=F("<form id='trial' hidden method='post' action='/trial'><input type='hidden' name='csrf' value='");html+=csrf;
-  html+=F("'><input id='trial-session' type='hidden' name='session'><label><input required name='confirm' value='yes' type='checkbox'> Operator confirms mining.suggest_difficulty support</label><small>One request this connection. The server may ignore it or disconnect.</small><button class='action-button'>Request difficulty 0.168 once</button></form></details>");
+  html+=F("'><input id='trial-session' type='hidden' name='session'><label><input required name='confirm' value='yes' type='checkbox'> Operator confirms mining.suggest_difficulty support</label><small>One request per connection. Foztor retries after a reconnect only if the previous request was accepted and applied. The server may ignore it or disconnect.</small><button class='action-button'>Request difficulty 0.168</button></form></details>");
   html+=F("<details><summary>Pool compatibility test</summary>");
   PepewPoolSweepReport report={};if(sweepReports)xQueuePeek(sweepReports,&report,0);
   if(report.state==PepewPoolSweep::RUNNING){html+=F("<p>Testing ");html+=pepewPoolLabel(report.index);html+=F(". Refresh for progress.</p><form method='post' action='/pool-sweep'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'><button name='action' value='stop'>Stop test &amp; restore settings</button></form>");}
@@ -725,7 +726,7 @@ inline void sendSnapshot(WebServer &server,bool download) {
 }
 
 inline const char *eventName(uint8_t kind){
-  switch(kind){case EV_SUBSCRIPTION:return "SUBSCRIPTION";case EV_AUTHORIZATION:return "AUTHORIZATION";case EV_STALE:return "STALE";case EV_PARSE_FAILURE:return "PARSE_FAILURE";case EV_VISIT_END:return "VISIT_END";case EV_SUGGEST:return "SUGGEST";case EV_DIFFICULTY:return "DIFFICULTY";case EV_EXTRA:return "EXTRA";case EV_TARGET_UNKNOWN:return "TARGET_UNKNOWN";case EV_CONNECT:return "CONNECT";case EV_NOTIFY:return "NOTIFY";case EV_SUBMIT:return "SUBMIT";case EV_ACK:return "ACK";case EV_TIMEOUT:return "TIMEOUT";case EV_LATE_ACK:return "LATE_ACK";case EV_UNMATCHED_ACK:return "UNMATCHED_ACK";case EV_DISCONNECT:return "DISCONNECT";case EV_TX_LOST:return "TX_LOST";case EV_RX_FRAME:return "RX_FRAME";case EV_TX_FRAME:return "TX_FRAME";case EV_RX_STATE:return "RX_STATE";case EV_PACE:return "PACE";case EV_LOOP_SLOW:return "LOOP_SLOW";case EV_TCP_STATE:return "TCP_STATE";case EV_TCP_ERROR:return "TCP_ERROR";case EV_POOL_SWITCH:return "POOL_SWITCH";case EV_POOL_FIRST_ACK:return "POOL_FIRST_ACK";case EV_REJECT_GUARD:return "REJECT_GUARD";case EV_SESSION_RX:return "SESSION_RX";case EV_SESSION_AGE:return "SESSION_AGE";case EV_KEEPALIVE:return "KEEPALIVE";case EV_FLOW_CHECK:return "FLOW_CHECK";case EV_RX_IDLE:return "RX_IDLE";case EV_ACK_GUARD:return "ACK_GUARD";case EV_SESSION_FLOW:return "SESSION_FLOW";default:return "UNKNOWN";}
+  switch(kind){case EV_DNS_FAIL:return "DNS_FAIL";case EV_CONNECT_FAIL:return "CONNECT_FAIL";case EV_DIFF_JOB:return "DIFF_JOB";case EV_SUBSCRIPTION:return "SUBSCRIPTION";case EV_AUTHORIZATION:return "AUTHORIZATION";case EV_STALE:return "STALE";case EV_PARSE_FAILURE:return "PARSE_FAILURE";case EV_VISIT_END:return "VISIT_END";case EV_SUGGEST:return "SUGGEST";case EV_DIFFICULTY:return "DIFFICULTY";case EV_EXTRA:return "EXTRA";case EV_TARGET_UNKNOWN:return "TARGET_UNKNOWN";case EV_CONNECT:return "CONNECT";case EV_NOTIFY:return "NOTIFY";case EV_SUBMIT:return "SUBMIT";case EV_ACK:return "ACK";case EV_TIMEOUT:return "TIMEOUT";case EV_LATE_ACK:return "LATE_ACK";case EV_UNMATCHED_ACK:return "UNMATCHED_ACK";case EV_DISCONNECT:return "DISCONNECT";case EV_TX_LOST:return "TX_LOST";case EV_RX_FRAME:return "RX_FRAME";case EV_TX_FRAME:return "TX_FRAME";case EV_RX_STATE:return "RX_STATE";case EV_PACE:return "PACE";case EV_LOOP_SLOW:return "LOOP_SLOW";case EV_TCP_STATE:return "TCP_STATE";case EV_TCP_ERROR:return "TCP_ERROR";case EV_POOL_SWITCH:return "POOL_SWITCH";case EV_POOL_FIRST_ACK:return "POOL_FIRST_ACK";case EV_REJECT_GUARD:return "REJECT_GUARD";case EV_SESSION_RX:return "SESSION_RX";case EV_SESSION_AGE:return "SESSION_AGE";case EV_KEEPALIVE:return "KEEPALIVE";case EV_FLOW_CHECK:return "FLOW_CHECK";case EV_RX_IDLE:return "RX_IDLE";case EV_ACK_GUARD:return "ACK_GUARD";case EV_SESSION_FLOW:return "SESSION_FLOW";default:return "UNKNOWN";}
 }
 // Nonblocking socket writes, not NetworkClient::write retry loops. A hard
 // deadline and idle deadline cover every chunk, including response headers.
@@ -768,6 +769,7 @@ inline void serveUnifiedLog(){
   const bool hp=history.pin(hr),ep=stratumEvents.pin(er),cp=criticalEvents.pin(cr),tp=wireTrace.pin(tr);
   const size_t hc=history.capacity(),ec=stratumEvents.capacity(),tc=wireTrace.capacity(),cc=criticalEvents.capacity();
   xSemaphoreGive(historyLock);
+  exporting.store(true);
   ++exportsStarted;markExport(1,0,0);
   LogWriter out(management->client().fd());size_t used=0;uint32_t rows=0,hs=0,es=0;
   const char *headers=plain?
@@ -781,7 +783,7 @@ inline void serveUnifiedLog(){
     if(!ok||n+1>BATCH)return false;
     if(used+n+1>BATCH&&!flush())return false;
     memcpy(batch+used,p,n);used+=n;batch[used++]='\n';++rows;
-    if((rows&15U)==0)vTaskDelay(1);
+    if((rows&7U)==0)vTaskDelay(2);
     return true;
   };
   auto addSnapshot=[&](const Snapshot &s,const char *type){
@@ -833,6 +835,7 @@ inline void serveUnifiedLog(){
   ok=ok&&n>0&&size_t(n)<RECORD&&append(record,n)&&flush()&&out.finish();
   if(ok)++exportsCompleted;else ++exportsAborted;
   markExport(ok?3:4,rows,out.bytes);
+  exporting.store(false);
   heap_caps_free(mem);management->client().stop();
 }
 inline void reviewClearHistory(){
