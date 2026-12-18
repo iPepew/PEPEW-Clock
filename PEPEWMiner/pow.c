@@ -329,6 +329,9 @@ void pow_context_nonce(pow_context *ctx,uint32_t nonce,uint8_t digest[32]) {
 void pow_nonce(uint32_t nonce, uint8_t digest[32]) {
     pow_context_nonce(&default_context,nonce,digest);
 }
+void pow_context_nonce_reference(pow_context *ctx,uint32_t nonce,uint8_t digest[32]) {
+    pow_nonce_impl(ctx,nonce,digest,NULL,NULL,1);
+}
 void pow_nonce_reference(uint32_t nonce, uint8_t digest[32]) {
     pow_nonce_impl(&default_context,nonce, digest, NULL, NULL, 1);
 }
