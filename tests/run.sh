@@ -85,3 +85,5 @@ c++ -std=c++11 -Wall -Wextra -Werror "$root/tests/test_trace178.cpp" -o trace178
 c++ -std=c++11 -Wall -Wextra -Werror "$root/tests/test_visit178.cpp" -o visit178
 ./visit178
 python3 "$root/tests/test_vectors178.py" "$build/replay177"
+c++ -std=c++11 -Wall -Wextra -Werror "$root/tests/test_sweep178.cpp" -o sweep178
+./sweep178

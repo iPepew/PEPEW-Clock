@@ -132,7 +132,7 @@ uint32_t retryAt=0, lastRx=0, sessionConnectedAt=0;
 // missing ACK does not block all useful work. Reconnect only after three
 // consecutive ACK timeouts; ordinary server replies normally arrive < 5s.
 // Mining still continues independently while the network session is active.
-struct OutstandingShare { uint32_t id; uint32_t sentAt; double wireDiff; uint8_t core; };
+struct OutstandingShare { uint32_t id; uint32_t sentAt; double wireDiff; uint8_t core; uint32_t generation,trace; };
 static const uint8_t MAX_OUTSTANDING_SHARES = PepewAutoPace::MAX_WINDOW;
 static PepewAutoPace autoPace;
 static PepewRxProbe edisonRxProbe;
@@ -207,7 +207,7 @@ static uint64_t previousCoreHashes[2]={0,0};
 static uint32_t previousCoreSample=0;
 static uint64_t workerHashes=0,workerVisitHashes=0;
 static double workerVisitExposure=0;
-static uint32_t workerVisitFound=0,visitStale=0;
+static uint32_t workerVisitFound=0,visitStale=0,workerTrace=0;
 static std::atomic<uint32_t> queuePublishers{0};
 static uint32_t workerLastHashAt=0, workerFound=0, workerQueueDropped=0;
 static uint32_t workerMatrixMs=0, workerMatrixCount=0;
@@ -309,10 +309,12 @@ void miningTask(void *arg) {
     const bool same=sharedWork.enabled&&snapshot.visit==sharedWork.visit&&snapshot.session==sharedWork.session;
     if(same){++workerVisitHashes;workerVisitExposure+=snapshot.probability;}
     const bool publish=found&&same&&shareQueue;
+    const uint32_t traceId=publish?++workerTrace:0;
     if(publish){++workerFound;++workerVisitFound;++workerCoreFound[secondary?0:1];++routeFound[workRoute];queuePublishers.fetch_add(1);}
     portEXIT_CRITICAL(&miningMux);
     if(publish) {
-      ShareCandidate candidate={seenGeneration,nonceToHash,now,(uint8_t)(secondary?0:1),workRoute,snapshot.visit,snapshot.session};
+      ShareCandidate candidate={seenGeneration,nonceToHash,now,(uint8_t)(secondary?0:1),workRoute,snapshot.visit,snapshot.session,traceId,{}};
+      memcpy(candidate.digest,digest,32);
       if(xQueueSend(shareQueue,&candidate,0)!=pdTRUE) {
         portENTER_CRITICAL(&miningMux);workerQueueDropped++;portEXIT_CRITICAL(&miningMux);
       }
@@ -799,6 +801,69 @@ String setupRandomPassword() {
   static const char alphabet[]="ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
   String out;out.reserve(12);while(out.length()<12){uint8_t v=(uint8_t)esp_random();const unsigned n=sizeof(alphabet)-1;if(v<256-(256%n))out+=alphabet[v%n];}return out;
 }
+// Compatibility runs are in-memory only: reboot or OTA restores NVS.
+static PepewPoolSweep sweep;
+static PepewPoolSweepReport sweepReport;
+static PepewMiningConfig sweepOriginal={};
+static void publishSweepState(){
+  sweepReport.state=sweep.state;sweepReport.index=sweep.index;
+  sweepReport.remaining_s=sweep.remaining(millis());
+  LanDiagnostics::publishSweep(sweepReport);
+}
+static void captureSweepRow(){
+  if(!sweep.running())return;
+  auto &r=sweepReport.rows[sweep.index];
+  r.profile=sweep.index;r.finished=1;r.duration_s=(millis()-sweep.began)/1000U;
+  r.accepted=visit.acceptedSince(accepted);r.rejected=visit.rejectedSince(rejected);
+  r.jobs=trial.jobs;r.sent=submittedShares-trial.firstSent;r.stale=visitStale;
+  r.timeouts=shareReplyTimeouts-trial.firstTimeout;r.drops=trial.drops;r.difficulty=jobDiff;
+  portENTER_CRITICAL(&miningMux);r.hashes=workerVisitHashes;r.found=workerVisitFound;r.exposure=workerVisitExposure;portEXIT_CRITICAL(&miningMux);
+}
+static void applySweepPool(){
+  PepewMiningConfig test=sweepOriginal;
+  const auto &p=PEPEW_POOLS[sweep.index];
+  strcpy(test.host,p.host);test.port=p.port;strcpy(test.password,p.password);
+  strcpy(test.worker,strcmp(sweepOriginal.worker,"esp32-test178")?"esp32-test178":"esp32-test178b");
+  switchMiningConfig(test);
+  // Prevent normal global ID from hiding the separate test worker on Edison.
+  stratumWorker=worker+"-v" FW_VERSION;
+  poolRoute.enabled=false;
+  publishSweepState();
+}
+static void cancelSweep(){
+  LanDiagnostics::sweepCommand.store(0);
+  if(!sweep.running())return;
+  captureSweepRow();sweep.cancel();
+  switchMiningConfig(sweepOriginal);
+  memset(&sweepOriginal,0,sizeof(sweepOriginal));
+  publishSweepState();
+}
+static void pollPoolSweep(){
+  const uint8_t request=LanDiagnostics::sweepCommand.exchange(0);
+  if(request==2){cancelSweep();return;}
+  if(request==1&&!sweep.running()&&!otaTransferRequested&&!configure){
+    sweepOriginal={};sweepOriginal.magic=PEPEW_CONFIG_MAGIC;sweepOriginal.port=poolPort;
+    wallet.toCharArray(sweepOriginal.wallet,sizeof sweepOriginal.wallet);
+    worker.toCharArray(sweepOriginal.worker,sizeof sweepOriginal.worker);
+    poolHost.toCharArray(sweepOriginal.host,sizeof sweepOriginal.host);
+    poolPassword.toCharArray(sweepOriginal.password,sizeof sweepOriginal.password);
+    if(!pepewMiningConfigValid(sweepOriginal)||LanDiagnostics::currentMode()==LanDiagnostics::OFF){
+      memset(&sweepOriginal,0,sizeof(sweepOriginal));return;
+    }
+    sweepReport=PepewPoolSweepReport{};sweep.start(millis());applySweepPool();return;
+  }
+  if(sweep.due(millis())){
+    captureSweepRow();
+    if(sweep.advance(millis()))applySweepPool();
+    else {
+      switchMiningConfig(sweepOriginal);
+      memset(&sweepOriginal,0,sizeof(sweepOriginal));publishSweepState();
+    }
+  }else if(sweep.running()){
+    static uint32_t previous=0;
+    if(millis()-previous>=1000U){previous=millis();publishSweepState();}
+  }
+}
 static void cancelQueuedSettings();
 void startSetup() {
   if(configure) return;
@@ -1025,7 +1090,8 @@ bool newJob(cJSON *p) {
   lastJobAt=millis();
   publishMiningWork(h,target);
   const uint32_t generation=activeGeneration();
-  if(!submitJobs.put(generation,id.c_str(),extra2.c_str(),tm.c_str(),jobDiff,cJSON_IsTrue(cJSON_GetArrayItem(p,8))))return jobValidationFailed(18);
+  if(!submitJobs.put(generation,id.c_str(),extra2.c_str(),tm.c_str(),jobDiff,cJSON_IsTrue(cJSON_GetArrayItem(p,8)),h,target))return jobValidationFailed(18);
+  LanDiagnostics::recordJobProof(generation,h,target);
   LanDiagnostics::recordEvent(LanDiagnostics::EV_NOTIFY,0,generation,shareQueue?uxQueueMessagesWaiting(shareQueue):0,jobDiff,255,cJSON_IsTrue(cJSON_GetArrayItem(p,8))?1:0,visitWork.bits,usesHooTarget(poolProfile())?208:224);
   SerialTrace::event("JOB\tgen=%lu\tjob=%s\twireDiff=%.9g\tntime=%s",
      (unsigned long)generation,job.c_str(),jobDiff,jobTime.c_str());
@@ -1069,7 +1135,7 @@ static void countStale(const ShareCandidate &c){
   const auto why=pepewSameVisitSession(c,visit.number,lanPoolConnections)?submitJobs.reason(c.generation):STALE_SESSION;
   ++staleReasons[why];
   if(c.visit==visit.number)++visitStale;
-  LanDiagnostics::recordEvent(LanDiagnostics::EV_STALE,0,c.generation,millis()-c.foundAt,0,c.core,why,c.visit,c.session);
+  LanDiagnostics::recordEvent(LanDiagnostics::EV_STALE,0,c.generation,millis()-c.foundAt,0,c.core,why,c.visit,c.session,c.trace);
 }
 void publishLanSnapshot();
 void drop(const char *reason) {
@@ -1086,6 +1152,7 @@ void drop(const char *reason) {
     else if(!strcmp(reason,"OTA firmware transfer"))detail=LanDiagnostics::DISC_OTA;
     else if(!strcmp(reason,"Factory Reset"))detail=LanDiagnostics::DISC_RESET;
     else if(!strcmp(reason,"Stratum low difficulty quarantine"))detail=LanDiagnostics::DISC_LOW_DIFF;
+    else if(!strcmp(reason,"Stratum rejection quarantine"))detail=LanDiagnostics::DISC_OTHER_REJECT;
     else if(strstr(reason,"JSON")||strstr(reason,"difficulty")||strstr(reason,"subscribe")||strstr(reason,"authorize")||strstr(reason,"subscription"))detail=LanDiagnostics::DISC_PROTOCOL;
     if(detail!=LanDiagnostics::DISC_SETTINGS){
       ++trial.drops;trial.disconnect=detail;
@@ -1110,7 +1177,7 @@ void drop(const char *reason) {
     (unsigned)(shareQueue?uxQueueMessagesWaiting(shareQueue):0U),
     (unsigned long)(lastRxByteAt?millis()-lastRxByteAt:0U),
     (unsigned long)(lastRxFrameAt?millis()-lastRxFrameAt:0U));
-  const bool incompatible=!strcmp(reason,"Stratum low difficulty quarantine");
+  const bool incompatible=!strcmp(reason,"Stratum low difficulty quarantine")||!strcmp(reason,"Stratum rejection quarantine");
   // Disable new publications first. A producer which already reserved a
   // queue write may complete it; wait only for that short nonblocking write,
   // never for a hashing/matrix operation. Tagged late entries are safe even
@@ -1183,10 +1250,10 @@ int findOutstanding(uint32_t id) {
     if(outstanding[i].id==id) return i;
   return -1;
 }
-bool addOutstanding(uint32_t id,uint32_t now,double wireDiff,uint8_t core) {
+bool addOutstanding(uint32_t id,uint32_t now,double wireDiff,uint8_t core,uint32_t generation,uint32_t trace) {
   for(auto &slot:outstanding) {
     if(slot.id==0) {
-      slot.id=id;slot.sentAt=now;slot.wireDiff=wireDiff;slot.core=core;pendingCount++;return true;
+      slot.id=id;slot.sentAt=now;slot.wireDiff=wireDiff;slot.core=core;slot.generation=generation;slot.trace=trace;pendingCount++;return true;
     }
   }
   return false;
@@ -1199,12 +1266,14 @@ void clearOutstanding(int i) {
 }
 static bool checkRejectGuard(bool positive,PepewReject rejection){
   if(positive)rejectCooldownMs=0;
-  const uint8_t streak=rejectGuard.outcome(!positive&&(rejection==POOL_REJECT_LOW_DIFF || (usesHooTarget(poolProfile()) && rejection==POOL_REJECT_OTHER && visitWork.code==25)));
-  if(streak==3){SerialTrace::event("LOW_DIFF_WARNING\tstreak=3");LanDiagnostics::recordEvent(LanDiagnostics::EV_REJECT_GUARD,0,activeGeneration(),streak,jobDiff,255,1);}
+  const bool low=rejection==POOL_REJECT_LOW_DIFF;
+  const bool ambiguous=usesHooTarget(poolProfile())&&rejection==POOL_REJECT_OTHER&&visitWork.code==25;
+  const uint8_t streak=rejectGuard.outcome(!positive&&(low||ambiguous));
+  if(streak==3){SerialTrace::event("REJECTION_WARNING\tstreak=3");LanDiagnostics::recordEvent(LanDiagnostics::EV_REJECT_GUARD,0,activeGeneration(),streak,jobDiff,255,1,visitWork.code,uint8_t(rejection));}
   if(streak>=5){
-    SerialTrace::event("LOW_DIFF_QUARANTINE\tstreak=%u",(unsigned)streak);
-    LanDiagnostics::recordEvent(LanDiagnostics::EV_REJECT_GUARD,0,activeGeneration(),streak,jobDiff,255,2);
-    drop("Stratum low difficulty quarantine");return true;
+    SerialTrace::event("REJECTION_QUARANTINE\tstreak=%u",(unsigned)streak);
+    LanDiagnostics::recordEvent(LanDiagnostics::EV_REJECT_GUARD,0,activeGeneration(),streak,jobDiff,255,2,visitWork.code,uint8_t(rejection));
+    drop(low?"Stratum low difficulty quarantine":"Stratum rejection quarantine");return true;
   }
   return false;
 }
@@ -1280,13 +1349,15 @@ void message(cJSON *root) {
     extra1=item(res,1);double n=cJSON_GetNumberValue(cJSON_GetArrayItem(res,2));
     uint8_t tmp[32];
     if(!ok||extra1.length()>64||!decode(extra1,tmp,extra1.length()/2)||
-       !(n>=1&&n<=16&&n==floor(n))) {drop("Subscribe failed");return;}
+       !(n>=1&&n<=16&&n==floor(n))) {LanDiagnostics::recordEvent(LanDiagnostics::EV_SUBSCRIPTION,1,activeGeneration(),ackErrorCode(err),0,255,0,extra1.length(),ackWireShape(res,err));drop("Subscribe failed");return;}
     extra2="";for(int i=0;i<(int)n;i++)extra2+="00";
     subscribed=true;
+    LanDiagnostics::recordEvent(LanDiagnostics::EV_SUBSCRIPTION,1,activeGeneration(),uint32_t(extra1.length()/2),0,255,1,uint32_t(n),ackWireShape(res,err));
     if(!request(2,"mining.authorize",{activeLogin(),activePoolPassword()}))drop("Stratum authorize TX failed");
   } else if(id==2) {
     if(!subscribed || authorized) {drop("Unexpected authorize response");return;}
     authorized=ok&&cJSON_IsTrue(res);
+    LanDiagnostics::recordEvent(LanDiagnostics::EV_AUTHORIZATION,2,activeGeneration(),ackErrorCode(err),0,255,authorized?1:0,ackWireShape(res,err));
     if(!authorized) drop("Wallet rejected");
     else {authorizeMiningWork();note(active?"Mining":"Waiting for job");}
   } else if(id>=3 && id<=2000000000.0 && id==floor(id) &&
@@ -1309,7 +1380,7 @@ void message(cJSON *root) {
       outstanding[index].wireDiff,(unsigned long)accepted,(unsigned long)rejected);
     uint32_t elapsed=millis()-outstanding[index].sentAt;
     totalAckLagMs+=elapsed;shareAckCount++;ackHistogram.record(elapsed);
-    LanDiagnostics::recordEvent(LanDiagnostics::EV_ACK,(uint32_t)id,0,elapsed,outstanding[index].wireDiff,outstanding[index].core,positive?0:uint8_t(rejection)+1,ackErrorCode(err),ackWireShape(res,err));
+    LanDiagnostics::recordEvent(LanDiagnostics::EV_ACK,(uint32_t)id,outstanding[index].generation,elapsed,outstanding[index].wireDiff,outstanding[index].core,positive?0:uint8_t(rejection)+1,ackErrorCode(err),ackWireShape(res,err),outstanding[index].trace);
     SerialTrace::event("ACK_LATENCY\tid=%lu\tms=%lu",
       (unsigned long)id,(unsigned long)elapsed);
     clearOutstanding(index);consecutiveReplyTimeouts=0;lastMatchedAckAt=millis();
@@ -1347,7 +1418,7 @@ void message(cJSON *root) {
         lateRejection=rejection;++rejectReasons[rejection];visitWork.reject(ackErrorCode(err));eventDetail=uint8_t(rejection)+1;if(pacingAuto&&rejection==POOL_REJECT_RATE_LIMIT)autoPace.limited(submitMinGapMs,pacingCeilMs);
       }
       const uint32_t elapsed=millis()-late.sentAt;++shareAckCount;totalAckLagMs+=elapsed;ackHistogram.record(elapsed);
-      LanDiagnostics::recordEvent(LanDiagnostics::EV_LATE_ACK,(uint32_t)id,0,elapsed,late.wireDiff,late.core,eventDetail,ackErrorCode(err),ackWireShape(res,err));
+      LanDiagnostics::recordEvent(LanDiagnostics::EV_LATE_ACK,(uint32_t)id,late.generation,elapsed,late.wireDiff,late.core,eventDetail,ackErrorCode(err),ackWireShape(res,err),late.trace);
       SerialTrace::event("LATE_ACK\tid=%lu\tok=%u",(unsigned long)id,(unsigned)(ok&&cJSON_IsTrue(res)));checkRejectGuard(ok&&cJSON_IsTrue(res),lateRejection);return;
     }
     unmatchedAcks++;LanDiagnostics::recordEvent(LanDiagnostics::EV_UNMATCHED_ACK,(uint32_t)id,0,0,0,255,(ok&&cJSON_IsTrue(res))?0:1);
@@ -1406,6 +1477,7 @@ static void pollMiningSettings(){
   PepewMiningConfig next={};
   if(xQueueReceive(LanDiagnostics::miningConfigRequests,&next,0)!=pdTRUE)return;
 
+  if(sweep.running()){LanDiagnostics::miningConfigState.store(4);return;}
   if(!next.password[0])poolPassword.toCharArray(next.password,sizeof(next.password));
   if(!pepewMiningConfigValid(next)){LanDiagnostics::miningConfigState.store(4);return;}
   if(next.port==poolPort&&wallet==next.wallet&&worker==next.worker&&poolHost==next.host&&poolPassword==next.password){LanDiagnostics::miningConfigState.store(6);return;}
@@ -1523,8 +1595,8 @@ void runPool() {
       rxBufferedAtTimeout=buffered>0?uint32_t(buffered):0;rxPartialAtTimeout=line.length();
       LanDiagnostics::recordEvent(LanDiagnostics::EV_TCP_STATE,outstanding[i].id,activeGeneration(),pool.kernelPending(),0,255,1,pool.cached(),pool.eof()?0xffffffffU:pool.fatal());
       LanDiagnostics::recordEvent(LanDiagnostics::EV_RX_STATE,outstanding[i].id,activeGeneration(),rxBufferedAtTimeout,0,255,1,rxPartialAtTimeout,millis()-lastRx);
-      lateAcks.add(outstanding[i].id,outstanding[i].sentAt,millis(),outstanding[i].wireDiff,outstanding[i].core);
-      LanDiagnostics::recordEvent(LanDiagnostics::EV_TIMEOUT,outstanding[i].id,0,millis()-outstanding[i].sentAt,outstanding[i].wireDiff,outstanding[i].core,0);
+      lateAcks.add(outstanding[i].id,outstanding[i].sentAt,millis(),outstanding[i].wireDiff,outstanding[i].core,outstanding[i].generation,outstanding[i].trace);
+      LanDiagnostics::recordEvent(LanDiagnostics::EV_TIMEOUT,outstanding[i].id,outstanding[i].generation,millis()-outstanding[i].sentAt,outstanding[i].wireDiff,outstanding[i].core,0,0,0,outstanding[i].trace);
       SerialTrace::event("ACK_TIMEOUT\tid=%lu\tage_ms=%lu rxAgeMs=%lu pending=%u socket=%u wifiRssi=%d",
         (unsigned long)outstanding[i].id,(unsigned long)(millis()-outstanding[i].sentAt),
         (unsigned long)(millis()-lastRx),(unsigned)pendingCount,
@@ -1610,19 +1682,20 @@ void flushFoundShares() {
   while(examined++<12 && xQueueReceive(shareQueue,&candidate,0)==pdTRUE) {
     const PepewSubmitJob *original=submitJobs.find(candidate.generation);
     if(!original || candidate.route!=poolRoute.route||!pepewSameVisitSession(candidate,visit.number,lanPoolConnections)) {countStale(candidate);continue;}
+    LanDiagnostics::recordCandidateProof(candidate.generation,candidate.trace,original->header,candidate.nonce,candidate.digest,original->target);
     char hex[9];snprintf(hex,sizeof(hex),"%08lx",(unsigned long)candidate.nonce);
     uint32_t id;
     do {if(sequence>=2000000000)sequence=3;id=sequence++;}
     while(findOutstanding(id)>=0 || lateAcks.contains(id,now));
     // Full write is counted exactly once; a partial write has unknown outcome.
     if(!request(id,"mining.submit",{activeLogin(),String(original->id),String(original->extra2),String(original->ntime),hex})){
-      ++txLostCandidates;LanDiagnostics::recordEvent(LanDiagnostics::EV_TX_LOST,id,candidate.generation,millis()-candidate.foundAt,original->wireDiff,candidate.core,0);drop("Stratum submit TX failed");return;
+      ++txLostCandidates;LanDiagnostics::recordEvent(LanDiagnostics::EV_TX_LOST,id,candidate.generation,millis()-candidate.foundAt,original->wireDiff,candidate.core,0,candidate.nonce,0,candidate.trace);drop("Stratum submit TX failed");return;
     }
     ++submittedShares;++routeSubmitted[poolRoute.route];++txSessionSubmitFrames;
     const uint32_t age=millis()-candidate.foundAt;queueAgeSumMs+=age;++queueAgeCount;
     if(age>queueAgeMaxMs)queueAgeMaxMs=age;
-    if(!addOutstanding(id,millis(),original->wireDiff,candidate.core)){++discardedInflight;drop("Share ledger capacity error");return;}
-    LanDiagnostics::recordEvent(LanDiagnostics::EV_SUBMIT,id,candidate.generation,age,original->wireDiff,candidate.core,0);
+    if(!addOutstanding(id,millis(),original->wireDiff,candidate.core,candidate.generation,candidate.trace)){++discardedInflight;drop("Share ledger capacity error");return;}
+    LanDiagnostics::recordEvent(LanDiagnostics::EV_SUBMIT,id,candidate.generation,age,original->wireDiff,candidate.core,0,candidate.nonce,0,candidate.trace);
     SerialTrace::event("SUBMIT\tid=%lu\tjob=%s\tgen=%lu\tnonce=%s\twireDiff=%.12g\tqueued=%u",
        (unsigned long)id,original->id,(unsigned long)candidate.generation,
        hex,original->wireDiff,(unsigned)uxQueueMessagesWaiting(shareQueue));
@@ -2078,7 +2151,7 @@ void loop() {
   if(digitalRead(0)==LOW) {
     if(!pressed)pressed=millis();
     if(!setupTriggered && !configure && !otaTransferRequested && millis()-pressed>3000) {
-      setupTriggered=true;drop("Setup button");startSetup();
+      setupTriggered=true;cancelSweep();drop("Setup button");startSetup();
     }
     else if(!setupTriggered && configure && setupWasConfigured && millis()-pressed>3000U){
       setupTriggered=true;WiFi.softAPdisconnect(true);ESP.restart();return;
@@ -2097,6 +2170,7 @@ void loop() {
     if(webStarted)web.handleClient();delay(2);return;
   }
   if(otaTransferRequested) {
+    cancelSweep();
     LanDiagnostics::pause(true);
     if(!LanDiagnostics::isStopped()){delay(10);return;}
     if(dualRetired.exchange(false)){secondMiningTaskHandle=nullptr;}
@@ -2140,17 +2214,17 @@ void loop() {
   }
   if(LanDiagnostics::resetRequested.exchange(false)){
     if(prefs.putBool("reset_pending",true)==1){
-      drop("Factory Reset");clockOtaSuspend(true);
+      cancelSweep();drop("Factory Reset");clockOtaSuspend(true);
       if(LanDiagnostics::suspendForSetup())eraseOwnerSettings();
       ESP.restart();return;
     }
     Serial.println("Factory Reset marker write failed; no settings erased.");
   }
-  if(LanDiagnostics::setupRequested.exchange(false)){drop("Web setup");startSetup();return;}
-  pollMiningSettings();
+  if(LanDiagnostics::setupRequested.exchange(false)){cancelSweep();drop("Web setup");startSetup();return;}
+  pollMiningSettings();pollPoolSweep();
   if(WiFi.status()!=WL_CONNECTED){
     if(!wifiLostAt)wifiLostAt=millis();
-    if(millis()-wifiLostAt>=WIFI_RECOVERY_MS && ssid.length() && wallet.length()){drop("Wi-Fi recovery");startSetup();return;}
+    if(millis()-wifiLostAt>=WIFI_RECOVERY_MS && ssid.length() && wallet.length()){cancelSweep();drop("Wi-Fi recovery");startSetup();return;}
   }else wifiLostAt=0;
   if(otaTransferReady) {
     otaTransferReady=false;

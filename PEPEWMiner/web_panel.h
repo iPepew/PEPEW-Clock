@@ -39,7 +39,7 @@ async function refresh(){
   set('pool-server',s.pool_host+':'+s.pool_port);set('rate-source',model?'Experimental · current visit · unverified':s.rate_model==='edison_300s'?'Edison · 5 min estimate':'Unknown profile');
   set('wire-diff',s.wire_diff||'--');set('net-diff',s.net_diff||'--');
   const mean=s.expected_seconds;
-  const reasons=['Other','ACK silence','ACK stall','TCP closed','Handshake','Wi-Fi','Setup','OTA','Reset','Protocol','Low difficulty','Idle','Settings'];
+  const reasons=['Other','ACK silence','ACK stall','TCP closed','Handshake','Wi-Fi','Setup','OTA','Reset','Protocol','Low difficulty','Idle','Settings','Rejected shares'];
   set('conn',!s.pool_connected?'Disconnected':!s.authorized?'Authorizing':s.active?'Authorized · working':'Authorized · waiting for job');
   set('jobs',s.visit_jobs+' / '+(live?Math.floor(s.last_job_ms/1000)+' s ago':'--'));
   set('flow',[s.visit_found,s.visit_sent,s.inflight].join(' / '));

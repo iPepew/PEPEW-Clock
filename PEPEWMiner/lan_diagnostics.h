@@ -28,10 +28,17 @@
 #include "lan_owner_record.h"
 #include "pepew_timezone.h"
 #include "trace178.h"
+#include "pool_sweep178.h"
 
 namespace LanDiagnostics {
 enum Mode : uint8_t { OFF=0, ECO=1, NORMAL=2, DEBUG=3, TRACE=4 };
 static std::atomic<uint32_t> suggestFor{0};
+static std::atomic<uint8_t> sweepCommand{0},sweepState{0};
+static QueueHandle_t sweepReports=nullptr;
+inline void publishSweep(const PepewPoolSweepReport &report){
+  if(sweepReports)xQueueOverwrite(sweepReports,&report);
+  sweepState.store(report.state);
+}
 struct Snapshot {
   WorkProbe proof;
   uint32_t visit_jobs,visit_drops,visit_found,visit_sent,visit_stale,visit_timeouts,disconnect_kind,reject_kind,trial_session,suggest_reply,suggest_observed;
@@ -72,8 +79,8 @@ struct Snapshot {
 static QueueHandle_t snapshots=nullptr;
 static SemaphoreHandle_t historyLock=nullptr;
 static PepewHistory<Snapshot> history;
-enum EventKind : uint8_t {EV_CONNECT=1,EV_NOTIFY,EV_SUBMIT,EV_ACK,EV_TIMEOUT,EV_LATE_ACK,EV_UNMATCHED_ACK,EV_DISCONNECT,EV_TX_LOST,EV_RX_FRAME,EV_TX_FRAME,EV_RX_STATE,EV_PACE,EV_LOOP_SLOW,EV_TCP_STATE,EV_TCP_ERROR,EV_POOL_SWITCH,EV_POOL_FIRST_ACK,EV_REJECT_GUARD,EV_SESSION_RX,EV_SESSION_AGE,EV_SESSION_FLOW,EV_KEEPALIVE,EV_FLOW_CHECK,EV_RX_IDLE,EV_ACK_GUARD,EV_SUGGEST,EV_DIFFICULTY,EV_EXTRA,EV_TARGET_UNKNOWN,EV_PARSE_FAILURE,EV_VISIT_END,EV_STALE};
-enum DisconnectKind : uint8_t {DISC_OTHER=0,DISC_ACK_SILENT,DISC_ACK_STALL,DISC_TCP,DISC_HANDSHAKE,DISC_WIFI,DISC_SETUP,DISC_OTA,DISC_RESET,DISC_PROTOCOL,DISC_LOW_DIFF,DISC_IDLE,DISC_SETTINGS};
+enum EventKind : uint8_t {EV_CONNECT=1,EV_NOTIFY,EV_SUBMIT,EV_ACK,EV_TIMEOUT,EV_LATE_ACK,EV_UNMATCHED_ACK,EV_DISCONNECT,EV_TX_LOST,EV_RX_FRAME,EV_TX_FRAME,EV_RX_STATE,EV_PACE,EV_LOOP_SLOW,EV_TCP_STATE,EV_TCP_ERROR,EV_POOL_SWITCH,EV_POOL_FIRST_ACK,EV_REJECT_GUARD,EV_SESSION_RX,EV_SESSION_AGE,EV_SESSION_FLOW,EV_KEEPALIVE,EV_FLOW_CHECK,EV_RX_IDLE,EV_ACK_GUARD,EV_SUGGEST,EV_DIFFICULTY,EV_EXTRA,EV_TARGET_UNKNOWN,EV_PARSE_FAILURE,EV_VISIT_END,EV_STALE,EV_SUBSCRIPTION,EV_AUTHORIZATION};
+enum DisconnectKind : uint8_t {DISC_OTHER=0,DISC_ACK_SILENT,DISC_ACK_STALL,DISC_TCP,DISC_HANDSHAKE,DISC_WIFI,DISC_SETUP,DISC_OTA,DISC_RESET,DISC_PROTOCOL,DISC_LOW_DIFF,DISC_IDLE,DISC_SETTINGS,DISC_OTHER_REJECT};
 struct StratumEvent {
   uint64_t uptime_ms;
   double wire_diff;
@@ -82,11 +89,12 @@ struct StratumEvent {
   uint32_t visit_id;
   uint16_t port;
   uint8_t profile_id;
+  uint32_t trace_id;
 };
 static PepewHistory<StratumEvent> stratumEvents,criticalEvents;
 struct TraceRecord {
   uint64_t uptime_ms;
-  uint32_t sequence,session,visit,generation,bytes;
+  uint32_t sequence,session,visit,generation,bytes,trace_id;
   uint8_t direction,profile;
   bool truncated;
   char shape[385];
@@ -106,6 +114,8 @@ inline void setEndpoint(uint8_t id,uint16_t port,uint32_t visit){
 }
 inline void setActivePool(uint8_t next){activeEventPool=next;}
 static uint8_t historyMode=OFF;
+static bool traceTimed=false;
+static uint32_t traceDeadline=0;
 static uint32_t lastHistoryAllocation=0;
 static bool historyAllocationTried=false;
 static std::atomic<uint32_t> historySkipped{0};
@@ -211,20 +221,20 @@ inline void publish(const Snapshot &s,bool ecoDue) {
   xSemaphoreGive(historyLock);
 }
 // Network-loop events only. No raw job ID, wallet, IP, nonce or password.
-inline void recordEvent(uint8_t kind,uint32_t id,uint32_t generation,uint32_t value,double diff,uint8_t core,uint8_t detail,uint32_t aux1=0,uint32_t aux2=0){
+inline void recordEvent(uint8_t kind,uint32_t id,uint32_t generation,uint32_t value,double diff,uint8_t core,uint8_t detail,uint32_t aux1=0,uint32_t aux2=0,uint32_t trace_id=0){
   if(kind==EV_CONNECT)eventSession=value;
   const uint8_t m=mode.load();
   if(!started.load()||m==OFF||paused.load())return;
   if(m==ECO && (kind==EV_SUBMIT || (kind==EV_ACK&&detail==0)||kind==EV_RX_FRAME||kind==EV_TX_FRAME))return;
   const uint32_t seq=++eventSequence;
   if(!historyLock||xSemaphoreTake(historyLock,0)!=pdTRUE){eventSkipped.fetch_add(1);return;}
-  StratumEvent e={uint64_t(esp_timer_get_time()/1000),diff,id,generation,value,eventSession,seq,aux1,aux2,kind,core,detail,activeEventPool,eventVisit,eventPort,eventProfile};
+  StratumEvent e={uint64_t(esp_timer_get_time()/1000),diff,id,generation,value,eventSession,seq,aux1,aux2,kind,core,detail,activeEventPool,eventVisit,eventPort,eventProfile,trace_id};
   if(historyMode!=m||!stratumEvents.append(e))eventSkipped.fetch_add(1);
   // Separate low-volume control/failure journal protects handshakes from
   // high-frequency submit/ACK and RX/TX rotation.
   const bool critical=kind==EV_CONNECT||kind==EV_DISCONNECT||kind==EV_DIFFICULTY||
     kind==EV_SUGGEST||kind==EV_EXTRA||kind==EV_TARGET_UNKNOWN||kind==EV_PARSE_FAILURE||
-    kind==EV_VISIT_END||kind==EV_POOL_SWITCH||kind==EV_REJECT_GUARD||
+    kind==EV_VISIT_END||kind==EV_POOL_SWITCH||kind==EV_REJECT_GUARD||kind==EV_SUBSCRIPTION||kind==EV_AUTHORIZATION||
     (kind==EV_RX_FRAME&&(detail==1||detail==2||detail==8))||
     (kind==EV_TX_FRAME&&(detail==1||detail==2));
   if(critical){
@@ -236,27 +246,45 @@ inline void recordEvent(uint8_t kind,uint32_t id,uint32_t generation,uint32_t va
 }
 // Only the networking loop invokes this, before parsing or sending. No raw
 // packet is ever retained; the sanitizer returns a bounded shape.
-inline void recordTrace(uint8_t direction,uint32_t generation,const char *bytes,size_t size){
-  if(mode.load()!=TRACE||!started.load()||paused.load())return;
+inline bool traceEnabled(){return mode.load()==TRACE&&started.load()&&!paused.load();}
+inline void appendSanitizedTrace(uint8_t kind,uint32_t generation,uint32_t traceId,size_t size,const PepewTraceShape &filtered){
   const uint32_t seq=++traceSequence;
-  const auto filtered=pepewTraceShape(bytes,size);
   if(filtered.truncated)traceTruncated.fetch_add(1);
   if(!historyLock||xSemaphoreTake(historyLock,0)!=pdTRUE){traceSkipped.fetch_add(1);return;}
   TraceRecord t={};
   t.uptime_ms=uint64_t(esp_timer_get_time()/1000);t.sequence=seq;
-  t.session=eventSession;t.visit=eventVisit;t.generation=generation;
-  t.bytes=size;t.direction=direction;t.profile=eventProfile;t.truncated=filtered.truncated;
+  t.session=eventSession;t.visit=eventVisit;t.generation=generation;t.trace_id=traceId;
+  t.bytes=size;t.direction=kind;t.profile=eventProfile;t.truncated=filtered.truncated;
   memcpy(t.shape,filtered.text,sizeof(t.shape));
   const bool full=wireTrace.capacity()&&wireTrace.count()==wireTrace.capacity();
   if(!wireTrace.append(t))traceSkipped.fetch_add(1);
   else if(full)traceOverwritten.fetch_add(1);
   xSemaphoreGive(historyLock);
 }
+inline void recordTrace(uint8_t direction,uint32_t generation,const char *bytes,size_t size){
+  if(!traceEnabled())return;
+  appendSanitizedTrace(direction,generation,0,size,pepewTraceShape(bytes,size));
+}
+inline void recordJobProof(uint32_t generation,const uint8_t header[76],const uint8_t target[32]){
+  if(!traceEnabled())return;
+  PepewTraceShape filtered={};const char digits[]="0123456789abcdef";
+  for(unsigned i=0;i<108;++i){
+    const uint8_t v=i<76?header[i]:target[i-76];
+    filtered.text[i*2]=digits[v>>4];filtered.text[i*2+1]=digits[v&15];
+  }
+  appendSanitizedTrace(2,generation,0,108,filtered);
+}
+inline void recordCandidateProof(uint32_t generation,uint32_t traceId,const uint8_t header[76],uint32_t nonce,const uint8_t digest[32],const uint8_t target[32]){
+  if(!traceEnabled())return;
+  WorkProbe p={};p.capture(generation,header,nonce,digest,target);
+  PepewTraceShape filtered={};p.hex(filtered.text);
+  appendSanitizedTrace(3,generation,traceId,144,filtered);
+}
 inline void ensureTrace(){
   if(!historyLock)return;
   const uint8_t m=mode.load();
   if(m==OFF){
-    if(!wireTrace.capacity()&&!criticalEvents.capacity())return;
+    if(!wireTrace.capacity()&&!criticalEvents.capacity()&&!traceSkipped.load()&&!criticalSkipped.load())return;
     xSemaphoreTake(historyLock,portMAX_DELAY);
     void *w=wireTrace.memory(),*c=criticalEvents.memory();
     wireTrace.attach(nullptr,0);criticalEvents.attach(nullptr,0);
@@ -265,7 +293,7 @@ inline void ensureTrace(){
     xSemaphoreGive(historyLock);
     if(w)heap_caps_free(w);if(c)heap_caps_free(c);traceAllocTried=false;return;
   }
-  if(criticalEvents.capacity()&&(m!=TRACE||wireTrace.capacity()))return;
+  if(criticalEvents.capacity()&&wireTrace.capacity())return;
   const uint32_t now=millis();
   if(traceAllocTried&&now-lastTraceAlloc<10000U)return;
   lastTraceAlloc=now;traceAllocTried=true;
@@ -274,7 +302,7 @@ inline void ensureTrace(){
     void *p=heap_caps_malloc(256*sizeof(StratumEvent),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
     if(p){xSemaphoreTake(historyLock,portMAX_DELAY);criticalEvents.attach(p,256);xSemaphoreGive(historyLock);}
   }
-  if(m==TRACE&&!wireTrace.capacity()){
+  if(!wireTrace.capacity()){
     for(size_t count=1024;count>=128;count/=2){
       if(ESP.getFreePsram()<=reserve+count*sizeof(TraceRecord))continue;
       void *p=heap_caps_malloc(count*sizeof(TraceRecord),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
@@ -303,7 +331,8 @@ inline void ensureHistory(){
   if(old)heap_caps_free(old);
   if(oldEvents)heap_caps_free(oldEvents);
   if(desired==OFF)return;
-  const size_t reserve=1024U*1024U,capBytes=5U*1024U*1024U;
+  const size_t traceBytes=wireTrace.capacity()*sizeof(TraceRecord)+criticalEvents.capacity()*sizeof(StratumEvent);
+  const size_t reserve=1024U*1024U,capBytes=5U*1024U*1024U-traceBytes;
   // Bounded events: ECO important events only; NORMAL/DEBUG record full flow.
   size_t eventCount=desired==ECO?2048U:(desired>=DEBUG?32768U:16384U);
   void *eventMem=nullptr;
@@ -473,14 +502,21 @@ inline void serveHome() {
   html+=F("<details><summary>Mining diagnostics</summary><dl><dt>Server</dt><dd id='pool-server'>--</dd><dt>Rate source</dt><dd id='rate-source'>Waiting for snapshot</dd><dt>Connection</dt><dd id='conn'>--</dd><dt>Jobs / last job</dt><dd id='jobs'>--</dd><dt>Candidates / submitted / pending</dt><dd id='flow'>--</dd><dt>Stale / timeouts</dt><dd id='loss'>--</dd><dt>Disconnects / last cause</dt><dd id='drops'>--</dd><dt>Expected candidates (visit)</dt><dd id='exposure'>--</dd><dt>Difficulty request</dt><dd id='suggest'>--</dd><dt>Last reject category</dt><dd id='reject-kind'>--</dd><dt>Share difficulty</dt><dd id='wire-diff'>--</dd><dt>Mean time per candidate (model)</dt><dd id='mean-time'>--</dd><dt>Network difficulty</dt><dd id='net-diff'>--</dd><dt>Accepted responses</dt><dd id='accept-ratio'>--</dd><dt>Last accepted</dt><dd id='last-accept'>--</dd><dt>Last reject code</dt><dd id='last-error'>--</dd><dt>Time on this pool</dt><dd id='pool-age'>--</dd></dl><small>Shares count Stratum responses. Pool credit requires confirmation on the worker dashboard.</small>");
   html+=F("<form id='trial' hidden method='post' action='/trial'><input type='hidden' name='csrf' value='");html+=csrf;
   html+=F("'><input id='trial-session' type='hidden' name='session'><label><input required name='confirm' value='yes' type='checkbox'> Operator confirms mining.suggest_difficulty support</label><small>One request this connection. The server may ignore it or disconnect.</small><button class='action-button'>Request difficulty 0.168 once</button></form></details>");
-  html+=F("</section><section id='settings'><h2>Settings</h2>");miningSettings(html);
+  html+=F("<details><summary>Pool compatibility test</summary>");
+  PepewPoolSweepReport report={};if(sweepReports)xQueuePeek(sweepReports,&report,0);
+  if(report.state==PepewPoolSweep::RUNNING){html+=F("<p>Testing ");html+=pepewPoolLabel(report.index);html+=F(". Refresh for progress.</p><form method='post' action='/pool-sweep'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'><button name='action' value='stop'>Stop test &amp; restore settings</button></form>");}
+  else {html+=F("<p>Separate test worker: Edison 15 min, Foztor 60 min, Bowserlab 15 min, Zpool 15 min. Your saved settings are restored. An ACK alone does not confirm pool credit.</p><form method='post' action='/pool-sweep'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'><label><input required name='confirm' value='yes' type='checkbox'> Start temporary mining on all four pools using my wallet</label><button name='action' value='start'>Start test</button></form>");}
+  if(report.state>=PepewPoolSweep::COMPLETE){
+    html+=F("<p>");html+=report.state==PepewPoolSweep::COMPLETE?"Test finished":"Test cancelled";html+=F(". See Download Log for report.</p>");
+  }
+  html+=F("</details></section><section id='settings'><h2>Settings</h2>");miningSettings(html);
   html+=F("<h3>Device Settings</h3><dl><dt>Wi-Fi</dt><dd>");html+=escapeHtml(networkName);html+=F("</dd><dt>Clock time zone</dt><dd>");html+=escapeHtml(timezoneName.length()?timezoneName:String("Europe/Moscow (legacy default)"));html+=F("</dd></dl><form method='post' action='/miner-mode'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'><fieldset class='compact-mode'><legend>Mining mode</legend><div class='mode-grid'><button type='submit' class='action-button' name='mode' value='dual' id='mode-dual'>Dual (auto)</button><button type='submit' class='action-button' name='mode' value='single' id='mode-single'>Single</button></div><small>Single is saved across restarts.</small></fieldset></form><div class='action-stack'><a class='action-button' href='/timezone'>Change Time Zone</a><small>Change Wi-Fi or local access credentials only using the separate recovery wizard.</small><form method='post' action='/setup'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'><button class='action-button'>Wi-Fi &amp; Access Setup</button></form></div></section><section id='diagnostics'><h2>Logs</h2><p>Current mode: <strong>");
   const uint8_t current=mode.load();html+=modeName(current);
   html+=F("</strong></p><form method='post' action='/diagnostics'><input type='hidden' name='csrf' value='");html+=csrf;
   html+=F("'><fieldset><legend>Data Logger mode</legend>");
   const char *labels[]={"OFF","ECO · 60 s","NORMAL · 10 s","DEBUG · 1 s","TRACE · 1 s + Stratum"};
   for(uint8_t i=0;i<5;i++){html+=F("<label class='choice'><input type='radio' name='mode' value='");html+=String(i);html+="'";if(current==i)html+=" checked";html+="> ";html+=labels[i];html+="</label>";}
-  html+=F("</fieldset><button type='submit'>Save &amp; Apply</button></form><small>Applies without restarting mining. HTTP on trusted LAN only; never forward ports.</small>");
+  html+=F("<label>TRACE duration</label><select name='trace_duration'><option value='0'>Continuous</option><option value='15'>15 min</option><option value='60'>60 min</option></select></fieldset><button type='submit'>Save &amp; Apply</button></form>");
   historySummary(html);
   html+=F("</section><section id='system'><h2>System</h2><dl><dt>Profile</dt><dd>");html+=escapeHtml(profile);
   html+=F("</dd><dt>Device ID</dt><dd>");html+=deviceId;html+=F("</dd><dt>IP</dt><dd>");html+=WiFi.localIP().toString();
@@ -493,12 +529,16 @@ inline void saveMode() {
   if(!sameSecret(supplied,csrf)){management->send(403,"text/plain","Invalid CSRF token");return;}
   if(val.length()!=1 || val[0]<'0' || val[0]>'4'){management->send(400,"text/plain","Invalid mode");return;}
   const uint8_t next=(uint8_t)(val[0]-'0');
-  if(next!=mode.load()){
+  if(next==OFF&&sweepState.load()==PepewPoolSweep::RUNNING){management->send(409,"text/plain","Stop compatibility test before turning logging off");return;}
+  const String duration=management->arg("trace_duration");
+  if(duration.length()&&duration!="0"&&duration!="15"&&duration!="60"){management->send(400,"text/plain","Invalid TRACE duration");return;}
+  const uint32_t minutes=next==TRACE?uint32_t(duration.toInt()):0;
+  if(next!=mode.load()||next==TRACE){
     Preferences p;
     if(!p.begin("pepewlan",false)){management->send(500,"text/plain","NVS unavailable");return;}
-    const bool saved=p.putUChar("mode",next)==sizeof(uint8_t);p.end();
+    const bool saved=p.putUChar("mode",minutes?DEBUG:next)==sizeof(uint8_t);p.end();
     if(!saved){management->send(500,"text/plain","NVS write failed");return;}
-    ++historyModeChanges;mode.store(next);
+    ++historyModeChanges;mode.store(next);traceTimed=minutes!=0;traceDeadline=millis()+minutes*60000U;
   }
   management->sendHeader("Location","/#diagnostics");management->send(303,"text/plain","Saved");
 }
@@ -507,8 +547,19 @@ inline bool verifiedPost() {
   if(!sameSecret(management->arg("csrf"),csrf)){management->send(403,"text/plain","Invalid CSRF token");return false;}
   return true;
 }
+inline void requestSweep(){
+  if(!verifiedPost())return;
+  const String action=management->arg("action");
+  if(action=="start"&&management->arg("confirm")=="yes"&&sweepState.load()!=PepewPoolSweep::RUNNING&&
+     sweepCommand.load()==0&&miningConfigState.load()!=1&&miningConfigState.load()!=2&&mode.load()!=OFF&&sweepReports){
+    sweepCommand.store(1);
+  }else if(action=="stop"&&sweepState.load()==PepewPoolSweep::RUNNING)sweepCommand.store(2);
+  else {management->send(409,"text/plain","Enable logging, finish settings changes and confirm the test.");return;}
+  management->sendHeader("Location","/#overview");management->send(303,"text/plain","Pool test request queued");
+}
 inline void requestTrial(){
   if(!verifiedPost())return;
+  if(sweepState.load()==PepewPoolSweep::RUNNING){management->send(409,"text/plain","Stop compatibility test before changing difficulty");return;}
   Snapshot s={};
   if(xQueuePeek(snapshots,&s,0)!=pdTRUE||s.pool_profile<1||s.pool_profile>3||
      !s.pool_connected||!s.authorized||!s.active||s.requested_diff>0||
@@ -522,7 +573,7 @@ inline void saveMiningSettings(){
   if(!verifiedPost())return;
   syncMiningConfig();
   const uint8_t state=miningConfigState.load();
-  if(state==1||state==2||!miningConfigRequests||resetRequested.load()||setupRequested.load()){management->send(409,"text/plain","Another device operation is active");return;}
+  if(state==1||state==2||!miningConfigRequests||resetRequested.load()||setupRequested.load()||sweepState.load()==PepewPoolSweep::RUNNING||sweepCommand.load()==1){management->send(409,"text/plain","Another device operation is active");return;}
   const String preset=management->arg("preset");
   if(preset.length()!=1||preset[0]<'0'||preset[0]>'4'){management->send(400,"text/plain","Invalid pool");return;}
   const int i=preset[0]-'0';
@@ -674,7 +725,7 @@ inline void sendSnapshot(WebServer &server,bool download) {
 }
 
 inline const char *eventName(uint8_t kind){
-  switch(kind){case EV_STALE:return "STALE";case EV_PARSE_FAILURE:return "PARSE_FAILURE";case EV_VISIT_END:return "VISIT_END";case EV_SUGGEST:return "SUGGEST";case EV_DIFFICULTY:return "DIFFICULTY";case EV_EXTRA:return "EXTRA";case EV_TARGET_UNKNOWN:return "TARGET_UNKNOWN";case EV_CONNECT:return "CONNECT";case EV_NOTIFY:return "NOTIFY";case EV_SUBMIT:return "SUBMIT";case EV_ACK:return "ACK";case EV_TIMEOUT:return "TIMEOUT";case EV_LATE_ACK:return "LATE_ACK";case EV_UNMATCHED_ACK:return "UNMATCHED_ACK";case EV_DISCONNECT:return "DISCONNECT";case EV_TX_LOST:return "TX_LOST";case EV_RX_FRAME:return "RX_FRAME";case EV_TX_FRAME:return "TX_FRAME";case EV_RX_STATE:return "RX_STATE";case EV_PACE:return "PACE";case EV_LOOP_SLOW:return "LOOP_SLOW";case EV_TCP_STATE:return "TCP_STATE";case EV_TCP_ERROR:return "TCP_ERROR";case EV_POOL_SWITCH:return "POOL_SWITCH";case EV_POOL_FIRST_ACK:return "POOL_FIRST_ACK";case EV_REJECT_GUARD:return "REJECT_GUARD";case EV_SESSION_RX:return "SESSION_RX";case EV_SESSION_AGE:return "SESSION_AGE";case EV_KEEPALIVE:return "KEEPALIVE";case EV_FLOW_CHECK:return "FLOW_CHECK";case EV_RX_IDLE:return "RX_IDLE";case EV_ACK_GUARD:return "ACK_GUARD";case EV_SESSION_FLOW:return "SESSION_FLOW";default:return "UNKNOWN";}
+  switch(kind){case EV_SUBSCRIPTION:return "SUBSCRIPTION";case EV_AUTHORIZATION:return "AUTHORIZATION";case EV_STALE:return "STALE";case EV_PARSE_FAILURE:return "PARSE_FAILURE";case EV_VISIT_END:return "VISIT_END";case EV_SUGGEST:return "SUGGEST";case EV_DIFFICULTY:return "DIFFICULTY";case EV_EXTRA:return "EXTRA";case EV_TARGET_UNKNOWN:return "TARGET_UNKNOWN";case EV_CONNECT:return "CONNECT";case EV_NOTIFY:return "NOTIFY";case EV_SUBMIT:return "SUBMIT";case EV_ACK:return "ACK";case EV_TIMEOUT:return "TIMEOUT";case EV_LATE_ACK:return "LATE_ACK";case EV_UNMATCHED_ACK:return "UNMATCHED_ACK";case EV_DISCONNECT:return "DISCONNECT";case EV_TX_LOST:return "TX_LOST";case EV_RX_FRAME:return "RX_FRAME";case EV_TX_FRAME:return "TX_FRAME";case EV_RX_STATE:return "RX_STATE";case EV_PACE:return "PACE";case EV_LOOP_SLOW:return "LOOP_SLOW";case EV_TCP_STATE:return "TCP_STATE";case EV_TCP_ERROR:return "TCP_ERROR";case EV_POOL_SWITCH:return "POOL_SWITCH";case EV_POOL_FIRST_ACK:return "POOL_FIRST_ACK";case EV_REJECT_GUARD:return "REJECT_GUARD";case EV_SESSION_RX:return "SESSION_RX";case EV_SESSION_AGE:return "SESSION_AGE";case EV_KEEPALIVE:return "KEEPALIVE";case EV_FLOW_CHECK:return "FLOW_CHECK";case EV_RX_IDLE:return "RX_IDLE";case EV_ACK_GUARD:return "ACK_GUARD";case EV_SESSION_FLOW:return "SESSION_FLOW";default:return "UNKNOWN";}
 }
 // Nonblocking socket writes, not NetworkClient::write retry loops. A hard
 // deadline and idle deadline cover every chunk, including response headers.
@@ -745,12 +796,22 @@ inline void serveUnifiedLog(){
   n=snprintf(record,RECORD,"{\"type\":\"trace_meta\",\"trace_capacity\":%u,\"critical_capacity\":%u,\"trace_first\":%llu,\"trace_end\":%llu,\"critical_first\":%llu,\"critical_end\":%llu,\"trace_skipped\":%u,\"trace_truncated\":%u,\"trace_overwritten\":%u,\"critical_skipped\":%u,\"critical_overwritten\":%u}",(unsigned)tc,(unsigned)cc,(unsigned long long)tr.first,(unsigned long long)tr.end,(unsigned long long)cr.first,(unsigned long long)cr.end,(unsigned)traceSkipped.load(),(unsigned)traceTruncated.load(),(unsigned)traceOverwritten.load(),(unsigned)criticalSkipped.load(),(unsigned)criticalOverwritten.load());
   ok=ok&&n>0&&size_t(n)<RECORD&&append(record,n);
   if(ok&&haveCurrent)ok=addSnapshot(current,"snapshot");
+  PepewPoolSweepReport report={};
+  if(ok&&sweepReports&&xQueuePeek(sweepReports,&report,0)==pdTRUE&&report.state){
+    for(const auto &row:report.rows){
+      if(!row.finished)continue;
+      // No pool-side credit assertion is possible without independent evidence.
+      const char *result=row.accepted?"ACK_OBSERVED_CREDIT_UNVERIFIED":(row.exposure<3?"INSUFFICIENT_EXPOSURE":"NO_ACK_INVESTIGATE");
+      n=snprintf(record,RECORD,"{\"type\":\"compatibility_test\",\"state\":%u,\"pool\":\"%s\",\"duration_s\":%lu,\"difficulty\":%.12g,\"hashes\":%llu,\"exposure\":%.12g,\"jobs\":%lu,\"found\":%lu,\"sent\":%lu,\"accepted\":%lu,\"rejected\":%lu,\"stale\":%lu,\"timeouts\":%lu,\"drops\":%lu,\"result\":\"%s\"}",(unsigned)report.state,pepewPoolLabel(row.profile),(unsigned long)row.duration_s,row.difficulty,(unsigned long long)row.hashes,row.exposure,(unsigned long)row.jobs,(unsigned long)row.found,(unsigned long)row.sent,(unsigned long)row.accepted,(unsigned long)row.rejected,(unsigned long)row.stale,(unsigned long)row.timeouts,(unsigned long)row.drops,result);
+      ok=n>0&&size_t(n)<RECORD&&append(record,n);if(!ok)break;
+    }
+  }
   for(uint64_t seq=hr.first;ok&&hp&&seq<hr.end;++seq){
     Snapshot s={};xSemaphoreTake(historyLock,portMAX_DELAY);const bool found=history.read(seq,s);xSemaphoreGive(historyLock);
     ok=!paused.load()&&found&&addSnapshot(s,"sample");if(ok)++hs;
   }
   auto addEvent=[&](const StratumEvent &e,const char *type){
-    const int n=snprintf(record,RECORD,"{\"type\":\"%s\",\"uptime_ms\":%llu,\"event\":\"%s\",\"request_id\":%lu,\"generation\":%lu,\"value\":%lu,\"wire_diff\":%.12g,\"core\":%u,\"detail\":%u,\"session\":%lu,\"sequence\":%lu,\"aux1\":%lu,\"aux2\":%lu,\"pool\":%u,\"pool_label\":\"%s\",\"pool_port\":%u,\"visit_id\":%lu}",type,(unsigned long long)e.uptime_ms,eventName(e.kind),(unsigned long)e.request_id,(unsigned long)e.generation,(unsigned long)e.value,e.wire_diff,(unsigned)e.core,(unsigned)e.detail,(unsigned long)e.session,(unsigned long)e.sequence,(unsigned long)e.aux1,(unsigned long)e.aux2,(unsigned)e.pool,pepewPoolLabel(e.profile_id),(unsigned)e.port,(unsigned long)e.visit_id);
+    const int n=snprintf(record,RECORD,"{\"type\":\"%s\",\"uptime_ms\":%llu,\"event\":\"%s\",\"request_id\":%lu,\"generation\":%lu,\"value\":%lu,\"wire_diff\":%.12g,\"core\":%u,\"detail\":%u,\"session\":%lu,\"sequence\":%lu,\"aux1\":%lu,\"aux2\":%lu,\"pool\":%u,\"pool_label\":\"%s\",\"pool_port\":%u,\"visit_id\":%lu,\"trace_id\":%lu}",type,(unsigned long long)e.uptime_ms,eventName(e.kind),(unsigned long)e.request_id,(unsigned long)e.generation,(unsigned long)e.value,e.wire_diff,(unsigned)e.core,(unsigned)e.detail,(unsigned long)e.session,(unsigned long)e.sequence,(unsigned long)e.aux1,(unsigned long)e.aux2,(unsigned)e.pool,pepewPoolLabel(e.profile_id),(unsigned)e.port,(unsigned long)e.visit_id,(unsigned long)e.trace_id);
     return n>0&&size_t(n)<RECORD&&append(record,n);
   };
   for(uint64_t seq=er.first;ok&&ep&&seq<er.end;++seq){
@@ -764,7 +825,7 @@ inline void serveUnifiedLog(){
   }
   for(uint64_t seq=tr.first;ok&&tp&&seq<tr.end;++seq){
     TraceRecord t={};xSemaphoreTake(historyLock,portMAX_DELAY);const bool found=wireTrace.read(seq,t);xSemaphoreGive(historyLock);
-    n=snprintf(record,RECORD,"{\"type\":\"trace\",\"uptime_ms\":%llu,\"sequence\":%lu,\"session\":%lu,\"visit_id\":%lu,\"generation\":%lu,\"pool_label\":\"%s\",\"direction\":\"%s\",\"bytes\":%lu,\"truncated\":%s,\"shape\":\"%s\"}",(unsigned long long)t.uptime_ms,(unsigned long)t.sequence,(unsigned long)t.session,(unsigned long)t.visit,(unsigned long)t.generation,pepewPoolLabel(t.profile),t.direction?"TX":"RX",(unsigned long)t.bytes,t.truncated?"true":"false",t.shape);
+    n=snprintf(record,RECORD,"{\"type\":\"trace\",\"uptime_ms\":%llu,\"sequence\":%lu,\"session\":%lu,\"visit_id\":%lu,\"generation\":%lu,\"trace_id\":%lu,\"pool_label\":\"%s\",\"direction\":\"%s\",\"bytes\":%lu,\"truncated\":%s,\"shape\":\"%s\"}",(unsigned long long)t.uptime_ms,(unsigned long)t.sequence,(unsigned long)t.session,(unsigned long)t.visit,(unsigned long)t.generation,(unsigned long)t.trace_id,pepewPoolLabel(t.profile),t.direction==0?"RX":t.direction==1?"TX":t.direction==2?"JOB_HEADER_TARGET":"CANDIDATE_PROOF",(unsigned long)t.bytes,t.truncated?"true":"false",t.shape);
     ok=!paused.load()&&found&&n>0&&size_t(n)<RECORD&&append(record,n);if(ok)++ts;
   }
   xSemaphoreTake(historyLock,portMAX_DELAY);if(hp)history.unpin();if(ep)stratumEvents.unpin();if(cp)criticalEvents.unpin();if(tp)wireTrace.unpin();xSemaphoreGive(historyLock);
@@ -810,13 +871,14 @@ inline void task(void*) {
       closeServer(management);acknowledgedEpoch.store(epoch);
       vTaskDelay(pdMS_TO_TICKS(100));continue;
     }
+    if(traceTimed&&int32_t(millis()-traceDeadline)>=0){traceTimed=false;++historyModeChanges;mode.store(DEBUG);}
     ensureTrace();ensureHistory();
     if(WiFi.getMode()!=WIFI_STA || WiFi.status()!=WL_CONNECTED || !privateAddress(WiFi.localIP())) {
       closeServer(management);vTaskDelay(pdMS_TO_TICKS(100));continue;
     }
     if(!management){
       management=new(std::nothrow) WebServer(80);
-      if(management){management->collectHeaders(keys,1);management->on("/",HTTP_GET,serveHome);management->on("/login",HTTP_GET,loginPage);management->on("/login",HTTP_POST,loginSubmit);management->on("/login.js",HTTP_GET,loginScript);management->on("/logout",HTTP_POST,logout);management->on("/miner-mode",HTTP_POST,saveMiningMode);management->on("/trial",HTTP_POST,requestTrial);management->on("/mining-settings",HTTP_POST,saveMiningSettings);management->on("/mining-settings/status",HTTP_GET,miningSettingsStatus);management->on("/snapshot.json",HTTP_GET,serveAdminSnapshot);management->on("/logs.ndjson",HTTP_GET,serveUnifiedLog);management->on("/logs.txt",HTTP_GET,serveUnifiedLog);management->on("/history/clear/review",HTTP_POST,reviewClearHistory);management->on("/history/clear",HTTP_POST,clearHistory);management->on("/panel.js",HTTP_GET,panelScript);management->on("/diagnostics",HTTP_POST,saveMode);management->on("/timezone",HTTP_GET,timezonePage);management->on("/timezone",HTTP_POST,saveTimezone);management->on("/timezone.js",HTTP_GET,timezoneScript);management->on("/setup",HTTP_POST,openSetup);management->on("/setup/confirm",HTTP_POST,confirmSetup);management->on("/reset",HTTP_POST,resetWarning);management->on("/reset/review",HTTP_POST,resetReview);management->on("/reset/confirm",HTTP_POST,resetConfirm);management->begin();}
+      if(management){management->collectHeaders(keys,1);management->on("/",HTTP_GET,serveHome);management->on("/login",HTTP_GET,loginPage);management->on("/login",HTTP_POST,loginSubmit);management->on("/login.js",HTTP_GET,loginScript);management->on("/logout",HTTP_POST,logout);management->on("/miner-mode",HTTP_POST,saveMiningMode);management->on("/trial",HTTP_POST,requestTrial);management->on("/pool-sweep",HTTP_POST,requestSweep);management->on("/mining-settings",HTTP_POST,saveMiningSettings);management->on("/mining-settings/status",HTTP_GET,miningSettingsStatus);management->on("/snapshot.json",HTTP_GET,serveAdminSnapshot);management->on("/logs.ndjson",HTTP_GET,serveUnifiedLog);management->on("/logs.txt",HTTP_GET,serveUnifiedLog);management->on("/history/clear/review",HTTP_POST,reviewClearHistory);management->on("/history/clear",HTTP_POST,clearHistory);management->on("/panel.js",HTTP_GET,panelScript);management->on("/diagnostics",HTTP_POST,saveMode);management->on("/timezone",HTTP_GET,timezonePage);management->on("/timezone",HTTP_POST,saveTimezone);management->on("/timezone.js",HTTP_GET,timezoneScript);management->on("/setup",HTTP_POST,openSetup);management->on("/setup/confirm",HTTP_POST,confirmSetup);management->on("/reset",HTTP_POST,resetWarning);management->on("/reset/review",HTTP_POST,resetReview);management->on("/reset/confirm",HTTP_POST,resetConfirm);management->begin();}
     }
     if(sessionToken.length() && (millis()-sessionSeen>=1800000U || millis()-sessionBorn>=28800000U)){sessionToken="";csrf="";}
     if(management)management->handleClient();
@@ -834,12 +896,14 @@ inline void begin(const char *version,const char *deviceProfile,const String &ss
   char id[17];snprintf(id,sizeof(id),"%012llx",(unsigned long long)ESP.getEfuseMac());deviceId=id;bootId=randomHex();csrf=randomHex();
   snapshots=xQueueCreate(1,sizeof(Snapshot));if(!snapshots)return;
   miningConfigRequests=xQueueCreate(1,sizeof(PepewMiningConfig));
+  sweepReports=xQueueCreate(1,sizeof(PepewPoolSweepReport));
   historyLock=xSemaphoreCreateMutex(); // failure disables history, not LAN or mining
   mode.store(saved<=TRACE?saved:OFF);
   started.store(true);
   if(xTaskCreatePinnedToCore(task,"lan_diag",12288,nullptr,1,nullptr,0)!=pdPASS){
     started.store(false);vQueueDelete(snapshots);snapshots=nullptr;
     if(miningConfigRequests){vQueueDelete(miningConfigRequests);miningConfigRequests=nullptr;}
+    if(sweepReports){vQueueDelete(sweepReports);sweepReports=nullptr;}
     if(historyLock){vSemaphoreDelete(historyLock);historyLock=nullptr;}
   }
 }
