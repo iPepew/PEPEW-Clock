@@ -199,7 +199,7 @@ inline uint32_t intervalMs(uint8_t m) {
   switch(m) {case ECO:return 60000;case DEBUG:case TRACE:return 1000;default:return 10000;}
 }
 inline bool configured() {return started.load();}
-inline uint8_t currentMode() {return mode.load();}
+inline uint8_t currentMode() {return sweepState.load()==PepewPoolSweep::RUNNING ? uint8_t(TRACE) : mode.load();}
 inline bool isStopped() {return !started.load() || (paused.load() && acknowledgedEpoch.load()==pauseEpoch.load());}
 inline void pause(bool value) {
   // The main loop is the only writer. Require a fresh task acknowledgement for every pause.
@@ -215,7 +215,7 @@ inline void publish(const Snapshot &s,bool ecoDue) {
   if(!snapshots || !started.load())return;
   xQueueOverwrite(snapshots,&s);
   // Main-loop deadline is the only sampling clock. No second 10s gate.
-  const uint8_t m=mode.load();
+  const uint8_t m=currentMode();
   if(m==OFF||paused.load()||(m==ECO&&!ecoDue))return;
   if(!historyLock||xSemaphoreTake(historyLock,0)!=pdTRUE){historySkipped.fetch_add(1);return;}
   if(historyMode!=m||!history.append(s))historySkipped.fetch_add(1);
@@ -224,7 +224,7 @@ inline void publish(const Snapshot &s,bool ecoDue) {
 // Network-loop events only. No raw job ID, wallet, IP, nonce or password.
 inline void recordEvent(uint8_t kind,uint32_t id,uint32_t generation,uint32_t value,double diff,uint8_t core,uint8_t detail,uint32_t aux1=0,uint32_t aux2=0,uint32_t trace_id=0){
   if(kind==EV_CONNECT)eventSession=value;
-  const uint8_t m=mode.load();
+  const uint8_t m=currentMode();
   if(!started.load()||m==OFF||paused.load())return;
   if(m==ECO && (kind==EV_SUBMIT || (kind==EV_ACK&&detail==0)||kind==EV_RX_FRAME||kind==EV_TX_FRAME))return;
   const uint32_t seq=++eventSequence;
@@ -247,7 +247,7 @@ inline void recordEvent(uint8_t kind,uint32_t id,uint32_t generation,uint32_t va
 }
 // Only the networking loop invokes this, before parsing or sending. No raw
 // packet is ever retained; the sanitizer returns a bounded shape.
-inline bool traceEnabled(){return mode.load()==TRACE&&started.load()&&!paused.load();}
+inline bool traceEnabled(){return currentMode()==TRACE&&started.load()&&!paused.load();}
 inline void appendSanitizedTrace(uint8_t kind,uint32_t generation,uint32_t traceId,size_t size,const PepewTraceShape &filtered){
   const uint32_t seq=++traceSequence;
   if(filtered.truncated)traceTruncated.fetch_add(1);
@@ -283,7 +283,7 @@ inline void recordCandidateProof(uint32_t generation,uint32_t traceId,const uint
 }
 inline void ensureTrace(){
   if(!historyLock)return;
-  const uint8_t m=mode.load();
+  const uint8_t m=currentMode();
   if(m==OFF){
     if(!wireTrace.capacity()&&!criticalEvents.capacity()&&!traceSkipped.load()&&!criticalSkipped.load())return;
     xSemaphoreTake(historyLock,portMAX_DELAY);
@@ -315,7 +315,7 @@ inline void ensureTrace(){
 // subsystems and cap both rings to 5 MiB. Never allocate history in internal RAM.
 inline void ensureHistory(){
   if(!historyLock)return;
-  const uint8_t desired=mode.load();const uint32_t now=millis();
+  const uint8_t desired=currentMode();const uint32_t now=millis();
   if(historyMode==desired&&(desired==OFF||history.capacity()||stratumEvents.capacity()))return;
   const bool changed=historyMode!=desired;
   // Non-OFF mode changes affect sampling cadence, not recorded data. Keep both rings.
@@ -512,7 +512,7 @@ inline void serveHome() {
   }
   html+=F("</details></section><section id='settings'><h2>Settings</h2>");miningSettings(html);
   html+=F("<h3>Device Settings</h3><dl><dt>Wi-Fi</dt><dd>");html+=escapeHtml(networkName);html+=F("</dd><dt>Clock time zone</dt><dd>");html+=escapeHtml(timezoneName.length()?timezoneName:String("Europe/Moscow (legacy default)"));html+=F("</dd></dl><form method='post' action='/miner-mode'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'><fieldset class='compact-mode'><legend>Mining mode</legend><div class='mode-grid'><button type='submit' class='action-button' name='mode' value='dual' id='mode-dual'>Dual (auto)</button><button type='submit' class='action-button' name='mode' value='single' id='mode-single'>Single</button></div><small>Single is saved across restarts.</small></fieldset></form><div class='action-stack'><a class='action-button' href='/timezone'>Change Time Zone</a><small>Change Wi-Fi or local access credentials only using the separate recovery wizard.</small><form method='post' action='/setup'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'><button class='action-button'>Wi-Fi &amp; Access Setup</button></form></div></section><section id='diagnostics'><h2>Logs</h2><p>Current mode: <strong>");
-  const uint8_t current=mode.load();html+=modeName(current);
+  const uint8_t current=currentMode();html+=modeName(current);
   html+=F("</strong></p><form method='post' action='/diagnostics'><input type='hidden' name='csrf' value='");html+=csrf;
   html+=F("'><fieldset><legend>Data Logger mode</legend>");
   const char *labels[]={"OFF","ECO · 60 s","NORMAL · 10 s","DEBUG · 1 s","TRACE · 1 s + Stratum"};
@@ -694,7 +694,7 @@ inline int formatSnapshotJson(const Snapshot &s,char *json,size_t capacity) {
     (unsigned long)s.visit_s,s.model_hps,s.net_diff,(unsigned long)s.bits,(unsigned long)s.last_accept_s,
     (unsigned long)s.last_error,(unsigned long)s.reject_run,(unsigned long)s.retry_s,
     s.pool_profile==0?"edison_300s":(s.pool_profile<4?"experimental_ack":"none"),
-    deviceId.c_str(),bootId.c_str(),fw.c_str(),profile.c_str(),modeName(mode.load()),(unsigned long long)s.sample_unix_s,s.uptime_s,(unsigned long)s.cpu_mhz,s.local_hps,s.pool_mhs,(unsigned long long)s.hashes,
+    deviceId.c_str(),bootId.c_str(),fw.c_str(),profile.c_str(),modeName(currentMode()),(unsigned long long)s.sample_unix_s,s.uptime_s,(unsigned long)s.cpu_mhz,s.local_hps,s.pool_mhs,(unsigned long long)s.hashes,
     (unsigned long)s.found,(unsigned long)s.submitted,(unsigned long)s.accepted,(unsigned long)s.rejected,s.accepted_wire_diff_sum,s.rejected_wire_diff_sum,
     (unsigned long)s.stale,(unsigned long)s.queue_dropped,(unsigned long)s.queue_depth,(unsigned long)s.ack_timeouts,(unsigned long)s.unmatched_acks,(unsigned long)s.abandoned,(unsigned long)s.inflight,
     (unsigned long)s.ack_count,(unsigned long long)s.ack_latency_sum_ms,s.wire_diff,(unsigned long)s.gap_ms,s.auto_pace?"AUTO":(s.fast?"FAST":"SAFE"),(long)s.rssi_dbm,
