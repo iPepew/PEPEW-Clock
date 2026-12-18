@@ -186,6 +186,7 @@ bool authorized=false, subscribed=false, active=false, online=false, configure=f
 struct WorkSnapshot { uint8_t header[76]; uint8_t target[32]; uint32_t generation; bool enabled; uint8_t route; uint32_t visit,session; double probability; };
 static WorkSnapshot sharedWork={};
 static WorkProbe workProbe={};
+static WorkProbe bestJobProbe={};
 static portMUX_TYPE miningMux=portMUX_INITIALIZER_UNLOCKED;
 static QueueHandle_t shareQueue=nullptr;
 static TaskHandle_t miningTaskHandle=nullptr;
@@ -310,6 +311,9 @@ void miningTask(void *arg) {
     if(sharedWork.enabled&&seenGeneration==sharedWork.generation&&
        workProbe.generation!=seenGeneration)
       workProbe.capture(seenGeneration,headerLocal,nonceToHash,digest,targetLocal);
+    if(sharedWork.enabled&&seenGeneration==sharedWork.generation&&
+       (bestJobProbe.generation!=seenGeneration||memcmp(digest,bestJobProbe.bytes+80,32)<0))
+      bestJobProbe.capture(seenGeneration,headerLocal,nonceToHash,digest,targetLocal);
     ++workerHashes;++workerCoreHashes[secondary?0:1];workerCoreLastHash[secondary?0:1]=now;workerLastHashAt=now;
     const bool same=sharedWork.enabled&&snapshot.visit==sharedWork.visit&&snapshot.session==sharedWork.session;
     if(same){++workerVisitHashes;workerVisitExposure+=snapshot.probability;}
@@ -1912,7 +1916,7 @@ void publishLanSnapshot() {
   const uint64_t seconds=rateSeconds();
   if(current>=LanDiagnostics::DEBUG&&active&&authorized){
     portENTER_CRITICAL(&miningMux);
-    if(sharedWork.enabled&&workProbe.generation==sharedWork.generation)s.proof=workProbe;
+    if(sharedWork.enabled&&bestJobProbe.generation==sharedWork.generation)s.proof=bestJobProbe;
     portEXIT_CRITICAL(&miningMux);
   }
   trial.sample(m.hashes);
