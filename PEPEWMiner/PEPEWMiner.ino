@@ -187,6 +187,7 @@ struct WorkSnapshot { uint8_t header[76]; uint8_t target[32]; uint32_t generatio
 static WorkSnapshot sharedWork={};
 static WorkProbe workProbe={};
 static WorkProbe bestJobProbe={};
+static WorkProbe bestVisitProbe={};
 static portMUX_TYPE miningMux=portMUX_INITIALIZER_UNLOCKED;
 static QueueHandle_t shareQueue=nullptr;
 static TaskHandle_t miningTaskHandle=nullptr;
@@ -316,7 +317,10 @@ void miningTask(void *arg) {
       bestJobProbe.capture(seenGeneration,headerLocal,nonceToHash,digest,targetLocal);
     ++workerHashes;++workerCoreHashes[secondary?0:1];workerCoreLastHash[secondary?0:1]=now;workerLastHashAt=now;
     const bool same=sharedWork.enabled&&snapshot.visit==sharedWork.visit&&snapshot.session==sharedWork.session;
-    if(same){++workerVisitHashes;workerVisitExposure+=snapshot.probability;}
+    if(same){++workerVisitHashes;workerVisitExposure+=snapshot.probability;
+      if(!bestVisitProbe.generation||memcmp(digest,bestVisitProbe.bytes+80,32)<0)
+        bestVisitProbe.capture(seenGeneration,headerLocal,nonceToHash,digest,targetLocal);
+    }
     const bool publish=found&&same&&shareQueue;
     const uint32_t traceId=publish?++workerTrace:0;
     if(publish){++workerFound;++workerVisitFound;++workerCoreFound[secondary?0:1];++routeFound[workRoute];queuePublishers.fetch_add(1);}
@@ -826,7 +830,7 @@ static void captureSweepRow(){
   r.accepted=visit.acceptedSince(accepted);r.rejected=visit.rejectedSince(rejected);
   r.jobs=trial.jobs;r.sent=submittedShares-trial.firstSent;r.stale=visitStale;
   r.timeouts=shareReplyTimeouts-trial.firstTimeout;r.drops=trial.drops;r.difficulty=jobDiff;
-  portENTER_CRITICAL(&miningMux);r.hashes=workerVisitHashes;r.found=workerVisitFound;r.exposure=workerVisitExposure;portEXIT_CRITICAL(&miningMux);
+  portENTER_CRITICAL(&miningMux);r.hashes=workerVisitHashes;r.found=workerVisitFound;r.exposure=workerVisitExposure;r.best=bestVisitProbe;portEXIT_CRITICAL(&miningMux);
 }
 static void applySweepPool(){
   PepewMiningConfig test=sweepOriginal;
@@ -1463,7 +1467,7 @@ static void switchMiningConfig(const PepewMiningConfig &c){
   loadMiningConfig(c);
   if(changed){
     visit.begin(accepted,rejected);
-    portENTER_CRITICAL(&miningMux);workerVisitHashes=0;workerVisitExposure=0;workerVisitFound=0;portEXIT_CRITICAL(&miningMux);
+    portENTER_CRITICAL(&miningMux);workerVisitHashes=0;workerVisitExposure=0;workerVisitFound=0;bestVisitProbe=WorkProbe{};portEXIT_CRITICAL(&miningMux);
     visitStale=0;
     trial=PoolTrial{};
     const MinerSnapshot baseline=readMinerSnapshot();
