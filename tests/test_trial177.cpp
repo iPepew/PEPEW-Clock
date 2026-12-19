@@ -32,5 +32,13 @@ int main(){
   d.announcedByPool();d.onJob(.168);assert(d.observed==1);
   DiffTrial e;e.begin(100,32,.168);e.tick(30099);assert(!e.reply);e.tick(30100);assert(e.reply==4);
   d=DiffTrial{};assert(!d.sent&&!d.applied&&!d.reply);
+  // A suggestion ACK or a difficulty announcement alone must not change
+  // the applied job difficulty. Only the subsequent job is authoritative.
+  DiffTrial f;f.begin(100,3276.8,0.65536);f.reply=1;
+  f.onJob(3276.8);assert(f.observed==3);
+  f.announcedByPool();assert(f.applied==3276.8 && f.announced);
+  f.onJob(327.68);assert(f.observed==2 && !f.announced);
+  f.announcedByPool();f.onJob(0.65536);assert(f.observed==1);
+  f=DiffTrial{};assert(!f.sent && !f.applied);
   puts("Pool trial: log 19, block threshold, stale requests and VarDiff PASS");
 }
