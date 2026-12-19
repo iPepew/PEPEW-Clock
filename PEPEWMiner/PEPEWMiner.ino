@@ -1372,7 +1372,7 @@ void message(cJSON *root) {
   if(id==DiffTrial::id){
     if(suggestion.sent&&(!suggestion.reply||suggestion.reply==4)){
       suggestion.reply=ok&&cJSON_IsTrue(res)?1:(!ok||cJSON_IsFalse(res)?2:3);
-      LanDiagnostics::recordEvent(LanDiagnostics::EV_SUGGEST,DiffTrial::id,activeGeneration(),ackErrorCode(err),0.168,255,suggestion.reply);
+      LanDiagnostics::recordEvent(LanDiagnostics::EV_SUGGEST,DiffTrial::id,activeGeneration(),ackErrorCode(err),suggestion.requested,255,suggestion.reply);
     }
     return;
   }
@@ -1523,24 +1523,26 @@ static void pollMiningSettings(){
 }
 static void pollDiffTrial(){
   const unsigned before=suggestion.reply;suggestion.tick(millis());
-  if(before!=suggestion.reply)LanDiagnostics::recordEvent(LanDiagnostics::EV_SUGGEST,DiffTrial::id,activeGeneration(),0,0.168,255,suggestion.reply);
+  if(before!=suggestion.reply)LanDiagnostics::recordEvent(LanDiagnostics::EV_SUGGEST,DiffTrial::id,activeGeneration(),0,suggestion.requested,255,suggestion.reply);
   uint32_t wanted=LanDiagnostics::suggestFor.exchange(0);
-  if(repeatFoztorDiff && online && authorized && active){
-    repeatFoztorDiff=false;
-    if(!wanted && poolProfile()==1 && !sweep.running() && jobDiff>0.168)wanted=lanPoolConnections;
-  }
-  // Explicit Test POOL: probe the existing Foztor difficulty extension once per session.
-  // Other pool profiles require protocol evidence before automatic negotiation.
-  if(!wanted && sweep.running() && poolProfile()==1 && jobDiff>0.168 && online && authorized && active)wanted=lanPoolConnections;
+  // Foztor only: request once per authorized session after measuring local work.
+  // Wire difficulty convention is provisional; server response remains authoritative.
+  const bool foztor=poolProfile()==1;
+  const double rate=isfinite(realRate)&&realRate>0?realRate:0;
+  const double desired=foztor?fmax(0.65536,fmin(3276.8,rate*10.0/65536.0)):0.168;
+  if(foztor && online && authorized && active && rate>0 && jobDiff>desired && !wanted)wanted=lanPoolConnections;
+  repeatFoztorDiff=false;
   if(!suggestion.allowed(poolProfile(),wanted,lanPoolConnections,online&&authorized&&active))return;
-  // Numeric JSON parameter, no credentials. Never write nextDiff here.
-  const char packet[]="{\"id\":2000000000,\"method\":\"mining.suggest_difficulty\",\"params\":[0.168]}\n";
-  LanDiagnostics::recordTrace(1,activeGeneration(),packet,sizeof(packet)-1);
-  const size_t n=pool.write((const uint8_t*)packet,sizeof(packet)-1);
+  if(foztor && jobDiff<=desired)return;
+  char packet[160];
+  const int len=snprintf(packet,sizeof(packet),"{\"id\":2000000000,\"method\":\"mining.suggest_difficulty\",\"params\":[%.9g]}\n",desired);
+  if(len<=0 || size_t(len)>=sizeof(packet))return;
+  LanDiagnostics::recordTrace(1,activeGeneration(),packet,size_t(len));
+  const size_t n=pool.write((const uint8_t*)packet,size_t(len));
   ++txFrames;txBytes+=n;
-  if(n!=sizeof(packet)-1){++shareTxFailures;drop("Stratum difficulty TX failed");return;}
-  suggestion.begin(millis(),jobDiff,0.168);
-  LanDiagnostics::recordEvent(LanDiagnostics::EV_SUGGEST,DiffTrial::id,activeGeneration(),0,0.168,255,0);
+  if(n!=size_t(len)){++shareTxFailures;drop("Stratum difficulty TX failed");return;}
+  suggestion.begin(millis(),jobDiff,desired);
+  LanDiagnostics::recordEvent(LanDiagnostics::EV_SUGGEST,DiffTrial::id,activeGeneration(),0,desired,255,0);
 }
 void runPool() {
   if(WiFi.status()!=WL_CONNECTED) {
@@ -1946,7 +1948,7 @@ void publishLanSnapshot() {
   s.visit_timeouts=shareReplyTimeouts-trial.firstTimeout;
   s.disconnect_kind=trial.disconnect;s.reject_kind=trial.reject;
   s.expected_seconds=(active&&authorized&&online&&realRate>0&&trial.probability>0)?1/(realRate*trial.probability):0;
-  s.trial_session=lanPoolConnections;s.requested_diff=suggestion.sent?0.168:0;
+  s.trial_session=lanPoolConnections;s.requested_diff=suggestion.sent?suggestion.requested:0;
   s.suggest_reply=suggestion.reply;s.applied_diff=suggestion.applied;s.suggest_observed=suggestion.observed;s.announced_diff=nextDiff;
   s.bits=visitWork.bits;s.net_diff=blockDifficulty(s.bits);
   s.visit_s=seconds-visitWork.start;s.model_hps=usesHooTarget(s.pool_profile)?visitWork.modelHps(seconds):0;
