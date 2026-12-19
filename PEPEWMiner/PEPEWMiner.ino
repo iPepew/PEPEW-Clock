@@ -1630,7 +1630,9 @@ void runPool() {
   const uint32_t quietMs=millis()-lastRx;
   if(sessionGuard.warn(quietMs))
     LanDiagnostics::recordEvent(LanDiagnostics::EV_RX_IDLE,0,activeGeneration(),quietMs,jobDiff,255,keepaliveEnabled?1:0,pool.kernelPending(),line.length());
-  if(quietMs>=180000U && SessionGuard::idle(quietMs,poolProfile()==3,keepaliveEnabled)
+  // Foztor VarDiff trial: allow a longer quiet window only after a valid job.
+  const bool foztorQuietTrial=poolProfile()==1 && authorized && active && keepaliveEnabled;
+  if(quietMs>=180000U && (foztorQuietTrial?quietMs>=900000U:SessionGuard::idle(quietMs,poolProfile()==3,keepaliveEnabled))
      && !pool.available()){drop("Stratum idle deadline");return;}
   // Drain any buffered Stratum replies before evaluating 9s deadlines.
   // This avoids expiring an ACK that is already waiting in the socket buffer.
