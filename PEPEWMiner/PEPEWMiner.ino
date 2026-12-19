@@ -109,6 +109,7 @@ static DiffTrial suggestion;
 // Retain an operator-approved Foztor request only within this visit, after
 // both a positive response and an actual matching job. No independent retarget.
 static bool repeatFoztorDiff=false;
+static double foztorLastLowerWire=0;
 static uint32_t jobWaitAt=0;
 static uint64_t rateSeconds(){return uint64_t(esp_timer_get_time())/1000000ULL;}
 static bool refreshVisit=false;
@@ -1109,6 +1110,8 @@ bool newJob(cJSON *p) {
   }
   visitWork.bits=finishStratumHeader(h,branch);
   setTarget(nextDiff);jobDiff=nextDiff;
+  if(!poolRoute.route && poolProfile()==1 && jobDiff>=0.65536 && jobDiff<3276.8)
+    foztorLastLowerWire=jobDiff;
   trial.job(readMinerSnapshot().hashes,target);
   const unsigned previousObserved=suggestion.observed;
   const double previousApplied=suggestion.applied;
@@ -1478,6 +1481,7 @@ static void switchMiningConfig(const PepewMiningConfig &c){
   if(changed){refreshVisit=true;publishLanSnapshot();} // final snapshot before identity change
   loadMiningConfig(c);
   if(changed){
+    foztorLastLowerWire=0;
     visit.begin(accepted,rejected);
     portENTER_CRITICAL(&miningMux);workerVisitHashes=0;workerVisitExposure=0;workerVisitFound=0;bestVisitProbe=WorkProbe{};memset(virtualHits,0,sizeof virtualHits);memset(shadowChecks,0,sizeof shadowChecks);memset(shadowMismatches,0,sizeof shadowMismatches);portEXIT_CRITICAL(&miningMux);
     visitStale=0;
@@ -1527,9 +1531,9 @@ static void pollDiffTrial(){
   uint32_t wanted=LanDiagnostics::suggestFor.exchange(0);
   // Foztor only: request once per authorized session after measuring local work.
   // Wire difficulty convention is provisional; server response remains authoritative.
-  const bool foztor=poolProfile()==1;
+  const bool foztor=!poolRoute.route && poolProfile()==1;
   const double rate=isfinite(realRate)&&realRate>0?realRate:0;
-  const double desired=foztor?fmax(0.65536,fmin(3276.8,rate*10.0/65536.0)):0.168;
+  const double desired=foztor?fmax(0.65536,fmin(foztorLastLowerWire>0?foztorLastLowerWire:3276.8,rate*10.0/65536.0)):0.168;
   if(foztor && online && authorized && active && rate>0 && jobDiff>desired && !wanted)wanted=lanPoolConnections;
   repeatFoztorDiff=false;
   if(!suggestion.allowed(poolProfile(),wanted,lanPoolConnections,online&&authorized&&active))return;
@@ -1633,7 +1637,7 @@ void runPool() {
   if(sessionGuard.warn(quietMs))
     LanDiagnostics::recordEvent(LanDiagnostics::EV_RX_IDLE,0,activeGeneration(),quietMs,jobDiff,255,keepaliveEnabled?1:0,pool.kernelPending(),line.length());
   // Foztor VarDiff trial: allow a longer quiet window only after a valid job.
-  const bool foztorQuietTrial=poolProfile()==1 && authorized && active && keepaliveEnabled;
+  const bool foztorQuietTrial=!poolRoute.route && poolProfile()==1 && authorized && active && keepaliveEnabled;
   if(quietMs>=180000U && (foztorQuietTrial?quietMs>=900000U:SessionGuard::idle(quietMs,poolProfile()==3,keepaliveEnabled))
      && !pool.available()){drop("Stratum idle deadline");return;}
   // Drain any buffered Stratum replies before evaluating 9s deadlines.
