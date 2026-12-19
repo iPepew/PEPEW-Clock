@@ -54,7 +54,7 @@ static bool keepaliveEnabled=false;
 #include <ctype.h>
 #include <atomic>
 
-#define FW_VERSION "1.8.0"
+#define FW_VERSION "1.8.1"
 #define PEPEW_BENCHMARK_BUILD FW_VERSION
 // The WORKING wiring verified with v1.4.x. DO NOT use the old v1.2 ZIP pin order.
 #define TFT_CS   10
