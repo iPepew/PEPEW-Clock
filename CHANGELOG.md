@@ -1,3 +1,10 @@
+# v1.8.2 — Display compatibility hotfix (2026-12-22)
+
+- Preserve normal ILI9341 landscape and pinout; reassert rotation after display startup.
+- Optional USB-selectable reduced SPI speed, software landscape mapping for portrait-addressed modules, opposite orientations and red/blue correction; persistent display profile, including periodic reinitialization.
+- Mining, pools, Wi-Fi, NVS configuration and signed OTA logic unchanged apart from version metadata. HEADLESS skips display initialization.
+- Owner-requested urgent trial; physical display verification pending. See [display instructions](docs/RELEASE_V182.md).
+
 # v1.8.0 — Four-pool diagnostics and compatibility
 
 - Sequential Test POOL sessions (60 minutes per pool) for Edison, Foztor, Bowserlab and Zpool, temporary worker, automatic TRACE diagnostics and restoration of the previous mining configuration.
