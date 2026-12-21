@@ -87,3 +87,8 @@ c++ -std=c++11 -Wall -Wextra -Werror "$root/tests/test_visit178.cpp" -o visit178
 python3 "$root/tests/test_vectors178.py" "$build/replay177"
 c++ -std=c++11 -Wall -Wextra -Werror "$root/tests/test_sweep178.cpp" -o sweep178
 ./sweep178
+
+# v1.8.2 display-only checks
+c++ -std=c++11 -Wall -Wextra -Werror "$root/tests/test_tft_profile.cpp" -o tft_profile
+./tft_profile
+python3 "$root/tests/test_tft_profile.py"
