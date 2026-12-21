@@ -27,6 +27,7 @@
 #include "lan_auth_crypto.h"
 #include "lan_owner_record.h"
 #include "pepew_timezone.h"
+#include "tft_profile.h"
 #include "trace178.h"
 #include "pool_sweep178.h"
 
@@ -122,6 +123,8 @@ static bool historyAllocationTried=false;
 static std::atomic<uint32_t> historySkipped{0};
 static std::atomic<uint8_t> mode{OFF};
 static std::atomic<int8_t> miningModeRequest{-1};
+static std::atomic<int8_t> displayModeRequest{-1};
+static std::atomic<uint8_t> displayMode{PepewTft::NORMAL};
 static std::atomic<bool> started{false}, paused{false}, resetRequested{false}, setupRequested{false}, timezoneChanged{false};
 static String resetNonce;
 static uint32_t resetNonceAt=0, lastAuthFailure=0;
@@ -457,6 +460,38 @@ inline void loginSubmit(){
   }
   authFailed=true;lastAuthFailure=now;management->send(401,"text/plain","Invalid sign-in");
 }
+inline const char *displayLabel(PepewTft::Mode m){
+  switch(m){
+    case PepewTft::NORMAL:return "Landscape (standard)";
+    case PepewTft::FLIP:return "Landscape (upside down)";
+    case PepewTft::PORTRAIT:return "Portrait (fit)";
+    case PepewTft::PORTRAITFLIP:return "Portrait (upside down, fit)";
+    case PepewTft::PORTRAIT_SWAP:return "Portrait (swap red/blue)";
+    case PepewTft::PORTRAITFLIP_SWAP:return "Portrait upside down (swap red/blue)";
+    case PepewTft::ROTATE_90:return "Alternate module: rotate 90 degrees";
+    case PepewTft::ROTATE_270:return "Alternate module: rotate 270 degrees";
+    case PepewTft::ROTATE_0:return "Alternate module: rotate 0 degrees";
+    case PepewTft::ROTATE_180:return "Alternate module: rotate 180 degrees";
+    default:return PepewTft::name(m);
+  }
+}
+inline void displaySettings(String &html){
+  html+=F("<h3>Display</h3>");
+  if(profile=="HEADLESS"){html+=F("<p>Display controls are unavailable in HEADLESS mode.</p>");return;}
+  html+=F("<form method='post' action='/display-mode'><input type='hidden' name='csrf' value='");html+=csrf;
+  html+=F("'><label for='display-mode'>Orientation / display profile</label><select name='display' id='display-mode'>");
+  const PepewTft::Mode choices[]={PepewTft::NORMAL,PepewTft::FLIP,PepewTft::PORTRAIT,PepewTft::PORTRAITFLIP,
+    PepewTft::ROTATE_90,PepewTft::ROTATE_270,PepewTft::ROTATE_0,PepewTft::ROTATE_180,
+    PepewTft::SAFE,PepewTft::COMPAT,PepewTft::COMPATFLIP,PepewTft::COMPAT_SWAP,PepewTft::COMPATFLIP_SWAP,
+    PepewTft::PORTRAIT_SWAP,PepewTft::PORTRAITFLIP_SWAP};
+  const uint8_t selected=displayMode.load();
+  for(PepewTft::Mode m:choices){
+    html+=F("<option value='");html+=PepewTft::name(m);html+="'";
+    if(selected==uint8_t(m))html+=F(" selected");
+    html+=">";html+=displayLabel(m);html+=F("</option>");
+  }
+  html+=F("</select><small>Portrait fits the complete clock into the vertical screen. Alternate rotation profiles are for nonstandard modules. Applying a changed profile restarts the device; Wi-Fi and mining settings are retained.</small><button type='submit'>Apply display orientation</button></form><small>Backlight is hardware powered; brightness control requires a supported PWM backlight connection.</small>");
+}
 inline void miningSettings(String &html){
   syncMiningConfig();
   html+=F("<h3>Select Mining Pool</h3><form id='mining-settings' method='post' action='/mining-settings'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'>");
@@ -511,7 +546,7 @@ inline void serveHome() {
     html+=F("<p>");html+=report.state==PepewPoolSweep::COMPLETE?"Test finished":"Test cancelled";html+=F(". See Download Log for report.</p>");
   }
   html+=F("</details></section><section id='settings'><h2>Settings</h2>");miningSettings(html);
-  html+=F("<h3>Device Settings</h3><dl><dt>Wi-Fi</dt><dd>");html+=escapeHtml(networkName);html+=F("</dd><dt>Clock time zone</dt><dd>");html+=escapeHtml(timezoneName.length()?timezoneName:String("Europe/Moscow (legacy default)"));html+=F("</dd></dl><form method='post' action='/miner-mode'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'><fieldset class='compact-mode'><legend>Mining mode</legend><div class='mode-grid'><button type='submit' class='action-button' name='mode' value='dual' id='mode-dual'>Dual (auto)</button><button type='submit' class='action-button' name='mode' value='single' id='mode-single'>Single</button></div><small>Single is saved across restarts.</small></fieldset></form><div class='action-stack'><a class='action-button' href='/timezone'>Change Time Zone</a><small>Change Wi-Fi or local access credentials only using the separate recovery wizard.</small><form method='post' action='/setup'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'><button class='action-button'>Wi-Fi &amp; Access Setup</button></form></div></section><section id='diagnostics'><h2>Logs</h2><p>Current mode: <strong>");
+  html+=F("<h3>Device Settings</h3><dl><dt>Wi-Fi</dt><dd>");html+=escapeHtml(networkName);html+=F("</dd><dt>Clock time zone</dt><dd>");html+=escapeHtml(timezoneName.length()?timezoneName:String("Europe/Moscow (legacy default)"));html+=F("</dd></dl><form method='post' action='/miner-mode'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'><fieldset class='compact-mode'><legend>Mining mode</legend><div class='mode-grid'><button type='submit' class='action-button' name='mode' value='dual' id='mode-dual'>Dual (auto)</button><button type='submit' class='action-button' name='mode' value='single' id='mode-single'>Single</button></div><small>Single is saved across restarts.</small></fieldset></form><div class='action-stack'><a class='action-button' href='/timezone'>Change Time Zone</a><small>Change Wi-Fi or local access credentials only using the separate recovery wizard.</small><form method='post' action='/setup'><input type='hidden' name='csrf' value='");html+=csrf;html+=F("'><button class='action-button'>Wi-Fi &amp; Access Setup</button></form></div>");displaySettings(html);html+=F("</section><section id='diagnostics'><h2>Logs</h2><p>Current mode: <strong>");
   const uint8_t current=currentMode();html+=modeName(current);
   html+=F("</strong></p><form method='post' action='/diagnostics'><input type='hidden' name='csrf' value='");html+=csrf;
   html+=F("'><fieldset><legend>Data Logger mode</legend>");
@@ -615,6 +650,25 @@ inline void logout(){
 }
 inline void localMessage(int code,const char *title,const char *message) {
   String h=pepewPage(title,fw.c_str());h+=F("<h2>");h+=title;h+=F("</h2><p class='notice'>");h+=message;h+=F("</p><div class='action-stack'><a class='action-button' href='/'>Return to Panel</a></div>");h+=pepewPageEnd();management->send(code,"text/html; charset=utf-8",h);
+}
+inline void saveDisplayMode(){
+  if(!verifiedPost())return;
+  if(profile=="HEADLESS"){localMessage(409,"Display disabled","Enable DEVICE TFT using USB first.");return;}
+  if(resetRequested.load()||setupRequested.load()||sweepState.load()==PepewPoolSweep::RUNNING||
+     displayModeRequest.load()>=0||miningConfigState.load()==1||miningConfigState.load()==2){
+    localMessage(409,"Device busy","Wait for the current operation to complete.");return;
+  }
+  const String value=management->arg("display");
+  PepewTft::Mode next;
+  if(value.length()>24||strlen(value.c_str())!=value.length()||!PepewTft::parse(value.c_str(),next)){
+    localMessage(400,"Invalid display profile","Choose a profile from the Display settings.");return;
+  }
+  if(uint8_t(next)==displayMode.load()){
+    localMessage(200,"Display unchanged","The selected profile is already active.");return;
+  }
+  // Response first, then the Arduino loop persists the request and restarts.
+  localMessage(202,"Display orientation requested","The device will restart to apply the selected display profile. Wait and reconnect to the local panel.");
+  displayModeRequest.store(int8_t(next));
 }
 inline void timezonePage(){
   if(!adminAccess())return;
@@ -890,7 +944,7 @@ inline void task(void*) {
     }
     if(!management){
       management=new(std::nothrow) WebServer(80);
-      if(management){management->collectHeaders(keys,1);management->on("/",HTTP_GET,serveHome);management->on("/login",HTTP_GET,loginPage);management->on("/login",HTTP_POST,loginSubmit);management->on("/login.js",HTTP_GET,loginScript);management->on("/logout",HTTP_POST,logout);management->on("/miner-mode",HTTP_POST,saveMiningMode);management->on("/trial",HTTP_POST,requestTrial);management->on("/pool-sweep",HTTP_POST,requestSweep);management->on("/mining-settings",HTTP_POST,saveMiningSettings);management->on("/mining-settings/status",HTTP_GET,miningSettingsStatus);management->on("/snapshot.json",HTTP_GET,serveAdminSnapshot);management->on("/logs.ndjson",HTTP_GET,serveUnifiedLog);management->on("/logs.txt",HTTP_GET,serveUnifiedLog);management->on("/history/clear/review",HTTP_POST,reviewClearHistory);management->on("/history/clear",HTTP_POST,clearHistory);management->on("/panel.js",HTTP_GET,panelScript);management->on("/diagnostics",HTTP_POST,saveMode);management->on("/timezone",HTTP_GET,timezonePage);management->on("/timezone",HTTP_POST,saveTimezone);management->on("/timezone.js",HTTP_GET,timezoneScript);management->on("/setup",HTTP_POST,openSetup);management->on("/setup/confirm",HTTP_POST,confirmSetup);management->on("/reset",HTTP_POST,resetWarning);management->on("/reset/review",HTTP_POST,resetReview);management->on("/reset/confirm",HTTP_POST,resetConfirm);management->begin();}
+      if(management){management->collectHeaders(keys,1);management->on("/",HTTP_GET,serveHome);management->on("/login",HTTP_GET,loginPage);management->on("/login",HTTP_POST,loginSubmit);management->on("/login.js",HTTP_GET,loginScript);management->on("/logout",HTTP_POST,logout);management->on("/miner-mode",HTTP_POST,saveMiningMode);management->on("/display-mode",HTTP_POST,saveDisplayMode);management->on("/trial",HTTP_POST,requestTrial);management->on("/pool-sweep",HTTP_POST,requestSweep);management->on("/mining-settings",HTTP_POST,saveMiningSettings);management->on("/mining-settings/status",HTTP_GET,miningSettingsStatus);management->on("/snapshot.json",HTTP_GET,serveAdminSnapshot);management->on("/logs.ndjson",HTTP_GET,serveUnifiedLog);management->on("/logs.txt",HTTP_GET,serveUnifiedLog);management->on("/history/clear/review",HTTP_POST,reviewClearHistory);management->on("/history/clear",HTTP_POST,clearHistory);management->on("/panel.js",HTTP_GET,panelScript);management->on("/diagnostics",HTTP_POST,saveMode);management->on("/timezone",HTTP_GET,timezonePage);management->on("/timezone",HTTP_POST,saveTimezone);management->on("/timezone.js",HTTP_GET,timezoneScript);management->on("/setup",HTTP_POST,openSetup);management->on("/setup/confirm",HTTP_POST,confirmSetup);management->on("/reset",HTTP_POST,resetWarning);management->on("/reset/review",HTTP_POST,resetReview);management->on("/reset/confirm",HTTP_POST,resetConfirm);management->begin();}
     }
     if(sessionToken.length() && (millis()-sessionSeen>=1800000U || millis()-sessionBorn>=28800000U)){sessionToken="";csrf="";}
     if(management)management->handleClient();

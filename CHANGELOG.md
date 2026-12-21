@@ -1,3 +1,9 @@
+# v1.8.3 — Display orientation settings (2026-12-22)
+
+- Authenticated local Settings → Display and USB commands for landscape, flipped landscape, portrait fit, flipped portrait and alternate-panel rotations with independent landscape bounds and color swap.
+- Preserve all v1.8.2 profile values, normal behavior, SPI pinout, mining and OTA security. No automatic profile changes; brightness remains hardware controlled.
+- Owner-requested OTA trial. Physical module orientation and full-screen compatibility remain to be verified. See [v1.8.3 instructions](docs/RELEASE_V183.md).
+
 # v1.8.2 — Display compatibility hotfix (2026-12-22)
 
 - Preserve normal ILI9341 landscape and pinout; reassert rotation after display startup.

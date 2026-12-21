@@ -55,7 +55,7 @@ static bool keepaliveEnabled=false;
 #include <ctype.h>
 #include <atomic>
 
-#define FW_VERSION "1.8.2"
+#define FW_VERSION "1.8.3"
 #define PEPEW_BENCHMARK_BUILD FW_VERSION
 // The WORKING wiring verified with v1.4.x. DO NOT use the old v1.2 ZIP pin order.
 #define TFT_CS   10
@@ -480,6 +480,7 @@ void serialCommand(const char *cmd) {
   if(!strcmp(cmd,"HELP")) {
     SerialTrace::event("COMMAND\thelp=HELP|STATUS|FLOW|PACE AUTO|PACE SAFE|PACE FAST|MINER SINGLE|MINER DUAL|DEVICE TFT|DEVICE HEADLESS|DEVICE STATUS|LOG NORMAL|LOG VERBOSE");
     SerialTrace::event("COMMAND\tdisplay=DISPLAY STATUS|DISPLAY NORMAL|DISPLAY SAFE|DISPLAY FLIP|DISPLAY COMPAT|DISPLAY COMPATFLIP|DISPLAY COMPAT SWAP|DISPLAY COMPATFLIP SWAP");
+    SerialTrace::event("COMMAND\tdisplay_orientation=DISPLAY LANDSCAPE|DISPLAY LANDSCAPEFLIP|DISPLAY PORTRAIT|DISPLAY PORTRAITFLIP|DISPLAY PORTRAIT SWAP|DISPLAY PORTRAITFLIP SWAP|DISPLAY ROTATE 0|DISPLAY ROTATE 90|DISPLAY ROTATE 180|DISPLAY ROTATE 270");
   } else if(!strcmp(cmd,"STATUS") || !strcmp(cmd,"DEVICE STATUS")) {
     logSystemStatus("usb_command");
   } else if(!strcmp(cmd,"FLOW")) {
@@ -2138,6 +2139,7 @@ void setup() {
   WiFi.persistent(false);
   deviceType=(DeviceType)prefs.getUChar("devtype",DEVICE_UNKNOWN);
   tftProfile=PepewTft::valid(prefs.getUChar("tft_mode",PepewTft::NORMAL));
+  LanDiagnostics::displayMode.store(uint8_t(tftProfile));
   if(deviceType!=DEVICE_TFT && deviceType!=DEVICE_HEADLESS)deviceType=DEVICE_UNKNOWN;
   SerialTrace::event("DEVICE\tprofile=%s configured=%u command=DEVICE_TFT_or_DEVICE_HEADLESS",
     deviceTypeName(),(unsigned)(deviceType!=DEVICE_UNKNOWN));
@@ -2272,6 +2274,18 @@ void loop() {
     return;
   }
   LanDiagnostics::pause(false);
+  const int8_t displayRequest=LanDiagnostics::displayModeRequest.exchange(-1);
+  if(displayRequest>=0 && displayEnabled() && !otaTransferRequested &&
+     !LanDiagnostics::resetRequested.load() && !LanDiagnostics::setupRequested.load()){
+    const PepewTft::Mode next=PepewTft::valid(uint8_t(displayRequest));
+    if(next!=tftProfile){
+      if(prefs.putUChar("tft_mode",uint8_t(next))==1){
+        SerialTrace::event("DISPLAY\tprofile_saved=%s source=LAN rebooting_to_apply=1",PepewTft::name(next));
+        Serial.flush();delay(100);ESP.restart();return;
+      }
+      SerialTrace::event("ERROR\tdisplay_profile_save_failed source=LAN");
+    }
+  }
   const int8_t miningMode=LanDiagnostics::miningModeRequest.exchange(-1);
   if(miningMode>=0){
     dualWanted=miningMode==1;dualCooling=false;dualCooldownMs=0;prefs.putBool("dual_off",!dualWanted);
