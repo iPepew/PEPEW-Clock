@@ -10,6 +10,7 @@
 #include <Preferences.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_ILI9341.h>
+#include "pepew_display.h"
 #include <esp_timer.h>
 #include <esp_system.h>
 #include "sha256_compat.h"
@@ -54,7 +55,7 @@ static bool keepaliveEnabled=false;
 #include <ctype.h>
 #include <atomic>
 
-#define FW_VERSION "1.8.1"
+#define FW_VERSION "1.8.2"
 #define PEPEW_BENCHMARK_BUILD FW_VERSION
 // The WORKING wiring verified with v1.4.x. DO NOT use the old v1.2 ZIP pin order.
 #define TFT_CS   10
@@ -70,7 +71,8 @@ static const uint16_t YELLOW=0xFFE0, WHITE=0xFFFF, GRAY=0xA514;
 static const uint16_t BROWN=0xAA20, METAL=0xC618, DARK_METAL=0x630C;
 
 // Hardware SPI: shares the proven pins of the v1.4.0 display build.
-Adafruit_ILI9341 tft(TFT_CS,TFT_DC,TFT_RST);
+PepewDisplay tft(TFT_CS,TFT_DC,TFT_RST);
+static PepewTft::Mode tftProfile=PepewTft::NORMAL;
 WebServer web(80);
 Preferences prefs;
 // Both display and headless clocks run one binary. On initial upgrade, unknown
@@ -477,6 +479,7 @@ static bool tryEnableDual(){
 void serialCommand(const char *cmd) {
   if(!strcmp(cmd,"HELP")) {
     SerialTrace::event("COMMAND\thelp=HELP|STATUS|FLOW|PACE AUTO|PACE SAFE|PACE FAST|MINER SINGLE|MINER DUAL|DEVICE TFT|DEVICE HEADLESS|DEVICE STATUS|LOG NORMAL|LOG VERBOSE");
+    SerialTrace::event("COMMAND\tdisplay=DISPLAY STATUS|DISPLAY NORMAL|DISPLAY SAFE|DISPLAY FLIP|DISPLAY COMPAT|DISPLAY COMPATFLIP|DISPLAY COMPAT SWAP|DISPLAY COMPATFLIP SWAP");
   } else if(!strcmp(cmd,"STATUS") || !strcmp(cmd,"DEVICE STATUS")) {
     logSystemStatus("usb_command");
   } else if(!strcmp(cmd,"FLOW")) {
@@ -506,6 +509,26 @@ void serialCommand(const char *cmd) {
   } else if(!strcmp(cmd,"LOG NORMAL")) {
     SerialTrace::setVerbose(false);
     SerialTrace::event("COMMAND\tloglevel=NORMAL; 10s samples and 60s comparisons");
+  } else if(!strcmp(cmd,"DISPLAY STATUS")) {
+    SerialTrace::event("DISPLAY\tprofile=%s enabled=%u software_rotation=%u rotation=%u spi_hz=%lu",
+      PepewTft::name(tftProfile),unsigned(displayEnabled()),unsigned(PepewTft::software(tftProfile)),
+      unsigned(PepewTft::rotation(tftProfile)),(unsigned long)PepewTft::spiHz(tftProfile));
+  } else if(!strncmp(cmd,"DISPLAY ",8)) {
+    PepewTft::Mode next;
+    if(!PepewTft::parse(cmd+8,next)){
+      SerialTrace::event("DISPLAY\tinvalid_profile; send HELP");
+    }else if(otaTransferRequested){
+      SerialTrace::event("DISPLAY\tbusy_ota; retry after update");
+    }else if(!displayEnabled()){
+      SerialTrace::event("DISPLAY\tprofile_not_changed; enable DEVICE TFT first");
+    }else if(next==tftProfile){
+      SerialTrace::event("DISPLAY\tprofile=%s unchanged",PepewTft::name(tftProfile));
+    }else if(prefs.putUChar("tft_mode",uint8_t(next))!=1){
+      SerialTrace::event("ERROR\tdisplay_profile_save_failed");
+    }else{
+      SerialTrace::event("DISPLAY\tprofile_saved=%s rebooting_to_apply=1",PepewTft::name(next));
+      Serial.flush();delay(100);ESP.restart();
+    }
   } else if(!strcmp(cmd,"DEVICE TFT") || !strcmp(cmd,"DEVICE HEADLESS")) {
     const DeviceType next=(!strcmp(cmd,"DEVICE TFT"))?DEVICE_TFT:DEVICE_HEADLESS;
     if(next==deviceType) {
@@ -2114,6 +2137,7 @@ void setup() {
   }
   WiFi.persistent(false);
   deviceType=(DeviceType)prefs.getUChar("devtype",DEVICE_UNKNOWN);
+  tftProfile=PepewTft::valid(prefs.getUChar("tft_mode",PepewTft::NORMAL));
   if(deviceType!=DEVICE_TFT && deviceType!=DEVICE_HEADLESS)deviceType=DEVICE_UNKNOWN;
   SerialTrace::event("DEVICE\tprofile=%s configured=%u command=DEVICE_TFT_or_DEVICE_HEADLESS",
     deviceTypeName(),(unsigned)(deviceType!=DEVICE_UNKNOWN));
@@ -2122,8 +2146,11 @@ void setup() {
   pinMode(0,INPUT_PULLUP);
   if(displayEnabled()) {
     SPI.begin(TFT_SCK,15,TFT_MOSI,TFT_CS);
-    tft.begin(10000000);tft.setRotation(1);drawHeader();
+    tft.begin(tftProfile);drawHeader();
     SerialTrace::event("DISPLAY\ttype=ILI9341 resolution=320x240 SPI_SCK=%d SPI_MOSI=%d CS=%d DC=%d RST=%d",TFT_SCK,TFT_MOSI,TFT_CS,TFT_DC,TFT_RST);
+    SerialTrace::event("DISPLAY\tprofile=%s software_rotation=%u rotation=%u spi_hz=%lu",
+      PepewTft::name(tftProfile),unsigned(PepewTft::software(tftProfile)),
+      unsigned(PepewTft::rotation(tftProfile)),(unsigned long)PepewTft::spiHz(tftProfile));
   } else {
     SerialTrace::event("DISPLAY\tstatus=disabled device=HEADLESS no_SPI_graphics");
   }
@@ -2338,7 +2365,7 @@ void loop() {
   }
   // Preventative TFT reinitialization; not a proven fix for hardware SPI failures.
   if(displayEnabled() && now-lastTftRecovery>=21600000UL) {
-    lastTftRecovery=now;tft.begin(10000000);tft.setRotation(1);
+    lastTftRecovery=now;tft.begin(tftProfile);
     paintDisplay(true);Serial.println("TFT periodic reinit (6h)");
   }
   // Diagnostics: hash freshness, share queue, Wi-Fi, and pool state.
