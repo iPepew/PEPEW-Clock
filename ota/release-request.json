@@ -1,6 +1,6 @@
 {
   "schema": 1,
   "channel": "stable",
-  "version": "1.8.2",
-  "source_commit": "af720f1fc6f7b963948a037af608b208f366e73d"
+  "version": "1.8.3",
+  "source_commit": "530ffc192618804d586743f873ffb2e7bb84f6f9"
 }
