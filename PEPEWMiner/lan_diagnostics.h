@@ -51,6 +51,7 @@ struct Snapshot {
   uint16_t pool_port;
   uint8_t pool_profile;
   char pool_host[81];
+  double foztor_180_hps;
   double uptime_s, local_hps, pool_mhs, accepted_wire_diff_sum, rejected_wire_diff_sum, wire_diff;
   uint64_t hashes, ack_latency_sum_ms, sample_unix_s,visit_hashes;
   uint64_t core0_hashes, core1_hashes;
@@ -736,7 +737,7 @@ inline int formatSnapshotJson(const Snapshot &s,char *json,size_t capacity) {
     "{\"proof_generation\":%lu,\"proof_hex\":\"%s\",\"visit_hashes\":%llu,\"visit_jobs\":%lu,\"visit_drops\":%lu,\"visit_found\":%lu,\"visit_sent\":%lu,\"visit_stale\":%lu,\"visit_timeouts\":%lu,\"disconnect_kind\":%lu,\"reject_kind\":%lu,\"trial_session\":%lu,\"suggest_reply\":%lu,\"exposure\":%.10g,\"expected_seconds\":%.10g,\"requested_diff\":%.10g,\"applied_diff\":%.10g,\"announced_diff\":%.10g,\"suggest_observed\":%lu,"
     "\"visit_s\":%lu,\"model_hps\":%.9g,\"net_diff\":%.12g,\"nbits\":\"%08lx\",\"last_accept_s\":%lu,\"last_error\":%lu,\"reject_run\":%lu,\"retry_s\":%lu,\"rate_model\":\"%s\","
     "\"schema\":1,\"device_id\":\"%s\",\"boot_id\":\"%s\",\"firmware\":\"%s\",\"profile\":\"%s\",\"mode\":\"%s\","
-    "\"sample_unix_s\":%llu,\"uptime_s\":%.3f,\"cpu_mhz\":%lu,\"local_hps\":%.5f,\"pool_mhs\":%.7f,\"hashes\":%llu,"
+    "\"sample_unix_s\":%llu,\"uptime_s\":%.3f,\"cpu_mhz\":%lu,\"local_hps\":%.5f,\"pool_mhs\":%.7f,\"foztor_180_hps\":%.5f,\"hashes\":%llu,"
     "\"found\":%lu,\"submitted\":%lu,\"accepted\":%lu,\"rejected\":%lu,\"accepted_wire_diff_sum\":%.12g,\"rejected_wire_diff_sum\":%.12g,"
     "\"stale\":%lu,\"queue_dropped\":%lu,\"queue_depth\":%lu,\"ack_timeouts\":%lu,\"unmatched_acks\":%lu,\"abandoned\":%lu,\"inflight\":%lu,"
     "\"ack_count\":%lu,\"ack_latency_sum_ms\":%llu,\"wire_diff\":%.12g,\"gap_ms\":%lu,\"pace\":\"%s\",\"rssi_dbm\":%ld,"
@@ -748,7 +749,7 @@ inline int formatSnapshotJson(const Snapshot &s,char *json,size_t capacity) {
     (unsigned long)s.visit_s,s.model_hps,s.net_diff,(unsigned long)s.bits,(unsigned long)s.last_accept_s,
     (unsigned long)s.last_error,(unsigned long)s.reject_run,(unsigned long)s.retry_s,
     s.pool_profile==0?"edison_300s":(s.pool_profile<4?"experimental_ack":"none"),
-    deviceId.c_str(),bootId.c_str(),fw.c_str(),profile.c_str(),modeName(currentMode()),(unsigned long long)s.sample_unix_s,s.uptime_s,(unsigned long)s.cpu_mhz,s.local_hps,s.pool_mhs,(unsigned long long)s.hashes,
+    deviceId.c_str(),bootId.c_str(),fw.c_str(),profile.c_str(),modeName(currentMode()),(unsigned long long)s.sample_unix_s,s.uptime_s,(unsigned long)s.cpu_mhz,s.local_hps,s.pool_mhs,s.foztor_180_hps,(unsigned long long)s.hashes,
     (unsigned long)s.found,(unsigned long)s.submitted,(unsigned long)s.accepted,(unsigned long)s.rejected,s.accepted_wire_diff_sum,s.rejected_wire_diff_sum,
     (unsigned long)s.stale,(unsigned long)s.queue_dropped,(unsigned long)s.queue_depth,(unsigned long)s.ack_timeouts,(unsigned long)s.unmatched_acks,(unsigned long)s.abandoned,(unsigned long)s.inflight,
     (unsigned long)s.ack_count,(unsigned long long)s.ack_latency_sum_ms,s.wire_diff,(unsigned long)s.gap_ms,s.auto_pace?"AUTO":(s.fast?"FAST":"SAFE"),(long)s.rssi_dbm,
