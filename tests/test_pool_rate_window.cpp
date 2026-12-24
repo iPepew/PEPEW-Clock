@@ -22,4 +22,12 @@ int main() {
   w.credit(later,98.304);
   assert(std::abs(w.mhs(later)-a)<1e-12);
   assert(w.mhs(later+300)==0.0);
+  w.clear();
+  w.credit(1000,0.65536);
+  const double f=0.65536*65536.0/(180.0*1000000.0);
+  assert(std::abs(w.mhs(1179,180)-f)<1e-12);
+  assert(w.mhs(1180,180)==0.0);
+  assert(w.mhs(1180,300)>0.0);
+  assert(w.mhs(1000,0)==0.0);
+  assert(w.mhs(1000,301)==0.0);
 }
