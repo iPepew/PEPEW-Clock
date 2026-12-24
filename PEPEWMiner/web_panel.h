@@ -37,6 +37,8 @@ async function refresh(){
   set('poolrate',s.pool_estimate_valid?Number(s.pool_mhs).toFixed(3)+' MH/s':
     model&&live&&s.model_hps>0?'~'+Number(s.model_hps).toPrecision(4)+' H/s':'--');
   set('pool-server',s.pool_host+':'+s.pool_port);set('rate-source',model?'Experimental · current visit · unverified':s.rate_model==='edison_300s'?'Edison · 5 min estimate':'Unknown profile');
+  set('foztor-rate',Number(s.pool_profile)===1&&live&&Number.isFinite(s.foztor_180_hps)?s.foztor_180_hps.toFixed(2)+' H/s':'--');
+  set('accepted-work',Number.isFinite(s.accepted_wire_diff_sum)?s.accepted_wire_diff_sum.toPrecision(8):'--');
   set('wire-diff',s.wire_diff||'--');set('net-diff',s.net_diff||'--');
   const mean=s.expected_seconds;
   const reasons=['Other','ACK silence','ACK stall','TCP closed','Handshake','Wi-Fi','Setup','OTA','Reset','Protocol','Low difficulty','Idle','Settings','Rejected shares'];
