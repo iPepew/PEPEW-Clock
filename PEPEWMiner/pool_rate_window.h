@@ -14,10 +14,11 @@ public:
     if(b.second!=second) {b.second=second;b.wire=0.0;}
     b.wire+=wire;
   }
-  double mhs(uint64_t now) const {
+  double mhs(uint64_t now, unsigned seconds=SECONDS) const {
+    if(seconds==0 || seconds>SECONDS) return 0.0;
     double work=0.0;
     for(const auto &b:buckets)
-      if(b.second<=now && now-b.second<SECONDS) work+=b.wire;
-    return work*65536.0/(300.0*1000000.0);
+      if(b.second<=now && now-b.second<seconds) work+=b.wire;
+    return work*65536.0/(double(seconds)*1000000.0);
   }
 };
