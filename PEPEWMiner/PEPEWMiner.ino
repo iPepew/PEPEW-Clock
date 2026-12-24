@@ -55,7 +55,7 @@ static bool keepaliveEnabled=false;
 #include <ctype.h>
 #include <atomic>
 
-#define FW_VERSION "1.8.3"
+#define FW_VERSION "1.8.4"
 #define PEPEW_BENCHMARK_BUILD FW_VERSION
 // The WORKING wiring verified with v1.4.x. DO NOT use the old v1.2 ZIP pin order.
 #define TFT_CS   10
@@ -118,6 +118,8 @@ static bool refreshVisit=false;
 static uint8_t poolProfile(){
   return poolRoute.route?1:pepewWorkProfile(poolHost.c_str(),poolPort);}
 static bool verifiedPoolEstimate(){return primaryEdison&&!poolRoute.route;}
+// Experimental Foztor display model only; never use for transport or target decisions.
+static bool foztorRateModel(){return poolProfile()==1; }
 static uint32_t rejectQuarantines=0;
 static uint32_t rejectCooldownMs=0;
 String setupCsrf, setupSsid, setupSession, setupLoginNonce;
@@ -1427,7 +1429,7 @@ void message(cJSON *root) {
     if(positive) {
       accepted++;++coreAccepted[outstanding[index].core];acceptedWireDiffSum+=outstanding[index].wireDiff;++routeAccepted[poolRoute.route];routeAcceptedDiff[poolRoute.route]+=outstanding[index].wireDiff;
       visitWork.credit(rateSeconds(),outstanding[index].wireDiff);
-      if(verifiedPoolEstimate())poolRateWindow.credit(rateSeconds(),outstanding[index].wireDiff);
+      if(verifiedPoolEstimate()||foztorRateModel())poolRateWindow.credit(rateSeconds(),outstanding[index].wireDiff);
     }
     else {
       rejected++;++routeRejected[poolRoute.route];++rejectReasons[rejection];visitWork.reject(ackErrorCode(err));rejectedWireDiffSum+=outstanding[index].wireDiff;
@@ -1468,7 +1470,7 @@ void message(cJSON *root) {
       if(ok&&cJSON_IsTrue(res)){
         ++accepted;++coreAccepted[late.core];acceptedWireDiffSum+=late.wireDiff;++routeAccepted[poolRoute.route];routeAcceptedDiff[poolRoute.route]+=late.wireDiff;
         visitWork.credit(rateSeconds(),late.wireDiff);
-        if(verifiedPoolEstimate())poolRateWindow.credit(rateSeconds(),late.wireDiff);
+        if(verifiedPoolEstimate()||foztorRateModel())poolRateWindow.credit(rateSeconds(),late.wireDiff);
       }else{
         ++rejected;++routeRejected[poolRoute.route];rejectedWireDiffSum+=late.wireDiff;
         const PepewReject rejection=classifyPoolError(err);
@@ -1980,6 +1982,8 @@ void publishLanSnapshot() {
   s.suggest_reply=suggestion.reply;s.applied_diff=suggestion.applied;s.suggest_observed=suggestion.observed;s.announced_diff=nextDiff;
   s.bits=visitWork.bits;s.net_diff=blockDifficulty(s.bits);
   s.visit_s=seconds-visitWork.start;s.model_hps=usesHooTarget(s.pool_profile)?visitWork.modelHps(seconds):0;
+  // Foztor estimate is exported separately from the verified Edison estimate.
+  if(foztorRateModel()) s.foztor_180_hps=poolRateWindow.mhs(seconds,180)*1000000.0;
   s.last_accept_s=visitWork.sum?seconds-visitWork.last:0;
   s.last_error=visitWork.code;s.reject_run=visitWork.failures;
   const int32_t waitMs=int32_t(retryAt-now);
