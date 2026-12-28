@@ -3,7 +3,7 @@
   "status": "ok",
   "source": "Edison PPLNS",
   "coverage": "tagged active snapshot workers only",
-  "sampled_at_utc": "2026-12-27T10:16:41.646141+00:00",
+  "sampled_at_utc": "2026-12-28T11:29:10.816903+00:00",
   "activity_window_seconds": 900,
   "active_devices": 0,
   "estimated_pool_hps": 0,
