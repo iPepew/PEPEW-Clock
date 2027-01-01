@@ -108,5 +108,10 @@
     "date_utc": "2026-12-31",
     "active_devices": 0,
     "estimated_pool_hps": 0
+  },
+  {
+    "date_utc": "2027-01-01",
+    "active_devices": 0,
+    "estimated_pool_hps": 0
   }
 ]
